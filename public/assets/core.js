@@ -937,6 +937,94 @@
     if (showMsg) toast("已退出登录");
   }
 
+  function _parseDispositionFilename(disp, fallback = "download") {
+    if (!disp) return fallback;
+    const mStar = /filename\*\s*=\s*UTF-8''([^;\r\n]+)/i.exec(disp);
+    if (mStar && mStar[1]) {
+      try { return decodeURIComponent(mStar[1].trim().replace(/^"|"$/g, "")); } catch (_) {}
+    }
+    const mBasic = /filename\s*=\s*"?([^";\r\n]+)"?/i.exec(disp);
+    if (mBasic && mBasic[1]) return mBasic[1].trim();
+    return fallback;
+  }
+
+  async function _fetchAuthedBlob(url) {
+    const headers = {};
+    if (state.token) headers.Authorization = `Bearer ${state.token}`;
+    const resp = await fetch(url, { headers });
+    if (resp.status === 401) {
+      logout(false);
+      throw new Error("登录状态已失效，请重新登录");
+    }
+    if (!resp.ok) {
+      let msg = `请求失败 (${resp.status})`;
+      try {
+        const j = await resp.json();
+        if (j && j.detail) msg = String(j.detail);
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    const blob = await resp.blob();
+    const disp = resp.headers.get("content-disposition") || "";
+    return { blob, disp };
+  }
+
+  async function downloadAuthedFile(url, fallbackName = "download") {
+    const { blob, disp } = await _fetchAuthedBlob(url);
+    const fname = _parseDispositionFilename(disp, fallbackName);
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objUrl;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objUrl), 60000);
+  }
+
+  async function openAuthedFile(url, fallbackName = "preview.pdf") {
+    const { blob, disp } = await _fetchAuthedBlob(url);
+    const objUrl = URL.createObjectURL(blob);
+    const win = window.open(objUrl, "_blank", "noopener,noreferrer");
+    if (!win) {
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = _parseDispositionFilename(disp, fallbackName);
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+    setTimeout(() => URL.revokeObjectURL(objUrl), 120000);
+  }
+
+  async function loadAuthedImg(imgEl, url, onError) {
+    if (!imgEl || !url) return;
+    try {
+      const { blob } = await _fetchAuthedBlob(url);
+      const objUrl = URL.createObjectURL(blob);
+      imgEl.onload = () => setTimeout(() => URL.revokeObjectURL(objUrl), 60000);
+      imgEl.src = objUrl;
+    } catch (_) {
+      if (typeof onError === "function") onError();
+      else {
+        imgEl.style.display = "none";
+        if (imgEl.nextElementSibling) imgEl.nextElementSibling.classList.remove("hidden");
+      }
+    }
+  }
+
+  document.addEventListener("click", (ev) => {
+    const el = ev.target && ev.target.closest ? ev.target.closest("[data-auth-href]") : null;
+    if (!el) return;
+    ev.preventDefault();
+    const url = el.getAttribute("data-auth-href");
+    if (!url) return;
+    const mode = el.getAttribute("data-auth-mode") || "download";
+    const name = el.getAttribute("data-auth-name") || "download";
+    const fn = mode === "open" ? openAuthedFile : downloadAuthedFile;
+    fn(url, name).catch((err) => toast(err.message || "文件获取失败", "error"));
+  });
+
   Object.assign(PMCS, {
     state,
     ICONS,
@@ -962,6 +1050,9 @@
     applyThemeWithTransition,
     getThemeMode,
     withButtonLock,
+    downloadAuthedFile,
+    openAuthedFile,
+    loadAuthedImg,
     logout,
     motion,
     views: PMCS.views || {},

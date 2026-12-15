@@ -530,13 +530,13 @@
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <input type="text" id="nf-mat-q" style="flex:1;min-width:220px;" placeholder="输入物料编码 / 名称 / 规格快速联想添加（点击即可查看现货物料）…">
           <button type="button" class="btn btn-sm" id="nf-excel-btn">${ICONS.upload}<span>Excel 模板导入</span></button>
-          <a class="btn btn-sm btn-ghost" id="nf-tpl-dl" href="/api/permits/import-template?token=${encodeURIComponent(state.token)}" data-tip="下载标准领料批量导入 Excel 模板">${ICONS.download}<span>下载模板</span></a>
+          <a class="btn btn-sm btn-ghost" id="nf-tpl-dl" href="javascript:void(0)" data-auth-href="/api/permits/import-template" data-auth-mode="download" data-auth-name="领料批量导入模板.xlsx" data-tip="下载标准领料批量导入 Excel 模板">${ICONS.download}<span>下载模板</span></a>
         </div>
 
         <div id="nf-excel-panel" class="${opts.autoTriggerUpload ? "" : "hidden"}" style="margin-top:10px;border-top:1px solid var(--color-separator-border);padding-top:10px;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:12px;">
             <span class="muted">先下载标准模板填写物料编码与数量，再拖拽至下方批量导入</span>
-            <a class="cell-link" style="display:inline-flex;align-items:center;gap:4px;font-weight:600;flex:none;" href="/api/permits/import-template?token=${encodeURIComponent(state.token)}">${ICONS.download}<span>下载领料模板</span></a>
+            <a class="cell-link" style="display:inline-flex;align-items:center;gap:4px;font-weight:600;flex:none;" href="javascript:void(0)" data-auth-href="/api/permits/import-template" data-auth-mode="download" data-auth-name="领料批量导入模板.xlsx">${ICONS.download}<span>下载领料模板</span></a>
           </div>
           <div class="bui-dropzone" id="nf-dropzone" style="min-height:116px;padding:14px;">
             <input type="file" accept=".xlsx,.xls" class="hidden">
@@ -1610,7 +1610,7 @@
         <div class="dt-toolbar">
           <div class="dt-total"><small>领料流程单</small><b id="pf-cnt">0 条</b></div>
           <div class="dt-controls">
-            <a class="btn btn-sm" id="pf-export-sap" href="/api/permits/export-sap-template?status=DRAFT,QUEUED&token=${encodeURIComponent(state.token)}" data-tip="导出草稿与待执行领料单为 SAP 模板">${ICONS.fileText}<span>导出 SAP 模板</span></a>
+            <a class="btn btn-sm" id="pf-export-sap" href="javascript:void(0)" data-auth-href="/api/permits/export-sap-template?status=DRAFT,QUEUED" data-auth-mode="download" data-auth-name="SAP领料导入模板.xlsx" data-tip="导出草稿与待执行领料单为 SAP 模板">${ICONS.fileText}<span>导出 SAP 模板</span></a>
             <button type="button" class="btn btn-sm" id="pf-refresh">${ICONS.refresh}<span>刷新</span></button>
           </div>
         </div>
@@ -1772,8 +1772,8 @@
       const canDispatch = r.flowStatus === "DRAFT" && canCancel;
       const footerHtml = `
         ${!isTerminal && canCancel ? `<button type="button" class="btn btn-sm btn-danger-outline" id="dr-pf-can" style="margin-right:auto;">取消整单</button>` : ""}
-        <a class="btn btn-sm" href="/api/permits/${encodeURIComponent(r.flow_no)}/sap-excel?token=${encodeURIComponent(state.token)}">${ICONS.fileText}<span>下载 SAP 表</span></a>
-        ${r.sap_pdf_path ? `<a class="btn btn-sm" target="_blank" rel="noopener noreferrer" href="/api/permits/${encodeURIComponent(r.flow_no)}/pdf?token=${encodeURIComponent(state.token)}">${ICONS.download}<span>查看已归档 PDF</span></a>` : ""}
+        <a class="btn btn-sm" href="javascript:void(0)" data-auth-href="/api/permits/${encodeURIComponent(r.flow_no)}/sap-excel" data-auth-mode="download" data-auth-name="${esc(r.flow_no)}_SAP导入表.xlsx">${ICONS.fileText}<span>下载 SAP 表</span></a>
+        ${r.sap_pdf_path ? `<a class="btn btn-sm" href="javascript:void(0)" data-auth-href="/api/permits/${encodeURIComponent(r.flow_no)}/pdf" data-auth-mode="open" data-auth-name="${esc(r.flow_no)}.pdf">${ICONS.download}<span>查看已归档 PDF</span></a>` : ""}
         ${canUploadPdf ? `<button type="button" class="btn btn-sm" id="dr-pf-pdf">${ICONS.upload}<span>补传 PDF</span></button>` : ""}
         ${canDispatch ? `<button type="button" class="btn btn-sm btn-primary" id="dr-pf-dispatch">立即执行 SAP 领料</button>` : ""}
         ${!isTerminal && r.flowStatus !== "DRAFT" && canConfirmRole ? `<button type="button" class="btn btn-sm btn-primary" id="dr-pf-ok">确认核销</button>` : ""}`;
@@ -1845,7 +1845,7 @@
             } else if (!isTerminal && r.flowStatus !== "DRAFT" && canConfirmRole) {
               primaryBtn = `<button type="button" class="btn btn-xs btn-tonal" data-pf-ok="${esc(r.flow_no)}">核销</button>`;
             } else if (r.sap_pdf_path) {
-              primaryBtn = `<a class="btn btn-xs btn-tonal" target="_blank" rel="noopener noreferrer" href="/api/permits/${encodeURIComponent(r.flow_no)}/pdf?token=${encodeURIComponent(state.token)}">PDF</a>`;
+              primaryBtn = `<a class="btn btn-xs btn-tonal" href="javascript:void(0)" data-auth-href="/api/permits/${encodeURIComponent(r.flow_no)}/pdf" data-auth-mode="open" data-auth-name="${esc(r.flow_no)}.pdf">PDF</a>`;
             } else if (sapNo && canExportRow) {
               primaryBtn = `<button type="button" class="btn btn-xs btn-tonal" data-sap-fetch="${esc(sapNo)}" data-sap-plant="${esc(head.plant || state.sapDefaults?.default_plant || "3300")}" data-tip="调用 SAP 导出并查看 ${esc(sapNo)} PDF">导出</button>`;
             }
@@ -2003,9 +2003,9 @@
             canDispatchMenu ? { label: "立即执行 SAP 领料", icon: ICONS.send || ICONS.refresh, onClick: () => handleDispatchFlow(r) } : null,
             { label: "查看明细详情", icon: ICONS.eye, onClick: () => openPickingDetailDrawer(r) },
             r.sap_pdf_path
-              ? { label: "查看 PDF", icon: ICONS.download, href: `/api/permits/${encodeURIComponent(r.flow_no)}/pdf?token=${encodeURIComponent(state.token)}`, target: "_blank" }
+              ? { label: "查看 PDF", icon: ICONS.download, onClick: () => PMCS.openAuthedFile(`/api/permits/${encodeURIComponent(r.flow_no)}/pdf`, `${r.flow_no}.pdf`).catch((e) => toast(e.message, "error")) }
               : null,
-            { label: "下载 SAP 表", icon: ICONS.fileText, href: `/api/permits/${encodeURIComponent(r.flow_no)}/sap-excel?token=${encodeURIComponent(state.token)}` },
+            { label: "下载 SAP 表", icon: ICONS.fileText, onClick: () => PMCS.downloadAuthedFile(`/api/permits/${encodeURIComponent(r.flow_no)}/sap-excel`, `${r.flow_no}_SAP表.xlsx`).catch((e) => toast(e.message, "error")) },
             sapNo && !r.sap_pdf_path && canExportMenu
               ? {
                   label: "SAP 导出 PDF",
@@ -2325,7 +2325,7 @@
         <div class="page-actions">
           ${isAdmin() ? `<button type="button" class="btn btn-primary" id="r-add">${ICONS.plus}<span>新增/调控预留</span></button>` : ""}
           ${isAdmin() ? `<button type="button" class="btn" id="r-imp">${ICONS.upload}<span>批量导入</span></button>` : ""}
-          ${isAdmin() ? `<a class="btn" href="/api/reservations/template?token=${encodeURIComponent(state.token)}">${ICONS.download}<span>下载模板</span></a>` : ""}
+          ${isAdmin() ? `<a class="btn" href="javascript:void(0)" data-auth-href="/api/reservations/template" data-auth-mode="download" data-auth-name="项目预留导入模板.xlsx">${ICONS.download}<span>下载模板</span></a>` : ""}
           <button type="button" class="btn" id="r-logs">${ICONS.fileText}<span>变更日志</span></button>
         </div>
       </div>

@@ -515,6 +515,23 @@
         : invHref;
 
     const recentUnposted = d.recent_unposted || [];
+    const dataHealth = d.data_health || null;
+    const staleSources = (dataHealth?.sources || []).filter((s) => s.is_stale);
+    const fmtStaleAge = (s) => {
+      if (s.hours_ago === null || s.hours_ago === undefined) return "从未同步";
+      const h = Number(s.hours_ago);
+      if (h >= 48) return `已 ${(h / 24).toFixed(1)} 天未刷新`;
+      return `已 ${Math.round(h)} 小时未刷新`;
+    };
+    const staleBannerHtml = staleSources.length
+      ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 14px;margin-bottom:14px;border-radius:var(--radius-xl);background:var(--color-status-yellow-bg);border:1px solid rgba(217,119,6,0.32);color:var(--color-status-yellow-fg);font-size:12.5px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <b>数据源过期提醒：</b>
+            <span>${staleSources.map((s) => `《${esc(s.label)}》${esc(fmtStaleAge(s))}${s.ingested_at ? `（最近：${esc(s.ingested_at.slice(0, 16))}）` : ""}`).join("；")}</span>
+          </div>
+          ${hasPerm("sync") ? `<a class="btn btn-xs btn-tonal" href="#sync" style="white-space:nowrap;">前往数据同步</a>` : ""}
+        </div>`
+      : "";
 
     main.innerHTML = `
       <div class="page-head" data-dash-hydrated="1">
@@ -527,6 +544,7 @@
           <button type="button" class="btn" id="dash-refresh">${ICONS.refresh}<span>刷新看板</span></button>
         </div>
       </div>
+      ${staleBannerHtml}
 
       <div class="kpis">
         ${renderKpiCard({

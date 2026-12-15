@@ -53,13 +53,39 @@
 
     let cfg = {};
     let logs = [];
+    let dataHealth = null;
     try {
       const [cfgRes, logRes] = await Promise.all([api("/api/config"), api("/api/data/logs")]);
       cfg = cfgRes.config || {};
       logs = logRes.items || [];
+      dataHealth = logRes.data_health || null;
     } catch (e) {
       toast(e.message || "加载同步信息失败", "error");
     }
+
+    const staleSources = (dataHealth?.sources || []).filter((s) => s.is_stale);
+    const missingMdm = dataHealth?.missing_mdm || { rows: 0, distinct_codes: 0 };
+    const fmtStaleAge = (s) => {
+      if (s.hours_ago === null || s.hours_ago === undefined) return "从未同步";
+      const h = Number(s.hours_ago);
+      if (h >= 48) return `已 ${(h / 24).toFixed(1)} 天未刷新`;
+      return `已 ${Math.round(h)} 小时未刷新`;
+    };
+    const syncHealthBanner = [
+      staleSources.length
+        ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;border-radius:var(--radius-xl);background:var(--color-status-yellow-bg);border:1px solid rgba(217,119,6,0.32);color:var(--color-status-yellow-fg);font-size:12.5px;">
+            <div><b>数据源过期预警：</b>${staleSources.map((s) => `《${esc(s.label)}》${esc(fmtStaleAge(s))}${s.ingested_at ? `（最近：${esc(s.ingested_at.slice(0, 16))}）` : ""}`).join("；")}</div>
+          </div>`
+        : "",
+      missingMdm.distinct_codes > 0
+        ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;border-radius:var(--radius-xl);background:var(--color-background-secondary-default);border:1px solid var(--color-separator-border);font-size:12.5px;">
+            <div><b>主数据映射核查：</b>当前 SAP 领料记录中有 <b>${fmt(missingMdm.rows)}</b> 行（涉及 <b>${fmt(missingMdm.distinct_codes)}</b> 个 SAP 编码）缺失主数据图号映射。</div>
+            <button type="button" class="btn btn-xs btn-tonal" id="sync-export-missing-mdm">${ICONS.download}<span>导出缺映射清单 (.xlsx)</span></button>
+          </div>`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("");
 
     const findLastLog = (keywords) =>
       logs.find((l) => {
@@ -110,6 +136,7 @@
           ${admin ? `<button type="button" class="btn btn-sm btn-primary" id="sync-scan-all">${ICONS.sync}<span>扫描全部目录</span></button>` : ""}
         </div>
       </div>
+      ${syncHealthBanner ? `<div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;">${syncHealthBanner}</div>` : ""}
 
       <div class="grid-2" style="margin-bottom:16px;">
         <div class="sync-src-card">
@@ -281,6 +308,37 @@
         toast(e.message || "上传导入失败", "error");
       }
     };
+
+    const expMissingBtn = $("#sync-export-missing-mdm");
+    if (expMissingBtn) {
+      expMissingBtn.onclick = () =>
+        withButtonLock(
+          expMissingBtn,
+          async () => {
+            try {
+              if (PMCS.downloadAuthedFile) {
+                await PMCS.downloadAuthedFile("/api/data/missing-mdm/export", "缺失MDM主数据映射清单.xlsx");
+              } else {
+                const resp = await fetch("/api/data/missing-mdm/export", {
+                  headers: { Authorization: `Bearer ${state.token}` },
+                });
+                if (!resp.ok) throw new Error("导出失败");
+                const blob = await resp.blob();
+                const u = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = u;
+                a.download = "缺失MDM主数据映射清单.xlsx";
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(u), 30000);
+              }
+              toast("缺映射清单已导出", "ok");
+            } catch (e) {
+              toast(e.message || "导出失败", "error");
+            }
+          },
+          "导出中…"
+        );
+    }
 
     if (admin) {
       bindFileDropzone($("#dz-mat"), (f) => doUpload(f, "material_summary"));
@@ -719,7 +777,7 @@
           <h1 class="page-title"><span class="page-title-row">账号与权限管理 ${HelpTip("管理平台账号、SAP 员工绑定及 12 个功能模块的 RBAC 角色权限")}</span></h1>
         </div>
         <div class="page-actions">
-          <a class="btn btn-sm" id="usr-export-btn" href="/api/admin/users/export?token=${encodeURIComponent(state.token)}">${ICONS.download}<span>导出账号 (.xlsx)</span></a>
+          <a class="btn btn-sm" id="usr-export-btn" href="javascript:void(0)" data-auth-href="/api/admin/users/export" data-auth-mode="download" data-auth-name="PMCS账号列表.xlsx">${ICONS.download}<span>导出账号 (.xlsx)</span></a>
           <div style="position:relative;">
             <button type="button" class="btn btn-sm" id="usr-batch-btn" aria-haspopup="menu" aria-expanded="false">
               <span>批量导入</span>
@@ -728,7 +786,7 @@
             <div class="menu-pop hidden" id="usr-batch-menu" role="menu" style="top:calc(100% + 6px);right:0;min-width:200px;">
               <button type="button" role="menuitem" data-uact="import-personnel">导入人员清单 (3300)</button>
               <button type="button" role="menuitem" data-uact="batch-excel">Excel 批量导入账号</button>
-              <a role="menuitem" href="/api/admin/users/template?token=${encodeURIComponent(state.token)}">下载建号模版 (.xlsx)</a>
+              <a role="menuitem" href="javascript:void(0)" data-auth-href="/api/admin/users/template" data-auth-mode="download" data-auth-name="批量建号模板.xlsx">下载建号模版 (.xlsx)</a>
             </div>
           </div>
           <button type="button" class="btn btn-sm btn-primary" id="usr-new">${ICONS.plus}<span>新增账号</span></button>
@@ -1439,7 +1497,7 @@
           <h1 class="page-title"><span class="page-title-row">基础字典与热备份 ${HelpTip("维护领料项目、SAP 工厂、常用生产订单字典及本地双路热备份")}</span></h1>
         </div>
         <div class="page-actions">
-          <a class="btn btn-sm" href="/api/backup/export-excel?token=${encodeURIComponent(state.token)}">${ICONS.download}<span>导出底账</span></a>
+          <a class="btn btn-sm" href="javascript:void(0)" data-auth-href="/api/backup/export-excel" data-auth-mode="download" data-auth-name="PMCS底账导出.xlsx">${ICONS.download}<span>导出底账</span></a>
           ${admin ? `<button type="button" class="btn btn-sm btn-primary" id="bk-run">${ICONS.backup}<span>执行热备份</span></button>` : ""}
         </div>
       </div>
@@ -1530,11 +1588,19 @@
             <span>历史备份保留天数 (backup_keep_days)</span>
             <input type="number" min="3" id="cfg-keep-days" value="${Number(cfg.backup_keep_days || 30)}" ${admin ? "" : "disabled"}>
           </label>
+          <label class="field">
+            <span>数据源过期预警阈值 (小时)</span>
+            <input type="number" min="1" max="720" id="cfg-stale-hours" value="${Number(cfg.sync_stale_alert_hours || 24)}" ${admin ? "" : "disabled"}>
+          </label>
         </div>
 
-        <label class="check" style="margin-bottom:16px;">
+        <label class="check" style="margin-bottom:10px;">
           <input type="checkbox" id="cfg-auto-lock" ${cfg.auto_lock_po_arrival !== false ? "checked" : ""} ${admin ? "" : "disabled"}>
           <span><b>采购清单到货自动锁库</b>（同步采购在途后，若到货释放自动按优先级锁定对应项目预留）</span>
+        </label>
+        <label class="check" style="margin-bottom:16px;">
+          <input type="checkbox" id="cfg-step-archive" ${cfg.rpa_step_archive !== false ? "checked" : ""} ${admin ? "" : "disabled"}>
+          <span><b>SAP 提单逐步截图存档</b>（每次提单按步骤保存截图至 <code>data/rpa_test_archive/</code>，正式上线大批量提单时可关闭以减少磁盘写入）</span>
         </label>
 
         ${admin ? `
@@ -1806,12 +1872,14 @@
         };
       }
 
-      // Section 2 Save: ONLY reads & submits secondary_backup_dir, backup_keep_days, auto_lock_po_arrival
+      // Section 2 Save: ONLY reads & submits backup, lock, stale alert & step archive policies
       $("#cfg-save").onclick = async () => {
         const body = {
           secondary_backup_dir: $("#cfg-sec-dir").value.trim(),
           backup_keep_days: Math.max(3, Number($("#cfg-keep-days").value || 30)),
+          sync_stale_alert_hours: Math.max(1, Math.min(720, Number($("#cfg-stale-hours")?.value || 24))),
           auto_lock_po_arrival: $("#cfg-auto-lock").checked,
+          rpa_step_archive: $("#cfg-step-archive") ? $("#cfg-step-archive").checked : true,
         };
         try {
           await api("/api/config", { method: "PUT", body });

@@ -78,17 +78,19 @@
   }
 
   function openScreenshotModal(taskId, permitNo) {
-    const src = `/api/rpa/tasks/${encodeURIComponent(taskId)}/screenshot?token=${encodeURIComponent(state.token)}&t=${Date.now()}`;
+    const src = `/api/rpa/tasks/${encodeURIComponent(taskId)}/screenshot?t=${Date.now()}`;
     openModal({
       title: `SAP 失败现场截图 · ${permitNo || taskId}`,
       size: "wide",
       body: `
         <div style="text-align:center;background:var(--color-background-secondary-default);border:1px solid var(--color-separator-border);border-radius:var(--radius-xl);padding:10px;">
-          <img src="${src}" alt="SAP 失败现场截图" style="max-width:100%;max-height:66vh;border-radius:var(--radius-lg);" onerror="this.alt='截图加载失败或已被清理';this.style.display='none';this.nextElementSibling.classList.remove('hidden');">
+          <img id="rm-shot-modal-img" alt="SAP 失败现场截图" style="max-width:100%;max-height:66vh;border-radius:var(--radius-lg);">
           <div class="muted hidden" style="padding:36px;">暂无可显示的现场截图</div>
         </div>`,
       footer: `<button type="button" class="btn btn-primary" id="rm-shot-close">关闭</button>`,
     });
+    const imgEl = $("#rm-shot-modal-img");
+    if (imgEl && PMCS.loadAuthedImg) PMCS.loadAuthedImg(imgEl, src);
     const closeBtn = $("#rm-shot-close");
     if (closeBtn) closeBtn.onclick = closeModal;
   }
@@ -653,7 +655,7 @@
     const openRpaTaskDrawer = (r) => {
       const bindOk = r.sap_username && r.has_sap_pwd && r.sap_applicant_id && r.sap_dept_code;
       const shotUrl = r.has_debug_img
-        ? `/api/rpa/tasks/${encodeURIComponent(r.task_id)}/screenshot?token=${encodeURIComponent(state.token)}&t=${Date.now()}`
+        ? `/api/rpa/tasks/${encodeURIComponent(r.task_id)}/screenshot?t=${Date.now()}`
         : "";
       openDrawer({
         title: `RPA 任务 ${r.permit_no || r.task_id}`,
@@ -674,14 +676,17 @@
           </div>
           ${r.status === "FAILED" && String(r.sap_pick_no || "").trim() ? `<div class="dr-sec-title">防重复建单提醒</div><div class="dr-err-box" style="background:var(--color-status-yellow-bg);color:var(--color-status-yellow-fg);border-color:rgba(217,119,6,0.28);">该单已在 SAP 生成领料单号 ${esc(r.sap_pick_no)}，系统已禁止自动重新建单；请直接在 SAP 核实该单审批状态，避免重复生成领料单。</div>` : ""}
           ${r.error_msg ? `<div class="dr-sec-title">异常报错原文</div><div class="dr-err-box">${esc(r.error_msg)}</div>` : ""}
-          ${shotUrl ? `<div class="dr-sec-title">SAP 失败现场截图</div><img class="dr-shot-img" src="${esc(shotUrl)}" alt="SAP现场截图" id="dr-rpa-shot">` : ""}`,
+          ${shotUrl ? `<div class="dr-sec-title">SAP 失败现场截图</div><img class="dr-shot-img" alt="SAP现场截图" id="dr-rpa-shot">` : ""}`,
         footer: `
-          ${r.permit_no ? `<a class="btn btn-sm" href="/api/permits/${encodeURIComponent(r.permit_no)}/sap-excel?token=${encodeURIComponent(state.token)}">${ICONS.fileText}<span>下载 SAP 表</span></a>` : ""}
-          ${r.sap_pdf_path ? `<a class="btn btn-sm" target="_blank" rel="noopener" href="/api/permits/${encodeURIComponent(r.permit_no)}/pdf?token=${encodeURIComponent(state.token)}">${ICONS.download}<span>查看 PDF</span></a>` : ""}
+          ${r.permit_no ? `<a class="btn btn-sm" href="javascript:void(0)" data-auth-href="/api/permits/${encodeURIComponent(r.permit_no)}/sap-excel" data-auth-mode="download" data-auth-name="${esc(r.permit_no)}_SAP表.xlsx">${ICONS.fileText}<span>下载 SAP 表</span></a>` : ""}
+          ${r.sap_pdf_path ? `<a class="btn btn-sm" href="javascript:void(0)" data-auth-href="/api/permits/${encodeURIComponent(r.permit_no)}/pdf" data-auth-mode="open" data-auth-name="${esc(r.permit_no)}.pdf">${ICONS.download}<span>查看 PDF</span></a>` : ""}
           ${r.status === "FAILED" && admin && !String(r.sap_pick_no || "").trim() ? `<button type="button" class="btn btn-sm btn-primary" id="dr-rpa-retry">重新排队重试</button>` : ""}`,
       });
       const shotEl = $("#dr-rpa-shot");
-      if (shotEl) shotEl.onclick = () => openScreenshotModal(r.task_id, r.permit_no);
+      if (shotEl) {
+        if (shotUrl && PMCS.loadAuthedImg) PMCS.loadAuthedImg(shotEl, shotUrl);
+        shotEl.onclick = () => openScreenshotModal(r.task_id, r.permit_no);
+      }
       const retryEl = $("#dr-rpa-retry");
       if (retryEl) retryEl.onclick = () => retrySingleTask(r.task_id);
     };
@@ -789,7 +794,7 @@
             if (canRetry) {
               primary = `<button type="button" class="btn btn-xs btn-tonal" data-rm-retry="${esc(r.task_id)}">重试</button>`;
             } else if (r.sap_pdf_path) {
-              primary = `<a class="btn btn-xs btn-tonal" target="_blank" rel="noopener" href="/api/permits/${encodeURIComponent(r.permit_no)}/pdf?token=${encodeURIComponent(state.token)}">PDF</a>`;
+              primary = `<a class="btn btn-xs btn-tonal" href="javascript:void(0)" data-auth-href="/api/permits/${encodeURIComponent(r.permit_no)}/pdf" data-auth-mode="open" data-auth-name="${esc(r.permit_no)}.pdf">PDF</a>`;
             }
             return `
               <div class="row-ops">
@@ -820,8 +825,8 @@
             openRowActionMenu(btn, [
               { label: "查看执行详情", icon: ICONS.eye, onClick: () => openRpaTaskDrawer(r) },
               r.has_debug_img ? { label: "查看失败截图", icon: ICONS.alert, onClick: () => openScreenshotModal(r.task_id, r.permit_no) } : null,
-              r.permit_no ? { label: "下载 SAP 表", icon: ICONS.fileText, href: `/api/permits/${encodeURIComponent(r.permit_no)}/sap-excel?token=${encodeURIComponent(state.token)}` } : null,
-              r.sap_pdf_path ? { label: "查看 PDF", icon: ICONS.download, href: `/api/permits/${encodeURIComponent(r.permit_no)}/pdf?token=${encodeURIComponent(state.token)}`, target: "_blank" } : null,
+              r.permit_no ? { label: "下载 SAP 表", icon: ICONS.fileText, onClick: () => PMCS.downloadAuthedFile(`/api/permits/${encodeURIComponent(r.permit_no)}/sap-excel`, `${r.permit_no}_SAP表.xlsx`).catch((e) => toast(e.message, "error")) } : null,
+              r.sap_pdf_path ? { label: "查看 PDF", icon: ICONS.download, onClick: () => PMCS.openAuthedFile(`/api/permits/${encodeURIComponent(r.permit_no)}/pdf`, `${r.permit_no}.pdf`).catch((e) => toast(e.message, "error")) } : null,
               r.status === "FAILED" && admin && !String(r.sap_pick_no || "").trim() ? { sep: true } : null,
               r.status === "FAILED" && admin && !String(r.sap_pick_no || "").trim() ? { label: "重新排队重试", icon: ICONS.refresh, onClick: () => retrySingleTask(r.task_id) } : null,
             ]);

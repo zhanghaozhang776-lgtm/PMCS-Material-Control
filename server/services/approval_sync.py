@@ -33,39 +33,57 @@ STATUS_WAITING_EXCEL = "等待Excel确认"
 _SKIP_PERMIT_STATUS = ("CANCELLED", "EXPIRED", "SUCCESS")
 
 
-def _aggregate_by_pick_no(conn) -> dict[str, str]:
+def _aggregate_by_pick_no(conn) -> dict[str, dict]:
     """
-    把同一领料单号的多行明细聚合成一个审批状态。
-    取"最保守"的结果：任一行拒绝 → 拒绝；全部批准 → 批准；否则准备中。
+    把同一领料单号的多行明细聚合成审批与过账摘要：
+    - status：任一行拒绝 → 拒绝；全部批准 → 待打印PDF；否则准备中。
+    - all_posted：所有未删除明细均已标 posted_flag='X' → True（SAP 已过账发料，可自动核销）。
+    - material_doc：提取 SAP 过账物料凭证号（若无则回退单号）。
     """
     rows = conn.execute(
-        "SELECT pick_no, approval_status FROM sap_picking_records WHERE pick_no != ''"
+        """
+        SELECT pick_no, approval_status, posted_flag, deleted_flag, material_doc
+        FROM sap_picking_records
+        WHERE pick_no != ''
+        """
     ).fetchall()
 
-    grouped: dict[str, set[str]] = defaultdict(set)
+    grouped: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
-        st = (r["approval_status"] or "").strip()
-        if st:
-            grouped[r["pick_no"].strip()].add(st)
+        pno = (r["pick_no"] or "").strip()
+        if pno:
+            grouped[pno].append(dict(r))
 
-    result: dict[str, str] = {}
-    for pick_no, statuses in grouped.items():
+    result: dict[str, dict] = {}
+    for pick_no, rlist in grouped.items():
+        active_rows = [r for r in rlist if (r.get("deleted_flag") or "").strip().upper() != "X"]
+        check_rows = active_rows or rlist
+        statuses = {(r.get("approval_status") or "").strip() for r in check_rows if (r.get("approval_status") or "").strip()}
         if any(s == "拒绝" for s in statuses):
-            result[pick_no] = STATUS_REJECTED
-        elif all(s == "批准" for s in statuses):
-            result[pick_no] = STATUS_APPROVED_NEED_PDF
+            agg_status = STATUS_REJECTED
+        elif statuses and all(s == "批准" for s in statuses):
+            agg_status = STATUS_APPROVED_NEED_PDF
         elif any(s in ("批准", STATUS_APPROVED_NEED_PDF) for s in statuses):
-            # 部分行批准、部分行仍在审批：保守等待
-            result[pick_no] = STATUS_PREPARING
+            agg_status = STATUS_PREPARING
         else:
-            result[pick_no] = STATUS_PREPARING
+            agg_status = STATUS_PREPARING
+
+        all_posted = bool(active_rows) and all((r.get("posted_flag") or "").strip().upper() == "X" for r in active_rows)
+        mat_doc = next(((r.get("material_doc") or "").strip() for r in active_rows if (r.get("material_doc") or "").strip()), "")
+        result[pick_no] = {
+            "status": agg_status,
+            "all_posted": all_posted,
+            "material_doc": mat_doc or pick_no,
+        }
     return result
 
 
 def sync_approval_from_picking_records() -> dict:
     """
-    用 sap_picking_records 的最新审批状态回写 issue_permit。
-    返回统计：{checked, updated, approved, rejected, preparing, not_found, skipped}
+    用 sap_picking_records 的最新审批与过账状态回写 issue_permit 与 sap_rpa_queue：
+    1. SAP 已过账（posted_flag='X'）→ 自动核销 issue_permit / issue_audit_trail / sap_rpa_queue 并核减项目预留；
+    2. OA 已拒绝（拒绝）→ 自动释放锁单（issue_permit 置 CANCELLED、留痕置 CANCELLED、队列置终态）；
+    3. 审批状态回写按 permit_no / sap_pick_no / batch_id 联动多行批次。
     """
     ts = now_str()
     stats = {
@@ -74,6 +92,7 @@ def sync_approval_from_picking_records() -> dict:
         "approved": 0,
         "rejected": 0,
         "preparing": 0,
+        "posted_reconciled": 0,
         "not_found": 0,
         "skipped": 0,
         "details": [],
@@ -84,7 +103,8 @@ def sync_approval_from_picking_records() -> dict:
         permits = [
             dict(r) for r in conn.execute(
                 f"""
-                SELECT permit_no, sap_pick_no, sap_approval_status, sap_pdf_path, status
+                SELECT permit_no, rpa_batch_id, project_code, sap_code, storage_loc, req_qty,
+                       sap_pick_no, sap_approval_status, sap_pdf_path, sap_doc_no, status
                 FROM issue_permit
                 WHERE sap_pick_no != ''
                   AND status NOT IN ({",".join("?" for _ in _SKIP_PERMIT_STATUS)})
@@ -101,24 +121,20 @@ def sync_approval_from_picking_records() -> dict:
         for p in permits:
             stats["checked"] += 1
             pick_no = (p["sap_pick_no"] or "").strip()
+            batch_id = (p.get("rpa_batch_id") or "").strip()
             if not pick_no:
                 stats["skipped"] += 1
                 continue
 
-            # 已有 PDF：说明流程已走完，不再被 Excel 覆盖
-            if (p["sap_pdf_path"] or "").strip():
-                stats["skipped"] += 1
-                continue
-
-            new_status = by_pick.get(pick_no)
-            if not new_status:
-                # Excel 快照里还没有这张单：说明当天的 Excel 尚未包含它（刚建单或 Excel 未更新）。
-                # 注意：不能覆盖已有的确定结论——若之前已通过 SAP 查询确认「拒绝」等终态，
-                # 或人工已处理，一律保留，避免把真实结果冲掉。
+            info = by_pick.get(pick_no)
+            if not info:
+                # 已有 PDF 且 Excel 暂未含此单：保留现状
+                if (p["sap_pdf_path"] or "").strip():
+                    stats["skipped"] += 1
+                    continue
                 stats["not_found"] += 1
                 cur = (p["sap_approval_status"] or "").strip()
                 if cur in (STATUS_REJECTED, STATUS_APPROVED_NEED_PDF, "批准", "失败"):
-                    # 已有明确结论，保留不动
                     stats["skipped"] += 1
                     stats["details"].append({
                         "permit_no": p["permit_no"],
@@ -139,8 +155,8 @@ def sync_approval_from_picking_records() -> dict:
                         ),
                     )
                     conn.execute(
-                        "UPDATE sap_rpa_queue SET approval_status=?, step_msg=?, updated_at=? WHERE permit_no=?",
-                        (STATUS_WAITING_EXCEL, "等待 Excel 快照确认审批状态", ts, p["permit_no"]),
+                        "UPDATE sap_rpa_queue SET approval_status=?, step_msg=?, updated_at=? WHERE permit_no=? OR sap_pick_no=? OR (? != '' AND batch_id=?)",
+                        (STATUS_WAITING_EXCEL, "等待 Excel 快照确认审批状态", ts, p["permit_no"], pick_no, batch_id, batch_id),
                     )
                     stats["updated"] += 1
                     stats["details"].append({
@@ -153,6 +169,105 @@ def sync_approval_from_picking_records() -> dict:
                     stats["skipped"] += 1
                 continue
 
+            # [优先 1] SAP 已过账发料（posted_flag='X'）→ 即使已有 PDF 也自动核销放行单并核减项目预留
+            if info["all_posted"]:
+                final_doc = (p.get("sap_doc_no") or "").strip() or info["material_doc"] or pick_no
+                conn.execute(
+                    "UPDATE issue_permit SET status='SUCCESS', sap_approval_status='批准', sap_doc_no=?, sap_error_msg='', updated_at=? WHERE permit_no=?",
+                    (final_doc, ts, p["permit_no"]),
+                )
+                conn.execute(
+                    """
+                    UPDATE issue_audit_trail
+                    SET exec_status='SUCCESS', sap_doc_no=?
+                    WHERE permit_no IN (?, ?) AND sap_code=? AND storage_loc=?
+                      AND exec_status NOT IN ('SUCCESS', 'CANCELLED')
+                    """,
+                    (final_doc, p["permit_no"], batch_id or p["permit_no"], p["sap_code"], p["storage_loc"]),
+                )
+                conn.execute(
+                    """
+                    UPDATE sap_rpa_queue
+                    SET status='SUCCESS', approval_status='批准', sap_doc_no=?,
+                        step_msg='SAP 已过账发料，系统自动核销', finished_at=COALESCE(NULLIF(finished_at,''), ?), updated_at=?
+                    WHERE permit_no=? OR sap_pick_no=? OR (? != '' AND batch_id=?)
+                    """,
+                    (final_doc, ts, ts, p["permit_no"], pick_no, batch_id, batch_id),
+                )
+                resv = conn.execute(
+                    "SELECT * FROM project_reservation WHERE project_code=? AND sap_code=? AND storage_loc=?",
+                    (p["project_code"], p["sap_code"], p["storage_loc"]),
+                ).fetchone()
+                if resv and float(resv["remaining_qty"]) > 0:
+                    deduct = min(float(resv["remaining_qty"]), float(p["req_qty"] or 0))
+                    if deduct > 0:
+                        new_cons = round(float(resv["consumed_qty"]) + deduct, 4)
+                        new_rem = max(0.0, round(float(resv["target_qty"]) - new_cons, 4))
+                        new_arr = max(0.0, round(float(resv["arrived_locked_qty"] or 0) - deduct, 4))
+                        new_arr = min(new_arr, new_rem)
+                        conn.execute(
+                            "UPDATE project_reservation SET consumed_qty=?, remaining_qty=?, arrived_locked_qty=?, updated_by=?, updated_at=? WHERE id=?",
+                            (new_cons, new_rem, new_arr, "系统自动核销", ts, resv["id"]),
+                        )
+                        conn.execute(
+                            "INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                            (
+                                p["project_code"], p["sap_code"], p["storage_loc"],
+                                "领料核减", float(resv["remaining_qty"]), new_rem,
+                                f"SAP过账自动核销:{pick_no}/{p['permit_no']}", "系统自动核销", ts,
+                            ),
+                        )
+                stats["updated"] += 1
+                stats["posted_reconciled"] += 1
+                stats["details"].append({
+                    "permit_no": p["permit_no"],
+                    "sap_pick_no": pick_no,
+                    "from": f"{p['status']}/{p['sap_approval_status']}",
+                    "to": "SUCCESS/已过账核销",
+                })
+                continue
+
+            new_status = info["status"]
+
+            # [优先 2] OA 审批已拒绝 → 自动释放锁单并终结队列，避免长期占锁停留在 QUEUED/WAIT_APPROVAL
+            if new_status == STATUS_REJECTED:
+                conn.execute(
+                    "UPDATE issue_permit SET status='CANCELLED', sap_approval_status=?, sap_error_msg=?, updated_at=? WHERE permit_no=?",
+                    (STATUS_REJECTED, "OA 审批已拒绝，已自动释放锁单", ts, p["permit_no"]),
+                )
+                conn.execute(
+                    """
+                    UPDATE issue_audit_trail
+                    SET exec_status='CANCELLED'
+                    WHERE permit_no IN (?, ?) AND sap_code=? AND storage_loc=?
+                      AND exec_status NOT IN ('SUCCESS', 'CANCELLED')
+                    """,
+                    (p["permit_no"], batch_id or p["permit_no"], p["sap_code"], p["storage_loc"]),
+                )
+                conn.execute(
+                    """
+                    UPDATE sap_rpa_queue
+                    SET status='FAILED', approval_status=?, step_msg='OA 审批已拒绝，已自动释放锁单',
+                        error_msg='SAP/OA 审批已拒绝', updated_at=?
+                    WHERE permit_no=? OR sap_pick_no=? OR (? != '' AND batch_id=?)
+                    """,
+                    (STATUS_REJECTED, ts, p["permit_no"], pick_no, batch_id, batch_id),
+                )
+                stats["updated"] += 1
+                stats["rejected"] += 1
+                stats["details"].append({
+                    "permit_no": p["permit_no"],
+                    "sap_pick_no": pick_no,
+                    "from": f"{p['status']}/{p['sap_approval_status']}",
+                    "to": "CANCELLED/拒绝",
+                })
+                continue
+
+            # 已有 PDF 且尚未过账：审批状态保留「批准」，不覆盖回「待打印PDF」
+            if (p["sap_pdf_path"] or "").strip():
+                stats["skipped"] += 1
+                continue
+
             if new_status == p["sap_approval_status"]:
                 stats["skipped"] += 1
                 continue
@@ -163,19 +278,16 @@ def sync_approval_from_picking_records() -> dict:
             )
             q_msg = {
                 STATUS_APPROVED_NEED_PDF: "Excel 快照确认已批准，等待拉取 PDF",
-                STATUS_REJECTED: "Excel 快照确认已拒绝",
                 STATUS_PREPARING: "Excel 快照显示仍在审批中",
             }.get(new_status, f"Excel 快照状态：{new_status}")
             conn.execute(
-                "UPDATE sap_rpa_queue SET approval_status=?, step_msg=?, updated_at=? WHERE permit_no=?",
-                (new_status, q_msg, ts, p["permit_no"]),
+                "UPDATE sap_rpa_queue SET approval_status=?, step_msg=?, updated_at=? WHERE permit_no=? OR sap_pick_no=? OR (? != '' AND batch_id=?)",
+                (new_status, q_msg, ts, p["permit_no"], pick_no, batch_id, batch_id),
             )
 
             stats["updated"] += 1
             if new_status == STATUS_APPROVED_NEED_PDF:
                 stats["approved"] += 1
-            elif new_status == STATUS_REJECTED:
-                stats["rejected"] += 1
             else:
                 stats["preparing"] += 1
             stats["details"].append({
@@ -187,7 +299,7 @@ def sync_approval_from_picking_records() -> dict:
 
     if stats["updated"]:
         logger.info(
-            "审批状态回写完成：更新 %s 条（批准待打印 %s / 拒绝 %s / 准备中 %s）",
-            stats["updated"], stats["approved"], stats["rejected"], stats["preparing"],
+            "审批与过账状态回写完成：更新 %s 条（过账核销 %s / 批准待打印 %s / 拒绝释锁 %s / 准备中 %s）",
+            stats["updated"], stats["posted_reconciled"], stats["approved"], stats["rejected"], stats["preparing"],
         )
     return stats

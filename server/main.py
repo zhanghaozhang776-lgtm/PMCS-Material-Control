@@ -1399,6 +1399,71 @@ def update_admin_role_permissions(req: UpdateRolePermsReq, admin: dict = Depends
 
 
 # ==================== Dashboard ====================
+def _compute_data_health(conn, cfg: dict | None = None) -> dict:
+    """统计 Excel 数据源新鲜度（过期预警）与 SAP 领料缺失主数据映射情况"""
+    c = cfg or load_config()
+    threshold_h = max(1, int(c.get("sync_stale_alert_hours") or 24))
+    now_dt = datetime.now()
+
+    def _source_status(key: str, label: str, keywords: tuple[str, ...]) -> dict:
+        rows = conn.execute("SELECT file_type, file_name, ingested_at FROM file_ingest_log ORDER BY id DESC LIMIT 120").fetchall()
+        matched = None
+        for r in rows:
+            hay = f"{r['file_type'] or ''} {r['file_name'] or ''}".lower()
+            if any(k in hay for k in keywords):
+                matched = dict(r)
+                break
+        if not matched or not matched.get("ingested_at"):
+            return {
+                "key": key,
+                "label": label,
+                "file_name": "",
+                "ingested_at": "",
+                "hours_ago": None,
+                "is_stale": True,
+                "reason": "尚未导入过该数据源",
+            }
+        ing_str = str(matched["ingested_at"]).strip()
+        hours_ago = None
+        try:
+            dt = datetime.strptime(ing_str[:19], "%Y-%m-%d %H:%M:%S")
+            hours_ago = round(max(0.0, (now_dt - dt).total_seconds() / 3600.0), 1)
+        except Exception:
+            hours_ago = None
+        is_stale = (hours_ago is None) or (hours_ago >= threshold_h)
+        return {
+            "key": key,
+            "label": label,
+            "file_name": matched.get("file_name") or "",
+            "ingested_at": ing_str,
+            "hours_ago": hours_ago,
+            "is_stale": is_stale,
+            "reason": f"已超过 {threshold_h} 小时未刷新" if is_stale else "正常",
+        }
+
+    sources = [
+        _source_status("material_summary", "物料库存与领料汇总", ("material", "物料", "主数据", "stock", "picking", "ai-material")),
+        _source_status("purchase_list", "采购在途与到货清单", ("purchase", "采购", "po", "在途")),
+    ]
+    mdm_row = conn.execute(
+        """
+        SELECT COUNT(*) AS row_cnt, COUNT(DISTINCT s.sap_code) AS code_cnt
+        FROM sap_picking_records s
+        LEFT JOIN mdm_material_map m ON m.sap_code = s.sap_code
+        WHERE m.sap_code IS NULL AND COALESCE(s.sap_code, '') != ''
+        """
+    ).fetchone()
+    return {
+        "stale_threshold_hours": threshold_h,
+        "has_stale": any(s["is_stale"] for s in sources),
+        "sources": sources,
+        "missing_mdm": {
+            "rows": int(mdm_row["row_cnt"] or 0) if mdm_row else 0,
+            "distinct_codes": int(mdm_row["code_cnt"] or 0) if mdm_row else 0,
+        },
+    }
+
+
 @app.get("/api/dashboard/summary")
 def dashboard_summary(storage_loc: str = "1001", user: dict = Depends(require_module("dashboard"))):
     with db_read() as conn:
@@ -1488,11 +1553,13 @@ def dashboard_summary(storage_loc: str = "1001", user: dict = Depends(require_mo
             "SELECT order_no, MAX(order_desc) AS order_desc, COUNT(*) AS cnt FROM sap_picking_records WHERE order_no != '' GROUP BY order_no ORDER BY cnt DESC LIMIT 12"
         ).fetchall()]
         cfg = load_config()
+        data_health = _compute_data_health(conn, cfg)
 
     picking_projects = cfg.get("picking_projects") or reserved_projects or ["HB", "FB", "FB-运动台"]
     plants = cfg.get("plants") or [cfg.get("default_plant", "3300")]
     picking_orders = cfg.get("picking_orders") or [{"order_no": o["order_no"], "desc": o["order_desc"], "project_code": ""} for o in recent_orders]
     return {
+        "data_health": data_health,
         "sap_defaults": {
             "default_plant": cfg.get("default_plant", "3300"),
             "plants": plants,
@@ -2342,10 +2409,15 @@ def _create_single_permit_in_conn(
         ),
     )
     if create_queue:
-        conn.execute(
-            "INSERT INTO sap_rpa_queue (task_id, permit_no, batch_id, user_id, task_type, status, created_at) VALUES (?, ?, ?, ?, 'CREATE_PICK', 'QUEUED', ?)",
-            (f"TASK-{fno}", fno, fno, user["id"], ts),
-        )
+        dup_q = conn.execute(
+            "SELECT 1 FROM sap_rpa_queue WHERE task_id=? OR (batch_id != '' AND batch_id=?) LIMIT 1",
+            (f"TASK-{fno}", fno),
+        ).fetchone()
+        if not dup_q:
+            conn.execute(
+                "INSERT INTO sap_rpa_queue (task_id, permit_no, batch_id, user_id, task_type, status, created_at) VALUES (?, ?, ?, ?, 'CREATE_PICK', 'QUEUED', ?)",
+                (f"TASK-{fno}", fno, fno, user["id"], ts),
+            )
     return {"ok": True, "permit_no": row_key, "flow_no": fno, "sap_code": sap_code}
 
 
@@ -2499,10 +2571,15 @@ def batch_apply_permits(req: BatchPermitReq, user: dict = Depends(require_module
                 raise HTTPException(status_code=400, detail=res.get("message", "创建流程单失败"))
             created.append({"line_no": idx, "permit_no": res["permit_no"], "sap_code": res["sap_code"], "req_qty": it.req_qty})
         if req.auto_dispatch_sap:
-            conn.execute(
-                "INSERT INTO sap_rpa_queue (task_id, permit_no, batch_id, user_id, task_type, status, created_at) VALUES (?, ?, ?, ?, 'CREATE_PICK', 'QUEUED', ?)",
-                (f"TASK-{flow_no}", flow_no, flow_no, user["id"], ts),
-            )
+            dup_q = conn.execute(
+                "SELECT 1 FROM sap_rpa_queue WHERE task_id=? OR (batch_id != '' AND batch_id=?) LIMIT 1",
+                (f"TASK-{flow_no}", flow_no),
+            ).fetchone()
+            if not dup_q:
+                conn.execute(
+                    "INSERT INTO sap_rpa_queue (task_id, permit_no, batch_id, user_id, task_type, status, created_at) VALUES (?, ?, ?, ?, 'CREATE_PICK', 'QUEUED', ?)",
+                    (f"TASK-{flow_no}", flow_no, flow_no, user["id"], ts),
+                )
 
     kicked = kick_rpa_after_submit(f"flow {flow_no} x{len(created)}") if req.auto_dispatch_sap else False
     return {
@@ -3677,9 +3754,31 @@ def robot_sync_heartbeat(req: RobotHeartbeatReq, _ok: bool = Depends(_verify_rob
                     )
                     bid_val = (sr["batch_id"] or sr["permit_no"] or "")
                     wconn.execute(
-                        "UPDATE issue_permit SET status='FAILED', sap_approval_status='失败', sap_error_msg=?, updated_at=? WHERE (permit_no=? OR rpa_batch_id=?) AND status='RUNNING'",
-                        (msg, ts, sr["permit_no"], bid_val),
+                        "UPDATE issue_permit SET status='FAILED', sap_approval_status='失败', sap_error_msg=?, updated_at=? WHERE (permit_no=? OR (? != '' AND rpa_batch_id=?)) AND status='RUNNING'",
+                        (msg, ts, sr["permit_no"], bid_val, bid_val),
                     )
+                # 兜底自愈：若队列已回收/无 RUNNING 任务，但 issue_permit 仍残留超时僵尸 RUNNING，一并联动回收
+                orphan_running = wconn.execute(
+                    """
+                    SELECT permit_no, rpa_batch_id FROM issue_permit
+                    WHERE status='RUNNING' AND COALESCE(sap_pick_no, '') = ''
+                      AND updated_at != '' AND updated_at < ?
+                    """,
+                    (cutoff,),
+                ).fetchall()
+                for op in orphan_running:
+                    pno_o = op["permit_no"]
+                    bid_o = (op["rpa_batch_id"] or "").strip()
+                    has_active_q = wconn.execute(
+                        "SELECT 1 FROM sap_rpa_queue WHERE (permit_no=? OR (? != '' AND batch_id=?)) AND status='RUNNING' LIMIT 1",
+                        (pno_o, bid_o, bid_o),
+                    ).fetchone()
+                    if not has_active_q:
+                        msg_o = "上次执行异常中断（超10分钟无进展），已自动回收为失败，请点击重试"
+                        wconn.execute(
+                            "UPDATE issue_permit SET status='FAILED', sap_approval_status='失败', sap_error_msg=?, updated_at=? WHERE permit_no=? AND status='RUNNING'",
+                            (msg_o, ts, pno_o),
+                        )
         except Exception:
             pass
     with db_read() as conn:
@@ -5058,9 +5157,69 @@ async def upload_excel_data(
 
 @app.get("/api/data/logs")
 def ingest_logs(user: dict = Depends(require_module("sync"))):
+    cfg = load_config()
     with db_read() as conn:
         rows = conn.execute("SELECT * FROM file_ingest_log ORDER BY id DESC LIMIT 500").fetchall()
-    return {"items": [dict(r) for r in rows]}
+        data_health = _compute_data_health(conn, cfg)
+    return {"items": [dict(r) for r in rows], "data_health": data_health}
+
+
+@app.get("/api/data/missing-mdm/export")
+def export_missing_mdm_excel(user: dict = Depends(require_module("sync"))):
+    """导出 SAP 领料记录中缺失 mdm_material_map 主数据映射的 SAP 编码清单 (.xlsx)"""
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    with db_read() as conn:
+        rows = conn.execute(
+            """
+            SELECT s.sap_code,
+                   MAX(COALESCE(s.material_desc, '')) AS material_desc,
+                   COUNT(*) AS record_cnt,
+                   MAX(COALESCE(s.storage_loc, '')) AS storage_loc,
+                   MAX(COALESCE(s.pick_no, '')) AS latest_pick_no,
+                   MAX(COALESCE(s.create_date, '')) AS latest_create_date
+            FROM sap_picking_records s
+            LEFT JOIN mdm_material_map m ON m.sap_code = s.sap_code
+            WHERE m.sap_code IS NULL AND COALESCE(s.sap_code, '') != ''
+            GROUP BY s.sap_code
+            ORDER BY record_cnt DESC, s.sap_code ASC
+            """
+        ).fetchall()
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "缺失主数据映射清单"
+    headers = ["SAP物料编码", "SAP领料描述", "出现领料行数", "库位", "最近关联领料单号", "最近领料日期"]
+    ws.append(headers)
+    h_fill = PatternFill(start_color="1D4ED8", end_color="1D4ED8", fill_type="solid")
+    h_font = Font(color="FFFFFF", bold=True)
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = h_fill
+        cell.font = h_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    for r in rows:
+        ws.append([
+            r["sap_code"],
+            r["material_desc"],
+            int(r["record_cnt"] or 0),
+            r["storage_loc"],
+            r["latest_pick_no"],
+            r["latest_create_date"],
+        ])
+    for col_idx, width in enumerate((22, 42, 14, 10, 18, 16), start=1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(col_idx)].width = width
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    fname = f"缺失MDM主数据映射清单_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+    enc_name = quote(fname)
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{enc_name}"},
+    )
 
 
 @app.post("/api/backup/run")
@@ -5120,6 +5279,8 @@ class UpdateConfigReq(BaseModel):
     rpa_poll_interval_min: Optional[int] = None
     rpa_poll_sap_username: Optional[str] = None
     rpa_poll_sap_password: Optional[str] = None
+    rpa_step_archive: Optional[bool] = None
+    sync_stale_alert_hours: Optional[int] = None
 
 
 @app.put("/api/config")
@@ -5145,6 +5306,10 @@ def update_app_config(req: UpdateConfigReq, admin: dict = Depends(require_admin)
         cfg["sync_enabled"] = bool(req.sync_enabled)
     if req.auto_lock_po_arrival is not None:
         cfg["auto_lock_po_arrival"] = bool(req.auto_lock_po_arrival)
+    if req.rpa_step_archive is not None:
+        cfg["rpa_step_archive"] = bool(req.rpa_step_archive)
+    if req.sync_stale_alert_hours is not None:
+        cfg["sync_stale_alert_hours"] = max(1, min(720, int(req.sync_stale_alert_hours)))
     if req.sync_interval_minutes is not None:
         mins = int(req.sync_interval_minutes)
         if mins < 1:

@@ -2539,8 +2539,8 @@
     if (!pno) return `<span class="muted">-</span>`;
     if (hasPdf) {
       return `<div class="row-ops" style="justify-content:flex-start;">
-        <a class="btn btn-xs btn-primary" target="_blank" rel="noopener noreferrer" href="/api/sap-picking/pdf/${encodeURIComponent(pno)}?token=${encodeURIComponent(state.token)}" data-tip="在线预览领料单 ${esc(pno)} PDF">PDF</a>
-        <a class="btn-icon-sm" href="/api/sap-picking/pdf/${encodeURIComponent(pno)}?download=1&token=${encodeURIComponent(state.token)}" data-tip="下载 PDF">${ICONS.download}</a>
+        <a class="btn btn-xs btn-primary" href="javascript:void(0)" data-auth-href="/api/sap-picking/pdf/${encodeURIComponent(pno)}" data-auth-mode="open" data-auth-name="${esc(pno)}.pdf" data-tip="在线预览领料单 ${esc(pno)} PDF">PDF</a>
+        <a class="btn-icon-sm" href="javascript:void(0)" data-auth-href="/api/sap-picking/pdf/${encodeURIComponent(pno)}?download=1" data-auth-mode="download" data-auth-name="${esc(pno)}.pdf" data-tip="下载 PDF">${ICONS.download}</a>
         ${isAdmin() && canExport ? `<button type="button" class="btn-icon-sm" data-sap-fetch="${esc(pno)}" data-sap-plant="${esc(plant || "3300")}" data-sap-force="1" data-tip="重新从 SAP 拉取最新 PDF">${ICONS.refresh}</button>` : ""}
       </div>`;
     }
@@ -2573,13 +2573,14 @@
           });
           if (res.status === "READY") {
             toast(`领料单 ${pickNo} 已就绪，正在打开预览`, "ok");
-            window.open(`/api/sap-picking/pdf/${encodeURIComponent(pickNo)}?token=${encodeURIComponent(state.token)}`, "_blank", "noopener,noreferrer");
+            PMCS.openAuthedFile(`/api/sap-picking/pdf/${encodeURIComponent(pickNo)}`, `${pickNo}.pdf`).catch((err) => toast(err.message || "预览失败", "error"));
             if (typeof onReload === "function") onReload();
             return;
           }
           toast(res.message || `已通知 SAP 导出领料单 ${pickNo}，请稍候...`, "ok");
           const deadline = Date.now() + 240000;
           let finished = false;
+          let netErrCount = 0;
           while (Date.now() < deadline) {
             if (!btn.isConnected) {
               finished = true;
@@ -2590,22 +2591,35 @@
               finished = true;
               break;
             }
-            const st = await api(`/api/sap-picking/fetch-pdf/${encodeURIComponent(pickNo)}/status`);
+            let st;
+            try {
+              st = await api(`/api/sap-picking/fetch-pdf/${encodeURIComponent(pickNo)}/status`);
+              netErrCount = 0;
+            } catch (pollErr) {
+              netErrCount += 1;
+              if (netErrCount <= 4) {
+                btn.textContent = "服务重连中...";
+                continue;
+              }
+              throw pollErr;
+            }
             if (st.status === "READY") {
               finished = true;
               toast(`领料单 ${pickNo} 导出成功，正在打开查看`, "ok");
-              window.open(`/api/sap-picking/pdf/${encodeURIComponent(pickNo)}?token=${encodeURIComponent(state.token)}`, "_blank", "noopener,noreferrer");
+              PMCS.openAuthedFile(`/api/sap-picking/pdf/${encodeURIComponent(pickNo)}`, `${pickNo}.pdf`).catch((err) => toast(err.message || "预览失败", "error"));
               if (typeof onReload === "function") onReload();
               return;
             }
             if (st.status === "FAILED") {
               finished = true;
               toast(`领料单 ${pickNo} 导出失败：${st.error || st.message || "未知错误"}`, "error");
+              if (typeof onReload === "function") onReload();
               break;
             }
             if (st.status === "NONE") {
               finished = true;
-              toast(`领料单 ${pickNo} 导出状态已重置，请重新点击尝试`, "error");
+              toast(`主服务可能刚重启或状态已重置，正在刷新列表，请确认后重试`, "warn");
+              if (typeof onReload === "function") onReload();
               break;
             }
             btn.textContent = st.status === "RUNNING" ? "SAP导出中..." : "排队导出中...";
