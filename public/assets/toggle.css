@@ -1,0 +1,80 @@
+/* =====================================================================
+   明暗主题切换开关
+   下方为用户提供的 Uiverse.io（Madflows）代码，原样保留；
+   为避免 .checkbox / .slider 这类通用类名影响其它页面元素，
+   只在外层加了 .theme-toggle 作用域，并用 scale 缩放到导航栏尺寸。
+   约定：勾选 = 浅色（白天），未勾选 = 深色（夜间，滑块显示月亮）
+   ===================================================================== */
+
+/* From Uiverse.io by Madflows */
+.theme-toggle .toggle-switch {
+  position: relative;
+  width: 100px;
+  height: 50px;
+  --light: #d8dbe0;
+  --dark: #28292c;
+  --link: rgb(27, 129, 112);
+  --link-hover: rgb(24, 94, 82);
+}
+
+.theme-toggle .switch-label {
+  position: absolute;
+  width: 100%;
+  height: 50px;
+  background-color: var(--dark);
+  border-radius: 25px;
+  cursor: pointer;
+  border: 3px solid var(--dark);
+}
+
+.theme-toggle .checkbox {
+  position: absolute;
+  display: none;
+}
+
+.theme-toggle .slider {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  border-radius: 25px;
+  -webkit-transition: 0.3s;
+  transition: 0.3s;
+}
+
+.theme-toggle .checkbox:checked ~ .slider {
+  background-color: var(--light);
+}
+
+.theme-toggle .slider::before {
+  content: "";
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  width: 25px;
+  height: 25px;
+  border-radius: 50%;
+  -webkit-box-shadow: inset 12px -4px 0px 0px var(--light);
+  box-shadow: inset 12px -4px 0px 0px var(--light);
+  background-color: var(--dark);
+  -webkit-transition: 0.3s;
+  transition: 0.3s;
+}
+
+.theme-toggle .checkbox:checked ~ .slider::before {
+  -webkit-transform: translateX(50px);
+  -ms-transform: translateX(50px);
+  transform: translateX(50px);
+  background-color: var(--dark);
+  -webkit-box-shadow: none;
+  box-shadow: none;
+}
+
+/* ---- 包装层：把 100×50 的原尺寸缩放到 --tt-w 宽度，不改动原代码 ---- */
+.theme-toggle { --tt-scale: .56; position: relative; display: inline-block; flex: none; width: calc(106px * var(--tt-scale)); height: calc(56px * var(--tt-scale)); border-radius: 999px; }
+.theme-toggle .toggle-switch { transform: scale(var(--tt-scale)); transform-origin: 0 0; }
+.theme-toggle:has(.checkbox:focus-visible) { outline: 2px solid #5b8cff; outline-offset: 3px; }
+.theme-toggle .checkbox:focus-visible ~ .slider { outline: none; }
+/* 键盘可达：用视觉隐藏代替 display:none 的效果，同时保持原代码不变 */
+.theme-toggle input.checkbox { display: block; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+@media (prefers-reduced-motion: reduce) { .theme-toggle .slider, .theme-toggle .slider::before { transition: none; } }
+.pnav-theme .theme-toggle, .theme-row .theme-toggle { box-shadow: 0 0 0 1px rgba(255,255,255,.14); }

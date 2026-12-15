@@ -1,0 +1,2237 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PMCS SAP 自动领料助手 (:8010)</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%232b7fff'/%3E%3Cstop offset='1' stop-color='%23155dfc'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M9 12h14v9a2 2 0 0 1-2 2H11a2 2 0 0 1-2-2v-9zm7-5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm0 4v1m-4 5h.01M20 17h.01' stroke='%23fff' stroke-width='2' stroke-linecap='round' fill='none'/%3E%3C/svg%3E">
+<script>
+  try {
+    var t = localStorage.getItem("pmcs-robot-theme") || "light";
+    var isDark = t === "dark";
+    document.documentElement.classList.toggle("dark", isDark);
+    document.documentElement.dataset.theme = isDark ? "dark" : "light";
+  } catch (e) {}
+</script>
+<style>
+:root {
+  color-scheme: light;
+  --color-background-full: #F4F6F9;
+  --color-topbar-bg: rgba(244, 246, 249, 0.86);
+  --color-surface-card: #FFFFFF;
+  --color-background-primary-default: #FFFFFF;
+  --color-background-primary-hover: #F8FAFC;
+  --color-background-secondary-default: #F8FAFC;
+  --color-background-secondary-hover: #F1F5F9;
+  --color-background-tertiary-default: #E2E8F0;
+  --color-stat-card-icon-background: #F8FAFC;
+  --color-surface-elevated: #FFFFFF;
+
+  --color-text-primary: #0F172A;
+  --color-text-secondary: #64748B;
+  --color-text-tertiary: #94A3B8;
+  --color-text-placeholder: #94A3B8;
+  --color-text-error-primary: #B42318;
+  --color-text-success-primary: #027A48;
+  --color-text-warning-primary: #B54708;
+
+  --color-border-card: rgba(15, 23, 42, 0.06);
+  --color-border-button-default: #E2E8F0;
+  --color-border-button-hover: #CBD5E1;
+  --color-border-button-white: rgba(15, 23, 42, 0.06);
+  --color-separator-border: rgba(15, 23, 42, 0.07);
+  --color-separator-soft: rgba(15, 23, 42, 0.05);
+  --color-accent-50: #EFF8FF;
+  --color-accent-200: #B2DDFF;
+  --color-accent-500: #2B7FFF;
+  --color-accent-600: #155DFC;
+  --color-border-focus-ring: #2B7FFF;
+
+  --gradient-button-primary-default: linear-gradient(180deg, #2B7FFF 0%, #155DFC 100%);
+  --gradient-button-primary-hover: linear-gradient(180deg, #3392FF 0%, #2B7FFF 100%);
+  --gradient-button-primary-active: linear-gradient(180deg, #155DFC 0%, #1447E6 100%);
+  --gradient-button-danger-default: linear-gradient(180deg, #EF4444 0%, #DC2626 100%);
+  --gradient-button-danger-hover: linear-gradient(180deg, #F87171 0%, #EF4444 100%);
+  --gradient-button-danger-active: linear-gradient(180deg, #DC2626 0%, #B91C1C 100%);
+  --color-button-ghost-background: #EFF8FF;
+  --color-button-ghost-foreground: #175CD3;
+
+  --color-danger-outline-bg: #FFFFFF;
+  --color-danger-outline-fg: #B42318;
+  --color-danger-outline-border: rgba(220, 38, 38, 0.28);
+  --color-danger-outline-hover-bg: #FEF3F2;
+  --color-danger-outline-hover-border: rgba(220, 38, 38, 0.45);
+
+  --color-tonal-bg: #EFF8FF;
+  --color-tonal-fg: #175CD3;
+  --color-tonal-border: rgba(23, 92, 211, 0.16);
+  --color-tonal-hover-bg: #DBEAFE;
+  --color-tonal-hover-border: rgba(23, 92, 211, 0.28);
+
+  /* Desaturated Semantic Status Chips (Aligned with Main Platform :8000) */
+  --color-status-lime-bg: #ECFDF3;     --color-status-lime-fg: #027A48;
+  --color-status-yellow-bg: #FFFAEB;   --color-status-yellow-fg: #B54708;
+  --color-status-rose-bg: #FEF3F2;     --color-status-rose-fg: #B42318;
+  --color-status-orange-bg: #FFFAEB;   --color-status-orange-fg: #B54708;
+  --color-status-sky-bg: #F0F9FF;      --color-status-sky-fg: #026AA2;
+  --color-status-blue-bg: #EFF8FF;     --color-status-blue-fg: #175CD3;
+  --color-status-neutral-bg: #F1F5F9;  --color-status-neutral-fg: #475569;
+  --color-status-project-bg: #F1F5F9;  --color-status-project-fg: #334155;
+
+  /* Console Terminal (Light) */
+  --color-console-bg: #F8FAFC;
+  --color-console-fg: #334155;
+  --color-console-border: #E2E8F0;
+  --color-console-ts: #64748B;
+  --color-console-target: #175CD3;
+  --color-console-err: #B42318;
+
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-2lg: 10px;
+  --radius-xl: 12px;
+  --radius-2xl: 16px;
+  --radius-3xl: 20px;
+
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.03);
+  --shadow-dropdown: 0 4px 12px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-sidebar: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.03);
+  --shadow-nav-selected: 0 0 0 1px var(--color-accent-500), inset 0 1px 0 0 rgb(255 255 255 / 0.25);
+  --shadow-modal: 0 24px 64px -16px rgba(15, 23, 42, 0.22), 0 4px 16px -4px rgba(15, 23, 42, 0.10);
+
+  --font-sans: "SF Pro Text", "Inter", "Segoe UI", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "SF Pro Text", "Inter", "Segoe UI", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --ease-out: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-spring: cubic-bezier(0.34, 1.2, 0.64, 1);
+  --ease-bui-modal: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-bui-spring: cubic-bezier(0.34, 1.2, 0.64, 1);
+  --ease-bui-decel: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-bui-theme: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-bui-press: cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+:root.dark,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --color-background-full: #0F1115;
+  --color-topbar-bg: rgba(15, 17, 21, 0.86);
+  --color-surface-card: #181B20;
+  --color-background-primary-default: #181B20;
+  --color-background-primary-hover: #22262E;
+  --color-background-secondary-default: #1E222A;
+  --color-background-secondary-hover: #272C36;
+  --color-background-tertiary-default: #2E3440;
+  --color-stat-card-icon-background: #22262E;
+  --color-surface-elevated: #1E222A;
+
+  --color-text-primary: #F8FAFC;
+  --color-text-secondary: #94A3B8;
+  --color-text-tertiary: #64748B;
+  --color-text-placeholder: #64748B;
+  --color-text-error-primary: #FCA5A5;
+  --color-text-success-primary: #4ADE80;
+  --color-text-warning-primary: #FBBF24;
+
+  --color-border-card: rgba(255, 255, 255, 0.08);
+  --color-border-button-default: rgba(255, 255, 255, 0.12);
+  --color-border-button-hover: rgba(255, 255, 255, 0.22);
+  --color-border-button-white: rgba(255, 255, 255, 0.08);
+  --color-separator-border: rgba(255, 255, 255, 0.08);
+  --color-separator-soft: rgba(255, 255, 255, 0.05);
+  --color-button-ghost-background: rgba(30, 58, 138, 0.45);
+  --color-button-ghost-foreground: #93C5FD;
+
+  --color-danger-outline-bg: rgba(239, 68, 68, 0.08);
+  --color-danger-outline-fg: #FCA5A5;
+  --color-danger-outline-border: rgba(248, 113, 113, 0.32);
+  --color-danger-outline-hover-bg: rgba(239, 68, 68, 0.16);
+  --color-danger-outline-hover-border: rgba(248, 113, 113, 0.5);
+
+  --color-tonal-bg: rgba(59, 130, 246, 0.16);
+  --color-tonal-fg: #93C5FD;
+  --color-tonal-border: rgba(147, 197, 253, 0.22);
+  --color-tonal-hover-bg: rgba(59, 130, 246, 0.26);
+  --color-tonal-hover-border: rgba(147, 197, 253, 0.36);
+
+  --color-status-lime-bg: rgba(16, 185, 129, 0.16);    --color-status-lime-fg: #4ADE80;
+  --color-status-yellow-bg: rgba(245, 158, 11, 0.16);  --color-status-yellow-fg: #FBBF24;
+  --color-status-rose-bg: rgba(239, 68, 68, 0.18);     --color-status-rose-fg: #FCA5A5;
+  --color-status-orange-bg: rgba(245, 158, 11, 0.16);  --color-status-orange-fg: #FBBF24;
+  --color-status-sky-bg: rgba(56, 189, 248, 0.16);     --color-status-sky-fg: #7DD3FC;
+  --color-status-blue-bg: rgba(59, 130, 246, 0.18);    --color-status-blue-fg: #93C5FD;
+  --color-status-neutral-bg: rgba(148, 163, 184, 0.14);--color-status-neutral-fg: #CBD5E1;
+  --color-status-project-bg: rgba(148, 163, 184, 0.14);--color-status-project-fg: #CBD5E1;
+
+  /* Console Terminal (Dark) */
+  --color-console-bg: #11141A;
+  --color-console-fg: #E2E8F0;
+  --color-console-border: rgba(255, 255, 255, 0.08);
+  --color-console-ts: #94A3B8;
+  --color-console-target: #93C5FD;
+  --color-console-err: #FCA5A5;
+
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24), 0 4px 12px rgba(0, 0, 0, 0.18);
+  --shadow-dropdown: 0 4px 16px rgba(0, 0, 0, 0.36), 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-sidebar: 0 1px 2px rgba(0, 0, 0, 0.26), 0 4px 14px rgba(0, 0, 0, 0.20);
+  --shadow-modal: 0 24px 64px -12px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font: 400 14px/1.55 var(--font-sans);
+  background: var(--color-background-full);
+  color: var(--color-text-primary);
+  -webkit-font-smoothing: antialiased;
+  min-height: 100vh;
+}
+.hidden { display: none !important; }
+.muted { color: var(--color-text-secondary); }
+.num, .tabular { font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--font-mono); font-size: 12.5px; font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1, "zero" 0; }
+.ic { width: 17px; height: 17px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; display: block; }
+
+/* View-Transition Theme Reveal */
+::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
+::view-transition-old(root) { z-index: 1; }
+::view-transition-new(root) { z-index: 9999; }
+.theme-transitioning,
+.theme-transitioning *,
+.theme-transitioning *::before,
+.theme-transitioning *::after {
+  transition: none !important;
+  animation-play-state: paused !important;
+}
+
+/* Shell & Floating rounded-3xl Sidebar */
+.app { display: flex; min-height: 100vh; background: var(--color-background-full); }
+.sidebar {
+  width: 260px; flex: none;
+  margin: 12px 0 12px 12px;
+  height: calc(100vh - 24px);
+  position: sticky; top: 12px; z-index: 40;
+  border-radius: 20px;
+  border: 1px solid var(--color-border-card);
+  background: var(--color-surface-card);
+  box-shadow: var(--shadow-sidebar);
+  padding: 12px 8px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.brand { display: flex; align-items: center; gap: 11px; padding: 6px 10px 10px; }
+.brand-icon {
+  width: 36px; height: 36px; border-radius: 10px; flex: none;
+  background: linear-gradient(180deg, var(--color-accent-500) 0%, var(--color-accent-600) 100%);
+  color: #fff; display: flex; align-items: center; justify-content: center;
+  font-weight: 700; font-size: 13px; box-shadow: var(--shadow-nav-selected);
+}
+.brand-name { font-weight: 600; font-size: 14.5px; letter-spacing: -0.01em; color: var(--color-text-primary); }
+.brand-sub { font-size: 11.5px; color: var(--color-text-secondary); margin-top: 1px; }
+
+.nav-lbl { font-size: 11px; font-weight: 600; color: var(--color-text-tertiary); padding: 4px 10px; text-transform: uppercase; letter-spacing: 0.04em; }
+.nav { display: flex; flex-direction: column; gap: 3px; flex: 1; padding: 0 4px; }
+.nav-item {
+  border: 0; background: transparent; color: var(--color-text-primary); text-align: left;
+  height: 38px; padding: 0 11px; border-radius: var(--radius-2lg); font: 500 13.5px var(--font-sans);
+  cursor: pointer; display: flex; align-items: center; gap: 10px;
+  transition: background 150ms ease, color 150ms ease, box-shadow 150ms ease;
+}
+.nav-item .ic { color: var(--color-text-secondary); transition: color 150ms ease, transform 180ms var(--ease-out); }
+.nav-item:hover { background: var(--color-background-secondary-hover); }
+.nav-item:hover .ic { transform: translateX(1px); color: var(--color-text-primary); }
+.nav-item.active {
+  background: linear-gradient(180deg, var(--color-accent-500) 0%, var(--color-accent-600) 100%);
+  color: #ffffff;
+  box-shadow: var(--shadow-nav-selected);
+}
+.nav-item.active .ic { color: #ffffff; }
+.nav-item .nav-lbl-txt { flex: 1; }
+.nav-badge {
+  font-size: 11px; padding: 1px 7px; border-radius: 999px;
+  background: var(--color-text-error-primary); color: #ffffff; font-weight: 700; font-variant-numeric: tabular-nums;
+}
+.nav-item.active .nav-badge { background: #ffffff; color: #dc2626; }
+
+.sidebar-foot { padding: 10px 6px 4px; border-top: 1px solid var(--color-separator-border); display: flex; flex-direction: column; gap: 8px; }
+.theme-row { display: flex; align-items: center; width: 100%; }
+.theme-row .bui-switch-btn {
+  width: 100%; justify-content: space-between; height: 34px; padding: 0 8px;
+  border-radius: var(--radius-2lg); font-size: 13px; color: var(--color-text-secondary);
+}
+.theme-row .bui-switch-btn:hover { background: var(--color-background-secondary-hover); color: var(--color-text-primary); }
+.status-pill {
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: var(--radius-xl);
+  background: var(--color-background-secondary-default); border: 1px solid var(--color-border-card);
+  font-size: 12px; font-weight: 500; color: var(--color-text-primary);
+}
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--color-text-tertiary); flex: none; }
+.dot.ok { background: #22c55e; box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.2); }
+.dot.bad { background: #ef4444; box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.2); }
+.dot.run { background: #2b7fff; box-shadow: 0 0 0 3px rgba(43, 127, 255, 0.22); }
+.foot-meta { font-size: 11px; color: var(--color-text-secondary); padding: 0 4px; display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
+
+/* BoardUI Skeuomorphic Toggle Switch (42x24 track + 18x18 thumb + 7.5x7.5 embossed inner chip) */
+.bui-switch-btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  border: 0; background: transparent; padding: 2px 4px; cursor: pointer;
+  color: var(--color-text-secondary); font: 500 12.5px var(--font-sans);
+  border-radius: var(--radius-lg);
+  transition: transform 420ms var(--ease-bui-press), color 150ms ease;
+}
+.bui-switch-btn:hover { color: var(--color-text-primary); }
+.bui-switch-btn:active { transform: scale(0.98); transition-duration: 220ms; }
+.bui-switch-btn:focus-visible { outline: 2px solid var(--color-border-focus-ring); outline-offset: 2px; }
+.bui-switch-track {
+  position: relative; width: 42px; height: 24px; border-radius: 9999px; flex: none;
+  background: var(--color-background-tertiary-default);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.12);
+  transition: background 200ms ease, box-shadow 200ms ease;
+}
+.bui-switch-btn.is-on .bui-switch-track {
+  background: linear-gradient(180deg, var(--color-accent-500) 0%, var(--color-accent-600) 100%);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.28), 0 0 0 1px var(--color-accent-500);
+}
+.bui-switch-thumb {
+  position: absolute; left: 3px; top: 3px; width: 18px; height: 18px; border-radius: 9999px;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+  display: flex; align-items: center; justify-content: center;
+  transition: transform 200ms var(--ease-bui-decel);
+}
+.bui-switch-btn.is-on .bui-switch-thumb { transform: translateX(18px); }
+.bui-switch-chip {
+  width: 7.5px; height: 7.5px; border-radius: 9999px;
+  background: var(--color-background-tertiary-default);
+  box-shadow: inset 0 1px 1px rgba(0, 0, 0, 0.14), 0 0.5px 0 rgba(255, 255, 255, 0.9);
+  transition: background 200ms ease, box-shadow 200ms ease;
+}
+.bui-switch-btn.is-on .bui-switch-chip {
+  background: rgba(21, 93, 252, 0.18);
+  box-shadow: inset 0 1px 1px rgba(21, 93, 252, 0.28), 0 0.5px 0 rgba(255, 255, 255, 0.9);
+}
+
+/* Main & Sticky Global Topbar */
+.workspace { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--color-background-full); }
+.topbar {
+  position: sticky; top: 0; z-index: 35; height: 56px; flex: none;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 0 24px; background: var(--color-topbar-bg);
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--color-border-card);
+}
+.topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.topbar-crumbs { font-size: 13px; font-weight: 600; color: var(--color-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topbar-machine { font-size: 12px; color: var(--color-text-secondary); }
+.topbar-right { display: flex; align-items: center; gap: 10px; flex: none; flex-wrap: wrap; }
+
+.main { flex: 1; min-width: 0; padding: 20px 24px 40px; }
+.page { display: none; max-width: 1200px; margin: 0 auto; }
+.page.active { display: block; animation: buiViewIn 220ms var(--ease-bui-decel) both; }
+@keyframes buiViewIn {
+  from { opacity: 0; transform: translateY(6px); filter: blur(3px); }
+  to   { opacity: 1; transform: translateY(0); filter: blur(0); }
+}
+@keyframes buiNumberFade {
+  from { opacity: 0.35; }
+  to   { opacity: 1; }
+}
+.bui-number-fade { animation: buiNumberFade 220ms ease-out; }
+.page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 16px; }
+.page-title { font-size: 21px; font-weight: 600; letter-spacing: -0.02em; color: var(--color-text-primary); }
+.page-sub { font-size: 13px; color: var(--color-text-secondary); margin-top: 3px; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+/* Cards & Minimalist Stat Cards */
+.card {
+  background: var(--color-surface-card);
+  border: 1px solid var(--color-border-card);
+  border-radius: 16px;
+  padding: 18px 20px;
+  margin-bottom: 14px;
+  box-shadow: var(--shadow-card);
+}
+.card-h { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.card-t { font-size: 14.5px; font-weight: 600; color: var(--color-text-primary); }
+
+.kpi-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+.stat-card, .kpi {
+  background: var(--color-surface-card);
+  border: 1px solid var(--color-border-card);
+  border-radius: 16px;
+  padding: 16px 18px;
+  box-shadow: var(--shadow-card);
+  transition: transform 200ms var(--ease-out), box-shadow 200ms var(--ease-out), background 150ms ease;
+}
+.stat-card:hover, .kpi:hover { transform: translateY(-1px); }
+.stat-icon {
+  width: 32px; height: 32px; border-radius: 9px;
+  background: var(--color-stat-card-icon-background);
+  border: 1px solid var(--color-border-card);
+  display: inline-flex; align-items: center; justify-content: center;
+  margin-bottom: 10px; color: var(--color-text-primary);
+}
+.stat-icon .ic { width: 16px; height: 16px; }
+.kpi-l { font-size: 12.5px; color: var(--color-text-secondary); font-weight: 500; }
+.kpi-v { font-size: 28px; font-weight: 700; margin: 4px 0 2px; letter-spacing: -0.03em; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.kpi-s { font-size: 11.5px; color: var(--color-text-tertiary); }
+@media (max-width: 1120px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 780px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* Buttons with ::before Gradient Hover Crossfade & Scale Press */
+.btn {
+  position: relative; overflow: hidden;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 34px; padding: 0 13px; border-radius: var(--radius-2lg);
+  border: 1px solid var(--color-border-button-default);
+  background: var(--color-background-primary-default); color: var(--color-text-primary);
+  font: 500 13px var(--font-sans); cursor: pointer; white-space: nowrap;
+  box-shadow: var(--shadow-card);
+  transition: transform 420ms var(--ease-bui-press), border-color 150ms var(--ease-bui-press), background 150ms var(--ease-bui-press), color 150ms var(--ease-bui-press), box-shadow 150ms var(--ease-bui-press);
+}
+.btn > * { position: relative; z-index: 1; }
+.btn:hover:not(:disabled) { border-color: var(--color-border-button-hover); background: var(--color-background-primary-hover); }
+.btn:active:not(:disabled) { transform: scale(0.98); transition-duration: 220ms; }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn-primary { border-color: var(--color-accent-600); background: var(--gradient-button-primary-default); color: #ffffff; box-shadow: var(--shadow-nav-selected); }
+.btn-primary::before {
+  content: ""; position: absolute; inset: 0;
+  background: var(--gradient-button-primary-hover);
+  opacity: 0; transition: opacity 150ms ease; z-index: 0; pointer-events: none;
+}
+.btn-primary:hover:not(:disabled)::before { opacity: 1; }
+.btn-primary:active:not(:disabled)::before { opacity: 0; }
+.btn-primary:hover:not(:disabled) { border-color: var(--color-accent-500); color: #ffffff; }
+.btn-primary:active:not(:disabled) { background: var(--gradient-button-primary-active); }
+.btn-danger { border-color: transparent; background: var(--gradient-button-danger-default); color: #ffffff; }
+.btn-danger::before {
+  content: ""; position: absolute; inset: 0;
+  background: var(--gradient-button-danger-hover);
+  opacity: 0; transition: opacity 150ms ease; z-index: 0; pointer-events: none;
+}
+.btn-danger:hover:not(:disabled)::before { opacity: 1; }
+.btn-danger:active:not(:disabled)::before { opacity: 0; }
+.btn-danger:hover:not(:disabled) { color: #ffffff; }
+.btn-danger:active:not(:disabled) { background: var(--gradient-button-danger-active); }
+.btn-secondary { background: var(--color-background-secondary-default); }
+.btn-secondary:hover:not(:disabled) { background: var(--color-background-secondary-hover); }
+.btn-danger-outline {
+  border-color: var(--color-danger-outline-border);
+  background: var(--color-danger-outline-bg);
+  color: var(--color-danger-outline-fg);
+  box-shadow: none;
+}
+.btn-danger-outline:hover:not(:disabled) {
+  background: var(--color-danger-outline-hover-bg);
+  border-color: var(--color-danger-outline-hover-border);
+  color: var(--color-danger-outline-fg);
+}
+.btn-tonal {
+  border-color: var(--color-tonal-border);
+  background: var(--color-tonal-bg);
+  color: var(--color-tonal-fg);
+  box-shadow: none;
+}
+.btn-tonal:hover:not(:disabled) {
+  background: var(--color-tonal-hover-bg);
+  border-color: var(--color-tonal-hover-border);
+  color: var(--color-tonal-fg);
+}
+.btn-ghost { border-color: transparent; background: transparent; box-shadow: none; color: var(--color-text-secondary); }
+.btn-ghost:hover:not(:disabled) { background: var(--color-button-ghost-background); color: var(--color-button-ghost-foreground); border-color: transparent; }
+.btn-sm { height: 28px; padding: 0 10px; font-size: 12.5px; border-radius: var(--radius-lg); }
+
+/* Chips */
+.chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px 9px; border-radius: 7px;
+  font-size: 12px; font-weight: 500; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.chip-lime, .chip-green { background: var(--color-status-lime-bg); color: var(--color-status-lime-fg); }
+.chip-yellow, .chip-amber, .chip-orange { background: var(--color-status-yellow-bg); color: var(--color-status-yellow-fg); }
+.chip-rose, .chip-red { background: var(--color-status-rose-bg); color: var(--color-status-rose-fg); }
+.chip-sky { background: var(--color-status-sky-bg); color: var(--color-status-sky-fg); }
+.chip-blue { background: var(--color-status-blue-bg); color: var(--color-status-blue-fg); }
+.chip-neutral, .chip-gray { background: var(--color-status-neutral-bg); color: var(--color-status-neutral-fg); }
+.chip-project { background: var(--color-status-project-bg); color: var(--color-status-project-fg); font-weight: 600; }
+.chip-click { cursor: pointer; border: 0; font-family: inherit; }
+
+.prog-track { height: 6px; border-radius: 999px; background: var(--color-border-button-default); overflow: hidden; margin-top: 10px; }
+.prog-fill { height: 100%; border-radius: 999px; background: var(--color-accent-500); transition: width 500ms var(--ease-bui-decel); }
+
+/* Tables */
+.tbl-wrap {
+  overflow-x: auto; border: 1px solid var(--color-border-card);
+  border-radius: 16px; background: var(--color-surface-card);
+  box-shadow: var(--shadow-card);
+}
+.card .tbl-wrap { border-radius: 12px; box-shadow: none; border-color: var(--color-separator-border); }
+table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { padding: 9px 12px; border-bottom: 1px solid var(--color-separator-soft); text-align: left; vertical-align: middle; font-variant-numeric: tabular-nums; }
+td { transition: background 150ms var(--ease-bui-press); }
+th {
+  background: var(--color-background-secondary-default);
+  font-weight: 500; color: var(--color-text-secondary); font-size: 12px; white-space: nowrap;
+  border-bottom: 1px solid var(--color-separator-border);
+}
+tbody tr:hover td { background: var(--color-background-secondary-default); }
+tr:last-child td { border-bottom: none; }
+
+/* Fixed 60px Row Discipline + Sticky Edge Columns */
+.tbl-wrap.tbl-fixed tbody tr { height: 60px; }
+.tbl-wrap.tbl-fixed tbody td {
+  height: 60px; max-height: 60px; padding: 0 12px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.tbl-wrap.tbl-fixed tbody tr.empty-row,
+.tbl-wrap.tbl-fixed tbody tr.empty-row td { height: auto; max-height: none; padding: 34px 16px; white-space: normal; }
+.tbl-wrap.tbl-fixed th:first-child,
+.tbl-wrap.tbl-fixed td:first-child {
+  position: sticky; left: 0; z-index: 2; background: var(--color-background-primary-default);
+}
+.tbl-wrap.tbl-fixed thead th:first-child { z-index: 4; background: var(--color-background-secondary-default); }
+.tbl-wrap.tbl-fixed th.ops,
+.tbl-wrap.tbl-fixed td.ops {
+  position: sticky; right: 0; z-index: 2; text-align: right; width: 1%;
+  background: var(--color-background-primary-default);
+  box-shadow: -8px 0 12px -10px rgba(15, 23, 42, 0.14);
+}
+.tbl-wrap.tbl-fixed thead th.ops { z-index: 4; background: var(--color-background-secondary-default); }
+.tbl-wrap.tbl-fixed tbody tr:hover td:first-child,
+.tbl-wrap.tbl-fixed tbody tr:hover td.ops { background: var(--color-background-secondary-default); }
+
+.cell-stack { display: flex; flex-direction: column; justify-content: center; gap: 2px; min-width: 0; max-width: 100%; }
+.cell-main { font-size: 13.5px; font-weight: 600; color: var(--color-text-primary); line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cell-main.mono { font-family: var(--font-mono); font-size: 13px; font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1, "zero" 0; }
+.cell-sub { font-size: 12px; color: var(--color-text-tertiary); line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cell-sub.mono { font-family: var(--font-mono); font-size: 11.5px; font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1, "zero" 0; }
+.cell-link {
+  border: 0; background: transparent; padding: 0; margin: 0; font: inherit;
+  color: var(--color-accent-600); cursor: pointer; text-align: left;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block;
+}
+.cell-link:hover { text-decoration: underline; }
+.cell-badge-cnt {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 6px; margin-left: 5px;
+  border-radius: 999px; font-size: 11px; font-weight: 600;
+  color: var(--color-accent-600); background: var(--color-status-blue-bg); vertical-align: middle;
+}
+.row-ops { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: nowrap; white-space: nowrap; width: 100%; }
+.btn-icon-sm {
+  width: 28px; height: 28px; padding: 0; border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border-button-default); background: var(--color-background-primary-default);
+  color: var(--color-text-secondary); display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; flex: none;
+}
+.btn-icon-placeholder { width: 28px; height: 28px; flex: none; visibility: hidden; pointer-events: none; }
+.btn-icon-sm:hover { background: var(--color-background-secondary-hover); color: var(--color-text-primary); }
+.btn-icon-sm .ic { width: 14px; height: 14px; }
+.help-tip {
+  display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px;
+  border-radius: 50%; color: var(--color-text-tertiary); cursor: help; margin-left: 6px; vertical-align: middle;
+}
+.help-tip:hover { color: var(--color-accent-600); background: var(--color-status-blue-bg); }
+.help-tip .ic { width: 15px; height: 15px; }
+
+/* Floating Row More Menu */
+.row-menu-pop {
+  position: fixed; z-index: 980; min-width: 146px; padding: 5px;
+  border-radius: var(--radius-xl); background: var(--color-background-primary-default);
+  border: 1px solid var(--color-separator-border); box-shadow: var(--shadow-dropdown);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.row-menu-item {
+  width: 100%; display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 0;
+  border-radius: var(--radius-lg); background: transparent; color: var(--color-text-primary);
+  font: 500 12.5px var(--font-sans); cursor: pointer; text-align: left; white-space: nowrap;
+}
+.row-menu-item:hover { background: var(--color-background-secondary-default); }
+.row-menu-item .ic { width: 14px; height: 14px; color: var(--color-text-secondary); flex: none; }
+
+/* Slide-over Right Detail Drawer */
+.drawer-bg {
+  position: fixed; inset: 0; background: rgba(15, 23, 42, 0.42);
+  display: none; justify-content: flex-end; z-index: 960;
+}
+.drawer-bg.open { display: flex; animation: fadeIn 200ms ease-out both; }
+.drawer {
+  width: 520px; max-width: calc(100vw - 24px); height: 100%;
+  background: var(--color-surface-card); color: var(--color-text-primary);
+  border-left: 1px solid var(--color-border-card); box-shadow: var(--shadow-modal);
+  display: flex; flex-direction: column; animation: drawerIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes drawerIn { from { transform: translateX(32px); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
+.dr-hd {
+  padding: 16px 20px; border-bottom: 1px solid var(--color-separator-border);
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+}
+.dr-title { font-size: 16px; font-weight: 700; line-height: 1.3; }
+.dr-sub { font-size: 12px; color: var(--color-text-tertiary); margin-top: 3px; }
+.dr-body { flex: 1; overflow-y: auto; padding: 16px 20px; }
+.dr-ft {
+  padding: 12px 20px; border-top: 1px solid var(--color-separator-border);
+  display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap;
+}
+.dr-kv-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px;
+  padding: 12px 14px; border-radius: var(--radius-xl);
+  background: var(--color-background-secondary-default); border: 1px solid var(--color-separator-soft);
+  margin-bottom: 14px;
+}
+.dr-kv { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dr-kv.full { grid-column: 1 / -1; }
+.dr-kv small { font-size: 11.5px; color: var(--color-text-tertiary); }
+.dr-kv b, .dr-kv span { font-size: 13px; color: var(--color-text-primary); font-weight: 600; word-break: break-word; }
+.dr-sec-title { font-size: 12.5px; font-weight: 600; color: var(--color-text-secondary); margin: 14px 0 8px; }
+.dr-err-box {
+  padding: 10px 12px; border-radius: var(--radius-lg); background: var(--color-status-rose-bg);
+  color: var(--color-status-rose-fg); font-size: 12.5px; line-height: 1.55;
+  white-space: pre-wrap; word-break: break-word;
+}
+.dr-shot-img {
+  width: 100%; border-radius: var(--radius-lg); border: 1px solid var(--color-separator-border);
+  cursor: zoom-in; display: block;
+}
+
+/* Pagination Bar */
+.pager {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  padding: 10px 14px; border-top: 1px solid var(--color-separator-border);
+  font-size: 12.5px; color: var(--color-text-secondary); background: var(--color-background-primary-default);
+}
+.pager-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.pager-pages { display: flex; align-items: center; gap: 4px; }
+.pg-btn {
+  min-width: 28px; height: 28px; padding: 0 8px; border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border-button-default); background: var(--color-background-primary-default);
+  color: var(--color-text-primary); font: 500 12.5px var(--font-sans); cursor: pointer;
+}
+.pg-btn:hover:not(:disabled) { background: var(--color-background-secondary-hover); }
+.pg-btn.on { background: var(--color-accent-600); border-color: var(--color-accent-600); color: #ffffff; }
+.pg-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* Console */
+.console {
+  background: var(--color-console-bg); color: var(--color-console-fg); font-family: var(--font-mono);
+  font-size: 12px; line-height: 1.7; padding: 14px 16px; border-radius: var(--radius-xl);
+  border: 1px solid var(--color-console-border); max-height: 270px; overflow-y: auto;
+  font-variant-numeric: tabular-nums;
+}
+.log-line { color: var(--color-console-fg); word-break: break-word; }
+.log-line.is-err { color: var(--color-console-err); font-weight: 500; }
+.log-ts { color: var(--color-console-ts); font-variant-numeric: tabular-nums; }
+.log-tgt { color: var(--color-console-target); font-weight: 500; }
+.log-empty { color: var(--color-console-ts); }
+
+/* Forms */
+.settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; margin-bottom: 14px; }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.field label { display: block; font-size: 12.5px; color: var(--color-text-secondary); margin-bottom: 5px; font-weight: 500; }
+.in, .sel {
+  width: 100%; height: 34px; padding: 0 10px; border-radius: var(--radius-2lg);
+  border: 1px solid var(--color-border-button-default);
+  background: var(--color-background-primary-default); color: var(--color-text-primary);
+  font: 400 13px var(--font-sans); outline: none;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+.in:focus, .sel:focus { border-color: var(--color-border-focus-ring); box-shadow: 0 0 0 3px rgba(43, 127, 255, 0.16); }
+.switch-row { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; cursor: pointer; padding: 6px 0; color: var(--color-text-primary); }
+.switch-row input { margin-top: 3px; accent-color: var(--color-accent-600); }
+.err-box {
+  padding: 10px 12px; border-radius: var(--radius-lg); margin-bottom: 12px; font-size: 12.5px;
+  background: var(--color-status-rose-bg); color: var(--color-status-rose-fg); font-weight: 500;
+}
+
+/* Search Pill */
+.search-box {
+  position: relative; display: inline-flex; align-items: center; gap: 6px; height: 34px;
+  padding: 0 10px; border-radius: 999px; border: 1px solid var(--color-border-button-default);
+  background: var(--color-background-primary-default); min-width: 248px;
+}
+.search-box:focus-within { border-color: var(--color-border-focus-ring); box-shadow: 0 0 0 3px rgba(43, 127, 255, 0.14); }
+.search-box input { all: unset; flex: 1; font-size: 13px; color: var(--color-text-primary); min-width: 0; }
+.search-box input::placeholder { color: var(--color-text-placeholder); }
+.search-clr {
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; background: var(--color-background-tertiary-default); color: var(--color-text-secondary);
+  width: 18px; height: 18px; border-radius: 999px; cursor: pointer; font-size: 12px; line-height: 1; flex: none;
+  opacity: 0; transform: scale(0.5); pointer-events: none;
+  transition: opacity 150ms ease, transform 150ms ease, background 150ms ease;
+}
+.search-box.has-val .search-clr { opacity: 1; transform: scale(1); pointer-events: auto; }
+.search-clr:hover { background: var(--color-border-button-hover); color: var(--color-text-primary); }
+
+/* Modal & Toast */
+.modal-bg {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.7); display: none;
+  align-items: center; justify-content: center; z-index: 999; padding: 20px;
+}
+.modal-bg.open { display: flex; animation: fadeIn 300ms ease-out both; }
+.modal-bg.leaving, .modal-bg[data-exiting="true"] {
+  display: flex; pointer-events: none; animation: fadeOut 300ms ease-out both;
+}
+.modal {
+  position: relative; background: var(--color-surface-card); color: var(--color-text-primary);
+  border: 1px solid var(--color-border-card); border-radius: 20px;
+  max-width: 860px; width: 100%; max-height: 88vh; overflow: auto;
+  padding: 22px 24px; box-shadow: var(--shadow-modal);
+  animation: modalIn 300ms var(--ease-bui-modal) both;
+}
+.modal.modal-sm { max-width: 440px; }
+.modal-bg.leaving .modal { animation: modalOut 300ms var(--ease-bui-modal) both; }
+@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes fadeOut { from { opacity: 1; } to { opacity: 0; } }
+@keyframes modalIn { from { opacity: 0; transform: scale(0.85); filter: blur(4px); } to { opacity: 1; transform: scale(1); filter: blur(0); } }
+@keyframes modalOut { from { opacity: 1; transform: scale(1); filter: blur(0); } to { opacity: 0; transform: scale(0.85); filter: blur(4px); } }
+
+.toast-box {
+  position: fixed; bottom: 24px; right: 24px; z-index: 950;
+  display: flex; flex-direction: column; gap: 12px; align-items: flex-end; pointer-events: none;
+}
+.toast {
+  pointer-events: auto; position: relative; overflow: hidden;
+  width: 360px; max-width: min(380px, calc(100vw - 32px));
+  background: var(--color-background-primary-default); color: var(--color-text-primary);
+  border: 1px solid var(--color-border-button-default); border-radius: 16px;
+  box-shadow: var(--shadow-dropdown); padding: 12px 14px;
+  display: flex; align-items: center; gap: 12px;
+}
+.toast-icon {
+  width: 40px; height: 40px; border-radius: 9999px; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--color-status-blue-bg); color: var(--color-status-blue-fg);
+}
+.toast-icon .ic { width: 18px; height: 18px; }
+.toast.ok .toast-icon { background: var(--color-status-lime-bg); color: var(--color-status-lime-fg); }
+.toast.error .toast-icon { background: var(--color-status-rose-bg); color: var(--color-status-rose-fg); }
+.toast.warn .toast-icon { background: var(--color-status-yellow-bg); color: var(--color-status-yellow-fg); }
+.toast-msg { flex: 1; min-width: 0; font-size: 13.5px; font-weight: 500; line-height: 1.45; color: var(--color-text-primary); word-break: break-word; }
+.toast-close {
+  flex: none; width: 28px; height: 28px; border-radius: 9999px; border: 0;
+  background: transparent; color: var(--color-text-tertiary); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition: background 150ms ease, color 150ms ease;
+}
+.toast-close:hover { background: var(--color-background-secondary-hover); color: var(--color-text-primary); }
+.toast-bar {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 3px; transform-origin: left center;
+  background: var(--color-accent-500);
+}
+.toast.ok .toast-bar { background: #22c55e; }
+.toast.error .toast-bar { background: #ef4444; }
+.toast.warn .toast-bar { background: #f59e0b; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+</style>
+</head>
+<body>
+<div class="toast-box" id="toast-box"></div>
+
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-icon">SAP</div>
+      <div>
+        <div class="brand-name">SAP 自动领料助手</div>
+        <div class="brand-sub">PMCS 独立桌面端 · :8010</div>
+      </div>
+    </div>
+
+    <div class="nav-lbl">控制台导航</div>
+    <nav class="nav" id="nav">
+      <button type="button" class="nav-item active" data-page="overview">
+        <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>
+        <span class="nav-lbl-txt">概览与实时监控</span>
+      </button>
+      <button type="button" class="nav-item" data-page="queue">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 12h6M9 16h4"/></svg>
+        <span class="nav-lbl-txt">提单队列与排查</span>
+        <span class="nav-badge hidden" id="badge-fail">0</span>
+      </button>
+      <button type="button" class="nav-item" data-page="profiles">
+        <svg class="ic" viewBox="0 0 24 24"><path d="m4 4 7.07 17 2.51-7.39L21 11.07z"/></svg>
+        <span class="nav-lbl-txt">点位方案与 OCR</span>
+      </button>
+      <button type="button" class="nav-item" data-page="settings">
+        <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span class="nav-lbl-txt">端口与连接设置</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="theme-row">
+        <button type="button" role="switch" aria-checked="false" class="bui-switch-btn" id="theme-toggle-btn" title="切换浅色/深色主题">
+          <span id="theme-toggle-lbl">浅色模式</span>
+          <span class="bui-switch-track">
+            <span class="bui-switch-thumb"><span class="bui-switch-chip"></span></span>
+          </span>
+        </button>
+      </div>
+      <div class="status-pill"><span class="dot" id="conn-dot"></span><span id="conn-text">连接 PMCS 中…</span></div>
+      <div class="foot-meta"><span id="foot-pmcs">:8000</span><span id="foot-self">助手 :8010</span></div>
+    </div>
+  </aside>
+
+  <div class="workspace">
+    <!-- Sticky Global Topbar (Visible on ALL 4 tabs!) -->
+    <header class="topbar" id="global-topbar">
+      <div class="topbar-left">
+        <span class="topbar-crumbs" id="top-page-title">概览与实时监控</span>
+        <span class="topbar-machine hidden" id="top-machine"></span>
+      </div>
+      <div class="topbar-right">
+        <span class="chip chip-neutral hidden" id="top-conn-chip">连接检测中…</span>
+        <span class="chip chip-neutral" id="top-engine-chip">引擎待命</span>
+        <button type="button" class="btn btn-sm btn-danger-outline" id="btn-stop">紧急停止 (Ctrl+Shift+Q)</button>
+      </div>
+    </header>
+
+    <main class="main">
+      <!-- Page 1: Overview -->
+      <section class="page active" id="page-overview">
+        <div class="page-head">
+          <div>
+            <div class="page-title">概览与实时监控<span class="help-tip" title="独立执行 SAP 计划外领料、审批轮询与 PDF 拉取，与 PMCS 主平台实时双向同步"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></span></div>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn" id="btn-sync">同步主平台</button>
+            <button type="button" class="btn" id="btn-run-create">立即拉单建单</button>
+            <button type="button" class="btn btn-primary" id="btn-run-poll">立即轮询审批与 PDF</button>
+          </div>
+        </div>
+
+        <div class="card" id="hero-card"></div>
+        <div class="kpi-grid" id="kpi-grid"></div>
+
+        <div class="card">
+          <div class="card-h">
+            <span class="card-t">实时执行日志</span>
+          </div>
+          <div class="console" id="log-console"></div>
+        </div>
+      </section>
+
+      <!-- Page 2: Queue -->
+      <section class="page" id="page-queue">
+        <div class="page-head">
+          <div>
+            <div class="page-title">提单队列与排查<span class="help-tip" title="点击放行单号或查看图标可在右侧抽屉查看完整 RPA 步骤、报错原文与 SAP 失败现场截图"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></span></div>
+          </div>
+          <div class="actions">
+            <div class="search-box">
+              <svg class="ic" style="width:14px;height:14px;color:var(--color-text-tertiary);" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <input type="text" id="q-search" placeholder="搜索单号 / 物料 / 提料人" autocomplete="off">
+              <button type="button" class="search-clr" id="q-search-clr" tabindex="-1" aria-label="清除搜索">&times;</button>
+            </div>
+            <select class="sel" id="q-filter" style="width:155px;">
+              <option value="ALL">全部任务</option>
+              <option value="QUEUED">排队待提单</option>
+              <option value="RUNNING">执行中</option>
+              <option value="WAIT_APPROVAL">已建单(待审批)</option>
+              <option value="APPROVED">已批准(PDF就绪)</option>
+              <option value="FAILED">失败待处理</option>
+            </select>
+            <button type="button" class="btn" id="btn-retry-all">全部失败重试</button>
+            <button type="button" class="btn btn-primary" id="btn-q-run">执行待提单队列</button>
+          </div>
+        </div>
+
+        <div class="tbl-wrap tbl-fixed">
+          <table>
+            <thead>
+              <tr>
+                <th style="min-width:168px;">放行单号</th>
+                <th style="min-width:155px;">提料人</th>
+                <th style="min-width:78px;">项目</th>
+                <th style="min-width:175px;">物料编码</th>
+                <th style="min-width:68px;">数量</th>
+                <th style="min-width:116px;">队列状态</th>
+                <th style="min-width:130px;">SAP 领料单号</th>
+                <th style="min-width:92px;">审批状态</th>
+                <th class="ops" style="min-width:142px;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="q-tbody"></tbody>
+          </table>
+          <div class="pager" id="q-pager"></div>
+        </div>
+      </section>
+
+      <!-- Page 3: Profiles & OCR -->
+      <section class="page" id="page-profiles">
+        <div class="page-head">
+          <div>
+            <div class="page-title">点位方案与 OCR<span class="help-tip" title="按分辨率/电脑独立管理 SAP 点位方案；未识别按钮时悬停 3 秒自动学习坐标"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></span></div>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn btn-primary" id="btn-new-prof">+ 新建平台方案</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <span class="card-t">当前启用方案</span>
+              <select class="sel" id="prof-sel" style="width:240px;"></select>
+              <button type="button" class="btn btn-sm btn-danger-outline" id="btn-del-prof">删除当前方案</button>
+            </div>
+            <span id="prof-meta" class="muted" style="font-size:12px;"></span>
+          </div>
+          <div class="tbl-wrap tbl-fixed">
+            <table>
+              <thead><tr><th>步骤名称</th><th>OCR 记录文字</th><th>相对点位</th><th>记录时间</th><th class="ops">操作</th></tr></thead>
+              <tbody id="prof-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h">
+            <span class="card-t">RapidOCR 实时调试</span>
+            <div class="actions">
+              <div class="search-box" style="min-width:190px;">
+                <svg class="ic" style="width:14px;height:14px;color:var(--color-text-tertiary);" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input type="text" id="ocr-filter" placeholder="筛选 OCR 文字…" autocomplete="off">
+              </div>
+              <select class="sel" id="ocr-sort" style="width:136px;">
+                <option value="yx">坐标排序：Y→X</option>
+                <option value="xy">坐标排序：X→Y</option>
+              </select>
+              <button type="button" class="btn btn-primary" id="btn-ocr-test">截取 SAP 并识别</button>
+            </div>
+          </div>
+          <div id="ocr-result" class="muted" style="font-size:12.5px;">暂无识别结果</div>
+        </div>
+      </section>
+
+      <!-- Page 4: Settings -->
+      <section class="page" id="page-settings">
+        <div class="page-head">
+          <div>
+            <div class="page-title">端口与连接设置</div>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn" id="btn-shortcut">创建桌面快捷方式</button>
+            <button type="button" class="btn btn-primary" id="btn-save-cfg">保存配置</button>
+          </div>
+        </div>
+
+        <div id="cfg-err" class="err-box hidden"></div>
+
+        <div class="settings-grid">
+          <div class="card">
+            <div class="card-h"><span class="card-t">① 主平台连接</span></div>
+            <div class="form-grid" style="grid-template-columns:1fr;">
+              <div class="field">
+                <label>PMCS 主平台地址（本机默认 http://127.0.0.1:8000）</label>
+                <input class="in" id="cfg-pmcs-url" placeholder="http://127.0.0.1:8000">
+              </div>
+              <div class="field">
+                <label>本助手监听端口（修改后重启生效，1024-65535）</label>
+                <input class="in" type="number" min="1024" max="65535" id="cfg-port" value="8010">
+              </div>
+              <div class="field">
+                <label>双向同步密钥（与 PMCS 主平台一致）</label>
+                <input class="in" id="cfg-key" value="pmcs-sap-robot-2026">
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-h"><span class="card-t">② SAP 登录与事务</span></div>
+            <div class="form-grid" style="grid-template-columns:1fr;">
+              <div class="field">
+                <label>SAP 系统名称（留空则使用默认选中系统）</label>
+                <input class="in" id="cfg-sys" placeholder="例如：S/4生产系统">
+              </div>
+              <div class="field">
+                <label>SAP 领料事务码</label>
+                <input class="in" id="cfg-tcode" value="ZMMD001">
+              </div>
+              <div class="field">
+                <label>审批状态与 PDF 轮询间隔（分钟，至少 2）</label>
+                <input class="in" type="number" min="2" id="cfg-poll" value="15">
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-h"><span class="card-t">③ 自动化行为</span></div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <label class="switch-row">
+              <input type="checkbox" id="cfg-auto">
+              <span><b>开启后台自动拉单与定时轮询</b>（检测到 PMCS 新待建单或按需 PDF 任务时自动执行）</span>
+            </label>
+            <label class="switch-row">
+              <input type="checkbox" id="cfg-teach" checked>
+              <span><b>开启悬浮窗 3 秒悬停引导标定</b>（OCR 未命中按钮时提示人工悬停学习坐标）</span>
+            </label>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div class="modal-bg" id="modal-bg"><div class="modal" id="modal-box"></div></div>
+<div class="drawer-bg" id="drawer-bg">
+  <aside class="drawer" id="drawer-box">
+    <div class="dr-hd">
+      <div><div class="dr-title" id="dr-title"></div><div class="dr-sub" id="dr-sub"></div></div>
+      <button type="button" class="btn-icon-sm" id="dr-close" aria-label="关闭"><svg class="ic" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+    </div>
+    <div class="dr-body" id="dr-body"></div>
+    <div class="dr-ft" id="dr-ft"></div>
+  </aside>
+</div>
+
+<script>
+(() => {
+  const $ = (s, p = document) => p.querySelector(s);
+  const $$ = (s, p = document) => Array.from(p.querySelectorAll(s));
+  const esc = (s) =>
+    String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  const PAGE_TITLES = {
+    overview: "概览与实时监控",
+    queue: "提单队列与排查",
+    profiles: "点位方案与 OCR",
+    settings: "端口与连接设置",
+  };
+
+  let G = null;
+  let cfgLoaded = false;
+  let currentPage = "overview";
+  let qSearch = "";
+  let qPage = 1;
+  let qPageSize = 30;
+  let lastLogSig = "";
+  let lastQueueSig = "";
+  let lastProfSelSig = "";
+  let lastProfRowsSig = "";
+  let lastOcrRes = null;
+
+  function prefersReducedMotion() {
+    return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+
+  function countUp(el, endVal, opts = {}) {
+    if (!el) return;
+    const duration = opts.duration || 320;
+    const target = Number(endVal) || 0;
+    const prevRaw = el.dataset.prevVal;
+    if (prevRaw === String(target)) return;
+    const start = prevRaw !== undefined ? Number(prevRaw) || 0 : 0;
+    el.dataset.prevVal = String(target);
+    if (el._countUpRaf) {
+      cancelAnimationFrame(el._countUpRaf);
+      el._countUpRaf = null;
+    }
+    if (prefersReducedMotion()) {
+      el.textContent = String(target);
+      return;
+    }
+    el.classList.remove("bui-number-fade");
+    void el.offsetWidth;
+    el.classList.add("bui-number-fade");
+    const t0 = performance.now();
+    const tick = (now) => {
+      const t = Math.min(1, (now - t0) / duration);
+      const eased = 1 - Math.pow(1 - t, 3);
+      const cur = Math.round(start + (target - start) * eased);
+      el.textContent = String(cur);
+      if (t < 1 && el.isConnected) {
+        el._countUpRaf = requestAnimationFrame(tick);
+      } else {
+        el._countUpRaf = null;
+        el.textContent = String(target);
+      }
+    };
+    el._countUpRaf = requestAnimationFrame(tick);
+  }
+
+  function toastFlipReflow(box, mutateFn) {
+    const items = Array.from(box.querySelectorAll(".toast:not([data-exiting='true'])"));
+    if (prefersReducedMotion()) {
+      mutateFn();
+      return;
+    }
+    const first = new Map();
+    items.forEach((el) => first.set(el, el.getBoundingClientRect()));
+    mutateFn();
+    const after = Array.from(box.querySelectorAll(".toast:not([data-exiting='true'])"));
+    after.forEach((el) => {
+      const f = first.get(el);
+      if (!f) return;
+      const l = el.getBoundingClientRect();
+      const dy = f.top - l.top;
+      if (Math.abs(dy) > 0.5 && typeof el.animate === "function") {
+        el.animate(
+          [{ transform: `translateY(${dy}px)` }, { transform: "translateY(0)" }],
+          { duration: 300, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
+        );
+      }
+    });
+  }
+
+  function toast(msg, type = "", duration = 3200) {
+    const box = $("#toast-box");
+    if (!box) return;
+    const norm = type === "err" ? "error" : type;
+
+    const iconSvg =
+      norm === "ok"
+        ? '<svg class="ic" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>'
+        : norm === "error"
+        ? '<svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>'
+        : norm === "warn"
+        ? '<svg class="ic" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>'
+        : '<svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>';
+
+    const el = document.createElement("div");
+    el.className = "toast" + (norm ? " " + norm : "");
+    el.setAttribute("role", "status");
+    el.innerHTML = `
+      <span class="toast-icon" aria-hidden="true">${iconSvg}</span>
+      <span class="toast-msg"></span>
+      <button type="button" class="toast-close" aria-label="关闭"><svg class="ic" style="width:14px;height:14px;" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+      <div class="toast-bar"></div>`;
+    el.querySelector(".toast-msg").textContent = String(msg ?? "");
+
+    let exiting = false;
+    let timerId = null;
+    let remaining = duration;
+    let startedAt = Date.now();
+    let paused = false;
+    let barAnim = null;
+
+    const dismiss = () => {
+      if (exiting) return;
+      exiting = true;
+      el.dataset.exiting = "true";
+      if (timerId) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      if (barAnim) {
+        try { barAnim.pause(); } catch (_) {}
+      }
+      const removeNode = () => {
+        if (!el.isConnected) return;
+        toastFlipReflow(box, () => el.remove());
+      };
+      if (prefersReducedMotion() || typeof el.animate !== "function") {
+        removeNode();
+        return;
+      }
+      const anim = el.animate(
+        [
+          { opacity: 1, transform: "translateY(0) scale(1)", filter: "blur(0px)" },
+          { opacity: 0, transform: "translateY(8px) scale(0.96)", filter: "blur(3px)" },
+        ],
+        { duration: 180, easing: "ease-out", fill: "forwards" }
+      );
+      anim.onfinish = removeNode;
+      setTimeout(removeNode, 220);
+    };
+
+    el._dismissToast = dismiss;
+    el.querySelector(".toast-close").onclick = dismiss;
+
+    const pauseTimer = () => {
+      if (exiting || paused) return;
+      paused = true;
+      if (timerId) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      remaining = Math.max(0, remaining - (Date.now() - startedAt));
+      if (barAnim) {
+        try { barAnim.pause(); } catch (_) {}
+      }
+    };
+
+    const resumeTimer = () => {
+      if (exiting || !paused) return;
+      if (el.matches(":hover") || el.contains(document.activeElement)) return;
+      paused = false;
+      startedAt = Date.now();
+      timerId = setTimeout(dismiss, remaining);
+      if (barAnim) {
+        try { barAnim.play(); } catch (_) {}
+      }
+    };
+
+    el.addEventListener("pointerenter", pauseTimer);
+    el.addEventListener("pointerleave", resumeTimer);
+    el.addEventListener("focusin", pauseTimer);
+    el.addEventListener("focusout", () => setTimeout(resumeTimer, 0));
+
+    const activeToasts = Array.from(box.querySelectorAll(".toast:not([data-exiting='true'])"));
+    while (activeToasts.length >= 3) {
+      const oldest = activeToasts.shift();
+      if (oldest && typeof oldest._dismissToast === "function") oldest._dismissToast();
+      else oldest?.remove();
+    }
+
+    toastFlipReflow(box, () => box.appendChild(el));
+
+    if (!prefersReducedMotion() && typeof el.animate === "function") {
+      el.animate(
+        [
+          { opacity: 0, transform: "translateY(12px) scale(0.97)", filter: "blur(4px)" },
+          { opacity: 1, transform: "translateY(0) scale(1)", filter: "blur(0px)" },
+        ],
+        { duration: 250, easing: "ease-out", fill: "both" }
+      );
+    }
+
+    const bar = el.querySelector(".toast-bar");
+    if (bar && !prefersReducedMotion() && typeof bar.animate === "function") {
+      barAnim = bar.animate(
+        [{ transform: "scaleX(1)" }, { transform: "scaleX(0)" }],
+        { duration, easing: "linear", fill: "forwards" }
+      );
+    }
+
+    startedAt = Date.now();
+    timerId = setTimeout(dismiss, remaining);
+  }
+
+  let _onModalClose = null;
+  let _modalExitTimer = null;
+
+  function openModal(html, small = false, onClose = null) {
+    const bg = $("#modal-bg");
+    const box = $("#modal-box");
+    if (_modalExitTimer) {
+      clearTimeout(_modalExitTimer);
+      _modalExitTimer = null;
+    }
+    if (bg) {
+      delete bg.dataset.exiting;
+      bg.classList.remove("leaving");
+      bg.style.pointerEvents = "";
+      if (typeof bg.getAnimations === "function") {
+        bg.getAnimations().forEach((a) => a.cancel());
+      }
+    }
+    if (box && typeof box.getAnimations === "function") {
+      box.getAnimations().forEach((a) => a.cancel());
+    }
+    if (typeof _onModalClose === "function") {
+      const prevCb = _onModalClose;
+      _onModalClose = null;
+      prevCb();
+    }
+    _onModalClose = typeof onClose === "function" ? onClose : null;
+    box.className = small ? "modal modal-sm" : "modal";
+    box.innerHTML = html;
+    bg.classList.remove("open");
+    void bg.offsetWidth;
+    bg.classList.add("open");
+  }
+
+  function closeModal() {
+    const bg = $("#modal-bg");
+    const box = $("#modal-box");
+    if (!bg || !bg.classList.contains("open") || bg.dataset.exiting === "true") return;
+    const cb = _onModalClose;
+    _onModalClose = null;
+    if (prefersReducedMotion()) {
+      bg.classList.remove("open", "leaving");
+      delete bg.dataset.exiting;
+      box.innerHTML = "";
+      if (typeof cb === "function") cb();
+      return;
+    }
+    bg.dataset.exiting = "true";
+    bg.classList.add("leaving");
+    if (typeof cb === "function") cb();
+    _modalExitTimer = setTimeout(() => {
+      _modalExitTimer = null;
+      if (bg.dataset.exiting !== "true") return;
+      bg.classList.remove("open", "leaving");
+      delete bg.dataset.exiting;
+      box.innerHTML = "";
+    }, 300);
+  }
+
+  $("#modal-bg").onclick = (e) => {
+    const bg = $("#modal-bg");
+    if (e.target === bg && bg.dataset.exiting !== "true") closeModal();
+  };
+
+  function openConfirm({ title = "确认操作", message = "", confirmText = "确认", danger = false }) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (v) => {
+        if (settled) return;
+        settled = true;
+        closeModal();
+        resolve(v);
+      };
+      openModal(
+        `
+        <h3 style="font-size:17px;font-weight:600;margin-bottom:10px;">${esc(title)}</h3>
+        <p style="font-size:13.5px;color:var(--color-text-secondary);line-height:1.6;margin-bottom:18px;">${esc(message)}</p>
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button type="button" class="btn" id="cfm-no">取消</button>
+          <button type="button" class="btn ${danger ? "btn-danger" : "btn-primary"}" id="cfm-yes">${esc(confirmText)}</button>
+        </div>
+      `,
+        true,
+        () => {
+          if (!settled) {
+            settled = true;
+            resolve(false);
+          }
+        }
+      );
+      $("#cfm-no").onclick = () => done(false);
+      $("#cfm-yes").onclick = () => done(true);
+    });
+  }
+
+  async function req(url, opt = {}) {
+    const { timeoutMs, ...fetchOpt } = opt;
+    const ctrl = timeoutMs ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      const r = await fetch(url, {
+        headers: { "Content-Type": "application/json" },
+        ...(ctrl ? { signal: ctrl.signal } : {}),
+        ...fetchOpt,
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.detail || d.message || "请求失败");
+      return d;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  // ==================== Theme Toggle with Click-Origin Reveal ====================
+  let _themeVtSeq = 0;
+  let _activeThemeVt = null;
+  let _themePointer = null;
+
+  function getTheme() {
+    return document.documentElement.classList.contains("dark") || document.documentElement.dataset.theme === "dark"
+      ? "dark"
+      : "light";
+  }
+
+  function syncThemeDom(isDark) {
+    const mode = isDark ? "dark" : "light";
+    document.documentElement.classList.toggle("dark", isDark);
+    document.documentElement.dataset.theme = mode;
+    try { localStorage.setItem("pmcs-robot-theme", mode); } catch (e) {}
+    const swBtn = $("#theme-toggle-btn");
+    if (swBtn) {
+      swBtn.classList.toggle("is-on", isDark);
+      swBtn.setAttribute("aria-checked", String(isDark));
+    }
+    const lbl = $("#theme-toggle-lbl");
+    if (lbl) lbl.textContent = isDark ? "深色模式" : "浅色模式";
+  }
+
+  function toggleTheme(ev) {
+    const nextDark = getTheme() !== "dark";
+    const ptr = _themePointer;
+    _themePointer = null;
+    if (prefersReducedMotion() || typeof document.startViewTransition !== "function") {
+      syncThemeDom(nextDark);
+      return;
+    }
+    const btn = $("#theme-toggle-btn");
+    const rect = btn.getBoundingClientRect();
+    let x = rect.left + rect.width / 2;
+    let y = rect.top + rect.height / 2;
+    if (ev && ev.detail > 0 && typeof ev.clientX === "number" && (ev.clientX || ev.clientY)) {
+      x = ev.clientX;
+      y = ev.clientY;
+    } else if (ptr && typeof ptr.x === "number" && (ptr.x || ptr.y)) {
+      x = ptr.x;
+      y = ptr.y;
+    }
+
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const radius = Math.hypot(Math.max(x, vw - x), Math.max(y, vh - y));
+    const finalSize = Math.ceil(radius * 2.5);
+    const finalX = x - finalSize / 2;
+    const finalY = y - finalSize / 2;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><filter id="rb"><feGaussianBlur stdDeviation="2"/></filter></defs><circle cx="50" cy="50" r="42" fill="white" filter="url(#rb)"/></svg>`;
+    const maskUrl = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+
+    const seq = ++_themeVtSeq;
+    if (_activeThemeVt && typeof _activeThemeVt.skipTransition === "function") {
+      try { _activeThemeVt.skipTransition(); } catch (_) {}
+      _activeThemeVt = null;
+    }
+
+    const styleId = "robot-theme-vt-style";
+    let st = document.getElementById(styleId);
+    if (st) st.remove();
+    st = document.createElement("style");
+    st.id = styleId;
+    st.textContent = `
+      ::view-transition-new(root) {
+        mask-image: ${maskUrl}; -webkit-mask-image: ${maskUrl};
+        mask-repeat: no-repeat; -webkit-mask-repeat: no-repeat;
+        mask-position: ${x}px ${y}px; -webkit-mask-position: ${x}px ${y}px;
+        mask-size: 0px 0px; -webkit-mask-size: 0px 0px;
+        animation: rbThemeReveal 820ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+      }
+      @keyframes rbThemeReveal {
+        from {
+          mask-position: ${x}px ${y}px; -webkit-mask-position: ${x}px ${y}px;
+          mask-size: 0px 0px; -webkit-mask-size: 0px 0px;
+        }
+        to {
+          mask-position: ${finalX}px ${finalY}px; -webkit-mask-position: ${finalX}px ${finalY}px;
+          mask-size: ${finalSize}px ${finalSize}px; -webkit-mask-size: ${finalSize}px ${finalSize}px;
+        }
+      }`;
+    document.head.appendChild(st);
+    document.documentElement.classList.add("theme-transitioning");
+    const vt = document.startViewTransition(() => syncThemeDom(nextDark));
+    _activeThemeVt = vt;
+    const clean = () => {
+      if (seq !== _themeVtSeq) return;
+      _activeThemeVt = null;
+      document.documentElement.classList.remove("theme-transitioning");
+      document.getElementById(styleId)?.remove();
+      syncThemeDom(getTheme() === "dark");
+    };
+    if (vt && vt.finished) vt.finished.then(clean, clean);
+    else setTimeout(clean, 860);
+  }
+
+  syncThemeDom(getTheme() === "dark");
+  $("#theme-toggle-btn").addEventListener("pointerdown", (e) => {
+    _themePointer = { x: e.clientX, y: e.clientY };
+  });
+  $("#theme-toggle-btn").onclick = (e) => toggleTheme(e);
+
+  // ==================== Navigation ====================
+  $$(".nav-item").forEach((b) => {
+    b.onclick = () => {
+      currentPage = b.dataset.page;
+      $$(".nav-item").forEach((x) => x.classList.toggle("active", x === b));
+      $$(".page").forEach((x) => x.classList.toggle("active", x.id === "page-" + currentPage));
+      $("#top-page-title").textContent = PAGE_TITLES[currentPage] || currentPage;
+    };
+  });
+
+  // ==================== OCR Render (Client-side Filter & Sort) ====================
+  function renderOcrResult() {
+    const el = $("#ocr-result");
+    if (!lastOcrRes) return;
+    if (!lastOcrRes.ok) {
+      el.innerHTML = `<span style="color:var(--color-text-error-primary);">${esc(lastOcrRes.message || "识别失败")}</span>`;
+      return;
+    }
+    const kw = ($("#ocr-filter").value || "").trim().toLowerCase();
+    const sortMode = $("#ocr-sort").value || "yx";
+    let items = (lastOcrRes.items || []).filter((it) => !kw || String(it.text || "").toLowerCase().includes(kw));
+    items = items.slice().sort((a, b) => {
+      if (sortMode === "xy") return (a.cx - b.cx) || (a.cy - b.cy);
+      return (a.cy - b.cy) || (a.cx - b.cx);
+    });
+    el.innerHTML = `
+      <div style="margin-bottom:10px;color:var(--color-text-primary);">
+        窗口：<b>${esc(lastOcrRes.window_title)}</b> (${lastOcrRes.window_size[0]}×${lastOcrRes.window_size[1]}) ·
+        共识别 <b>${lastOcrRes.count}</b> 处文本${kw ? ` · 匹配 <b>${items.length}</b> 处` : ""}
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;max-height:220px;overflow:auto;">
+        ${items.length
+          ? items.map((it) => `<span class="chip chip-blue" title="中心坐标 (${it.cx}, ${it.cy})">${esc(it.text)} <span style="opacity:.68;margin-left:3px;font-family:var(--font-mono);">(${it.cx},${it.cy})</span></span>`).join("")
+          : `<span class="muted">无匹配的 OCR 识别文本</span>`}
+      </div>`;
+  }
+
+  // ==================== Drawer & Row Menu Helpers ====================
+  const IC_EYE = '<svg class="ic" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+  const IC_MORE = '<svg class="ic" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/></svg>';
+  const IC_RETRY = '<svg class="ic" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>';
+  const IC_IMG = '<svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>';
+
+  function openDrawer({ title = "", subtitle = "", body = "", footer = "" }) {
+    $("#dr-title").textContent = title;
+    $("#dr-sub").textContent = subtitle;
+    $("#dr-body").innerHTML = body;
+    $("#dr-ft").innerHTML = footer;
+    $("#dr-ft").style.display = footer ? "flex" : "none";
+    $("#drawer-bg").classList.add("open");
+  }
+  function closeDrawer() {
+    $("#drawer-bg").classList.remove("open");
+  }
+  $("#dr-close").onclick = closeDrawer;
+  $("#drawer-bg").onclick = (e) => { if (e.target === $("#drawer-bg")) closeDrawer(); };
+
+  let _activeRowMenu = null;
+  function closeRowMenu() {
+    if (_activeRowMenu && _activeRowMenu.isConnected) _activeRowMenu.remove();
+    _activeRowMenu = null;
+  }
+  document.addEventListener("click", (e) => {
+    if (_activeRowMenu && !_activeRowMenu.contains(e.target)) closeRowMenu();
+  });
+  function openRowMenu(anchor, items) {
+    const valid = (items || []).filter(Boolean);
+    if (!valid.length) return;
+    if (_activeRowMenu && _activeRowMenu._anchor === anchor) { closeRowMenu(); return; }
+    closeRowMenu();
+    const pop = document.createElement("div");
+    pop.className = "row-menu-pop";
+    pop._anchor = anchor;
+    pop.innerHTML = valid.map((it, i) => `<button type="button" class="row-menu-item" data-mi="${i}">${it.icon || ""}<span>${esc(it.label)}</span></button>`).join("");
+    pop.querySelectorAll("[data-mi]").forEach((btn) => {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        const it = valid[Number(btn.dataset.mi)];
+        closeRowMenu();
+        if (it && it.onClick) it.onClick();
+      };
+    });
+    document.body.appendChild(pop);
+    const rc = anchor.getBoundingClientRect();
+    const pw = pop.offsetWidth || 150;
+    const ph = pop.offsetHeight || 80;
+    const left = Math.max(8, Math.min(window.innerWidth - pw - 8, rc.right - pw));
+    const top = (rc.bottom + ph + 8 > window.innerHeight) ? Math.max(8, rc.top - ph - 6) : rc.bottom + 6;
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+    _activeRowMenu = pop;
+  }
+
+  function openShotModal(taskId) {
+    openModal(`
+      <h3 style="margin-bottom:12px;">SAP 失败现场截图</h3>
+      <img src="/api/local/screenshot/${encodeURIComponent(taskId)}?t=${Date.now()}" style="max-width:100%;max-height:68vh;border-radius:10px;border:1px solid var(--color-separator-border);">
+      <div style="text-align:right;margin-top:14px;"><button type="button" class="btn btn-primary" id="shot-ok">关闭</button></div>
+    `);
+    const okb = $("#shot-ok");
+    if (okb) okb.onclick = closeModal;
+  }
+
+  async function retryTaskById(taskId) {
+    try {
+      await req(`/api/local/retry/${encodeURIComponent(taskId)}`, { method: "POST" });
+      toast("任务已重新排队", "ok");
+      closeDrawer();
+      refresh();
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  }
+
+  function openQueueDetailDrawer(r) {
+    const st = r.status || "";
+    const ast = r.sap_approval_status || r.approval_status || "";
+    const bindOk = r.sap_username && r.has_sap_pwd && r.sap_applicant_id && r.sap_dept_code;
+    const rpaChip =
+      st === "RUNNING" ? `<span class="chip chip-blue">执行中</span>`
+      : st === "QUEUED" || st === "PENDING" ? `<span class="chip chip-sky">排队中${r.queue_pos ? ` #${r.queue_pos}` : ""}</span>`
+      : st === "WAIT_APPROVAL" ? `<span class="chip chip-amber">已建单·待审批</span>`
+      : st === "APPROVED" || st === "SUCCESS" ? `<span class="chip chip-green">已完成</span>`
+      : st === "FAILED" ? `<span class="chip chip-red">失败</span>`
+      : `<span class="chip chip-neutral">${esc(st)}</span>`;
+    const appChip =
+      ast === "批准" ? `<span class="chip chip-green">批准</span>`
+      : ast === "拒绝" ? `<span class="chip chip-red">拒绝</span>`
+      : ast ? `<span class="chip chip-amber">${esc(ast)}</span>`
+      : `<span class="muted">未提报</span>`;
+    const shotUrl = r.has_debug_img ? `/api/local/screenshot/${encodeURIComponent(r.task_id)}?t=${Date.now()}` : "";
+
+    openDrawer({
+      title: `放行单 ${r.permit_no || r.task_id}`,
+      subtitle: `${r.project_code || "-"} · ${r.applicant_name || "-"} · ${(r.created_at || "").slice(0, 16)}`,
+      body: `
+        <div class="dr-kv-grid">
+          <div class="dr-kv"><small>放行单号</small><b class="mono">${esc(r.permit_no || "-")}</b></div>
+          <div class="dr-kv"><small>创建时间</small><span class="tabular">${esc((r.created_at || "-").slice(0, 19))}</span></div>
+          <div class="dr-kv"><small>提料人</small><span>${esc(r.applicant_name || "-")}</span></div>
+          <div class="dr-kv"><small>SAP 绑定</small><span class="mono" style="color:${bindOk ? "var(--color-text-success-primary)" : "var(--color-text-error-primary)"};">${bindOk ? `${esc(r.sap_username)} · ID:${esc(r.sap_applicant_id)} · ${esc(r.sap_dept_code)}` : "SAP/人员绑定不全"}</span></div>
+          <div class="dr-kv"><small>项目 / 生产订单</small><span>${esc(r.project_code || "-")} · <span class="mono">${esc(r.order_no || "-")}</span></span></div>
+          <div class="dr-kv"><small>物料编码 / 数量</small><span class="mono">${esc(r.design_code || r.sap_code || "-")} × ${r.req_qty || 0}${r.item_count > 1 ? `（共${r.item_count}项）` : ""}</span></div>
+          <div class="dr-kv full"><small>物料描述</small><span>${esc(r.material_name || "-")}</span></div>
+          <div class="dr-kv"><small>队列状态</small><div>${rpaChip}</div></div>
+          <div class="dr-kv"><small>SAP 单号 / 审批</small><div style="display:inline-flex;align-items:center;gap:6px;"><span class="mono" style="color:var(--color-accent-600);">${esc(r.sap_pick_no || "—")}</span>${appChip}</div></div>
+          <div class="dr-kv full"><small>RPA 执行步骤</small><span>${esc(r.step_msg || "—")}</span></div>
+        </div>
+        ${st === "FAILED" && String(r.sap_pick_no || "").trim() ? `<div class="dr-sec-title">防重复建单提醒</div><div class="dr-err-box" style="background:rgba(217,119,6,0.10);color:#b45309;border-color:rgba(217,119,6,0.28);">该单已在 SAP 生成领料单号 ${esc(r.sap_pick_no)}，已禁止自动重排建单；请直接在 SAP 核实审批状态。</div>` : ""}
+        ${r.error_msg ? `<div class="dr-sec-title">错误信息原文</div><div class="dr-err-box">${esc(r.error_msg)}</div>` : ""}
+        ${shotUrl ? `<div class="dr-sec-title">SAP 失败现场截图（点击放大）</div><img class="dr-shot-img" src="${esc(shotUrl)}" id="dr-q-shot" alt="SAP 失败现场截图">` : ""}`,
+      footer: `
+        ${r.has_debug_img ? `<button type="button" class="btn btn-sm" id="dr-q-shot-btn">放大截图</button>` : ""}
+        ${st === "FAILED" && !String(r.sap_pick_no || "").trim() ? `<button type="button" class="btn btn-sm btn-primary" id="dr-q-retry">重新排队重试</button>` : ""}`,
+    });
+    const s1 = $("#dr-q-shot");
+    const s2 = $("#dr-q-shot-btn");
+    const rb = $("#dr-q-retry");
+    if (s1) s1.onclick = () => openShotModal(r.task_id);
+    if (s2) s2.onclick = () => openShotModal(r.task_id);
+    if (rb) rb.onclick = () => retryTaskById(r.task_id);
+  }
+
+  // ==================== Queue Table Render (Preserves Search/Filter/Page) ====================
+  function renderQueue(rem) {
+    const flt = $("#q-filter").value || "ALL";
+    const kw = qSearch.trim().toLowerCase();
+    const rows = (rem.items || []).filter((r) => {
+      if (flt !== "ALL") {
+        if (flt === "QUEUED" && r.status !== "QUEUED" && r.status !== "PENDING") return false;
+        else if (flt === "APPROVED" && r.sap_approval_status !== "批准" && !r.sap_pdf_path) return false;
+        else if (flt !== "QUEUED" && flt !== "APPROVED" && r.status !== flt) return false;
+      }
+      if (kw) {
+        const hay = [r.permit_no, r.design_code, r.sap_code, r.material_name, r.applicant_name, r.order_no, r.sap_pick_no, r.project_code]
+          .map((v) => String(v || "").toLowerCase())
+          .join(" ");
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+
+    const total = rows.length;
+    const totalPages = Math.max(1, Math.ceil(total / qPageSize));
+    if (qPage > totalPages) qPage = totalPages;
+    if (qPage < 1) qPage = 1;
+    const start = (qPage - 1) * qPageSize;
+    const slice = rows.slice(start, start + qPageSize);
+
+    let qSig = "";
+    try {
+      qSig = `${flt}|${kw}|${qPage}|${qPageSize}|${total}|${JSON.stringify(slice)}`;
+    } catch (_) {
+      qSig = String(Date.now());
+    }
+    if (qSig === lastQueueSig) return;
+    lastQueueSig = qSig;
+
+    $("#q-tbody").innerHTML = slice.length
+      ? slice
+          .map((r) => {
+            const st = r.status || "";
+            const ast = r.sap_approval_status || r.approval_status || "";
+            const key = r.task_id || r.permit_no;
+            const rpaChip =
+              st === "RUNNING"
+                ? `<span class="chip chip-blue">执行中</span>`
+                : st === "QUEUED" || st === "PENDING"
+                ? `<span class="chip chip-sky">排队中${r.queue_pos ? ` #${r.queue_pos}` : ""}</span>`
+                : st === "WAIT_APPROVAL"
+                ? `<span class="chip chip-amber">已建单·待审批</span>`
+                : st === "APPROVED" || st === "SUCCESS"
+                ? `<span class="chip chip-green">已完成</span>`
+                : st === "FAILED"
+                ? `<span class="chip chip-red">失败</span>`
+                : `<span class="chip chip-neutral">${esc(st)}</span>`;
+            const appChip =
+              ast === "批准"
+                ? `<span class="chip chip-green">批准</span>`
+                : ast === "准备中" || ast === "已提审" || ast === "已建单待提审"
+                ? `<span class="chip chip-amber">${esc(ast)}</span>`
+                : ast === "拒绝"
+                ? `<span class="chip chip-red">拒绝</span>`
+                : `<span class="muted">未提报</span>`;
+            const bindOk = r.sap_username && r.has_sap_pwd && r.sap_applicant_id && r.sap_dept_code;
+            const stTip = st === "FAILED" ? (r.error_msg || r.step_msg || "失败，点击查看详情") : (r.step_msg || "");
+            const hasMore = (st === "FAILED" && r.has_debug_img) || (st !== "FAILED" && r.has_debug_img);
+            return `<tr>
+              <td>
+                <div class="cell-stack" style="max-width:175px;" title="${esc((r.permit_no || "") + " · " + (r.created_at || ""))}">
+                  <div class="cell-main mono"><button type="button" class="cell-link" data-qview="${esc(key)}">${esc(r.permit_no)}</button>${r.item_count > 1 ? `<span class="cell-badge-cnt">${r.item_count}项</span>` : ""}</div>
+                  <div class="cell-sub tabular">${esc((r.created_at || "").slice(5, 16))}</div>
+                </div>
+              </td>
+              <td>
+                <div class="cell-stack" style="max-width:155px;" title="${esc((r.applicant_name || "") + " " + (r.sap_username || ""))}">
+                  <div class="cell-main">${esc(r.applicant_name || "-")}</div>
+                  <div class="cell-sub mono" style="color:${bindOk ? "var(--color-text-tertiary)" : "var(--color-text-error-primary)"};">${bindOk ? `${esc(r.sap_username)} · ID:${esc(r.sap_applicant_id)}` : "SAP绑定不全"}</div>
+                </div>
+              </td>
+              <td><span class="chip chip-project">${esc(r.project_code || "-")}</span></td>
+              <td>
+                <div class="cell-stack" style="max-width:190px;" title="${esc((r.design_code || r.sap_code || "") + " " + (r.material_name || ""))}">
+                  <div class="cell-main mono">${esc(r.design_code || r.sap_code || "-")}</div>
+                  <div class="cell-sub">${esc(r.material_name || r.order_no || "-")}</div>
+                </div>
+              </td>
+              <td><b class="tabular">${r.req_qty || 0}</b></td>
+              <td><span title="${esc(stTip)}" style="cursor:pointer;" data-qview="${esc(key)}">${rpaChip}</span></td>
+              <td>${r.sap_pick_no ? `<span class="mono" style="color:var(--color-accent-600);font-weight:700;">${esc(r.sap_pick_no)}</span>` : `<span class="muted">—</span>`}</td>
+              <td>${appChip}</td>
+              <td class="ops">
+                <div class="row-ops">
+                  ${st === "FAILED" && !String(r.sap_pick_no || "").trim() ? `<button type="button" class="btn btn-sm btn-tonal" data-retry="${esc(r.task_id)}">重试</button>` : ""}
+                  <button type="button" class="btn-icon-sm" data-qview="${esc(key)}" title="查看步骤、报错与现场截图">${IC_EYE}</button>
+                  ${hasMore ? `<button type="button" class="btn-icon-sm" data-qmore="${esc(key)}" title="更多操作">${IC_MORE}</button>` : `<span class="btn-icon-placeholder" aria-hidden="true"></span>`}
+                </div>
+              </td>
+            </tr>`;
+          })
+          .join("")
+      : `<tr class="empty-row"><td colspan="9" class="muted" style="text-align:center;">暂无匹配任务</td></tr>`;
+
+    const findSliceRow = (key) => slice.find((x) => (x.task_id || x.permit_no) === key);
+    $$("[data-qview]", $("#q-tbody")).forEach((el) => {
+      el.onclick = () => {
+        const r = findSliceRow(el.dataset.qview);
+        if (r) openQueueDetailDrawer(r);
+      };
+    });
+    $$("[data-retry]", $("#q-tbody")).forEach((b) => {
+      b.onclick = () => retryTaskById(b.dataset.retry);
+    });
+    $$("[data-qmore]", $("#q-tbody")).forEach((b) => {
+      b.onclick = (ev) => {
+        ev.stopPropagation();
+        const r = findSliceRow(b.dataset.qmore);
+        if (!r) return;
+        openRowMenu(b, [
+          { label: "查看完整详情", icon: IC_EYE, onClick: () => openQueueDetailDrawer(r) },
+          r.has_debug_img ? { label: "查看失败截图", icon: IC_IMG, onClick: () => openShotModal(r.task_id) } : null,
+          r.status === "FAILED" && !String(r.sap_pick_no || "").trim() ? { label: "重新排队重试", icon: IC_RETRY, onClick: () => retryTaskById(r.task_id) } : null,
+        ]);
+      };
+    });
+
+    const from = total ? start + 1 : 0;
+    const to = Math.min(total, start + qPageSize);
+    const pgBtns = [];
+    const addPg = (p) => pgBtns.push(`<button type="button" class="pg-btn ${p === qPage ? "on" : ""}" data-pg="${p}">${p}</button>`);
+    if (totalPages <= 7) {
+      for (let i = 1; i <= totalPages; i++) addPg(i);
+    } else {
+      addPg(1);
+      if (qPage > 3) pgBtns.push(`<span class="muted" style="padding:0 4px;">…</span>`);
+      for (let i = Math.max(2, qPage - 1); i <= Math.min(totalPages - 1, qPage + 1); i++) addPg(i);
+      if (qPage < totalPages - 2) pgBtns.push(`<span class="muted" style="padding:0 4px;">…</span>`);
+      addPg(totalPages);
+    }
+
+    $("#q-pager").innerHTML = `
+      <div class="pager-left">
+        <span class="tabular">显示第 ${from} - ${to} 条，共 ${total} 条</span>
+        <label style="display:inline-flex;align-items:center;gap:6px;">
+          <span>每页</span>
+          <select class="sel" id="q-page-size" style="width:82px;height:28px;">
+            ${[15, 30, 50, 100, 200].map((n) => `<option value="${n}" ${n === qPageSize ? "selected" : ""}>${n} 条</option>`).join("")}
+          </select>
+        </label>
+      </div>
+      <div class="pager-pages">
+        <button type="button" class="pg-btn" data-pg="${qPage - 1}" ${qPage <= 1 ? "disabled" : ""}>上一页</button>
+        ${pgBtns.join("")}
+        <button type="button" class="pg-btn" data-pg="${qPage + 1}" ${qPage >= totalPages ? "disabled" : ""}>下一页</button>
+      </div>`;
+
+    $("#q-page-size").onchange = (e) => {
+      qPageSize = Number(e.target.value) || 15;
+      qPage = 1;
+      if (G) renderQueue(G.remote || {});
+    };
+    $$("[data-pg]", $("#q-pager")).forEach((b) => {
+      b.onclick = () => {
+        const np = Number(b.dataset.pg);
+        if (np >= 1 && np <= totalPages) {
+          qPage = np;
+          if (G) renderQueue(G.remote || {});
+        }
+      };
+    });
+  }
+
+  // ==================== Full Snapshot Render ====================
+  function renderAll(data) {
+    G = data;
+    const cfg = data.config || {};
+    const rem = data.remote || {};
+    const rt = data.runtime || {};
+    const sm = rem.summary || {};
+
+    // Topbar & Sidebar status
+    $("#top-machine").textContent = "";
+    const topConn = $("#top-conn-chip");
+    topConn.className = "chip hidden " + (rem.connected ? "chip-green" : "chip-red");
+    topConn.textContent = rem.connected ? "PMCS 已同步" : "PMCS 未连接";
+
+    const topEng = $("#top-engine-chip");
+    topEng.className = "chip " + (rt.running ? "chip-blue" : "chip-neutral");
+    topEng.textContent = rt.running ? `执行中：${rt.current_stage || "SAP"}` : "引擎就绪";
+
+    const stopBtn = $("#btn-stop");
+    if (stopBtn) {
+      stopBtn.classList.toggle("btn-danger", !!rt.running);
+      stopBtn.classList.toggle("btn-danger-outline", !rt.running);
+    }
+
+    $("#conn-dot").className = "dot " + (rt.running ? "run" : rem.connected ? "ok" : "bad");
+    $("#conn-text").textContent = rt.running ? "SAP 自动执行中…" : rem.connected ? "已同步 PMCS 主平台" : "未连接 PMCS 主平台";
+    $("#foot-pmcs").textContent = (cfg.pmcs_url || "http://127.0.0.1:8000").replace(/^https?:\/\//, "");
+    $("#foot-self").textContent = `助手 :${cfg.robot_port || 8010}`;
+
+    const failCnt = sm.failed || 0;
+    $("#badge-fail").classList.toggle("hidden", failCnt <= 0);
+    $("#badge-fail").textContent = String(failCnt);
+
+    // Hero card (in-place update so .prog-fill transitions smoothly across 2.5s polls)
+    const heroCard = $("#hero-card");
+    if (!heroCard.querySelector("[data-hero-root]")) {
+      heroCard.innerHTML = `
+        <div data-hero-root>
+          <div data-hero-running class="hidden">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+              <div>
+                <span class="chip chip-blue" style="margin-right:8px;">● 正在自动操控 SAP</span>
+                <b data-hero-target></b>
+                <span data-hero-step style="margin-left:10px;color:var(--color-accent-600);font-weight:500;"></span>
+              </div>
+              <span class="muted" data-hero-machine style="font-size:12px;"></span>
+            </div>
+            <div class="prog-track"><div class="prog-fill" data-hero-fill style="width:0%"></div></div>
+          </div>
+          <div data-hero-idle>
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+              <div>
+                <span data-hero-chip class="chip chip-red" style="margin-right:8px;"></span>
+                <b data-hero-msg></b>
+              </div>
+              <span class="muted tabular" data-hero-meta style="font-size:12px;"></span>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    const heroRunEl = heroCard.querySelector("[data-hero-running]");
+    const heroIdleEl = heroCard.querySelector("[data-hero-idle]");
+    const heroFill = heroCard.querySelector("[data-hero-fill]");
+    const pct = rt.step_total ? Math.round((rt.step_index / rt.step_total) * 100) : 0;
+    const targetPct = `${Math.min(100, Math.max(8, pct))}%`;
+
+    if (rt.running) {
+      const wasHidden = heroRunEl.classList.contains("hidden");
+      heroRunEl.classList.remove("hidden");
+      heroIdleEl.classList.add("hidden");
+      const tgtEl = heroRunEl.querySelector("[data-hero-target]");
+      const stepEl = heroRunEl.querySelector("[data-hero-step]");
+      const machEl = heroRunEl.querySelector("[data-hero-machine]");
+      const nextTarget = rt.current_target || rt.current_stage || "";
+      const nextStep = rt.current_step || "执行中...";
+      const nextMach = `本机：${data.machine || ""}`;
+      if (tgtEl.textContent !== nextTarget) tgtEl.textContent = nextTarget;
+      if (stepEl.textContent !== nextStep) stepEl.textContent = nextStep;
+      if (machEl.textContent !== nextMach) machEl.textContent = nextMach;
+      if (wasHidden && !prefersReducedMotion()) {
+        heroFill.style.width = "0%";
+        requestAnimationFrame(() => {
+          if (heroFill.isConnected) heroFill.style.width = targetPct;
+        });
+      } else if (heroFill.style.width !== targetPct) {
+        heroFill.style.width = targetPct;
+      }
+    } else {
+      heroRunEl.classList.add("hidden");
+      heroIdleEl.classList.remove("hidden");
+      heroFill.style.width = "0%";
+      const chipEl = heroIdleEl.querySelector("[data-hero-chip]");
+      const msgEl = heroIdleEl.querySelector("[data-hero-msg]");
+      const metaEl = heroIdleEl.querySelector("[data-hero-meta]");
+      const nextChipCls = `chip ${rem.connected ? "chip-green" : "chip-red"}`;
+      const nextChipTxt = rem.connected ? "● 引擎就绪" : "● PMCS 连接断开";
+      const nextMsg = rem.connected ? (rt.last_result || "等待新领料任务或手动触发执行") : (rem.last_error || "请先启动 PMCS 主平台 (8000端口)");
+      const nextMeta = `上次同步：${rem.last_sync || "-"} · 当前方案：${(data.profiles || {}).active_profile || "-"}`;
+      if (chipEl.className !== nextChipCls) chipEl.className = nextChipCls;
+      if (chipEl.textContent !== nextChipTxt) chipEl.textContent = nextChipTxt;
+      if (msgEl.textContent !== nextMsg) msgEl.textContent = nextMsg;
+      if (metaEl.textContent !== nextMeta) metaEl.textContent = nextMeta;
+    }
+
+    // 5 BoardUI Stat Cards (mounted once, updated via countUp ONLY when numeric values change)
+    const kpiGrid = $("#kpi-grid");
+    if (!kpiGrid.querySelector("[data-kpi-key]")) {
+      kpiGrid.innerHTML = `
+        <div class="stat-card">
+          <div class="stat-icon"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg></div>
+          <div class="kpi-l">排队待提单</div><div class="kpi-v" data-kpi-key="queued" data-prev-val="0">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-icon" style="color:var(--color-accent-600);"><svg class="ic" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4"/></svg></div>
+          <div class="kpi-l">正在执行</div><div class="kpi-v" style="color:var(--color-accent-600);" data-kpi-key="running" data-prev-val="0">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-icon" style="color:var(--color-text-warning-primary);"><svg class="ic" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div>
+          <div class="kpi-l">已建单(待审批)</div><div class="kpi-v" style="color:var(--color-text-warning-primary);" data-kpi-key="wait_approval" data-prev-val="0">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-icon" style="color:var(--color-text-success-primary);"><svg class="ic" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg></div>
+          <div class="kpi-l">已批准(PDF就绪)</div><div class="kpi-v" style="color:var(--color-text-success-primary);" data-kpi-key="approved_pdf" data-prev-val="0">0</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-icon" style="color:var(--color-text-error-primary);"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg></div>
+          <div class="kpi-l">失败待处理</div><div class="kpi-v" style="color:var(--color-text-error-primary);" data-kpi-key="failed" data-prev-val="0">0</div>
+        </div>`;
+    }
+    countUp(kpiGrid.querySelector('[data-kpi-key="queued"]'), sm.queued || 0);
+    countUp(kpiGrid.querySelector('[data-kpi-key="running"]'), sm.running || 0);
+    countUp(kpiGrid.querySelector('[data-kpi-key="wait_approval"]'), sm.wait_approval || 0);
+    countUp(kpiGrid.querySelector('[data-kpi-key="approved_pdf"]'), sm.approved_pdf || 0);
+    countUp(kpiGrid.querySelector('[data-kpi-key="failed"]'), sm.failed || 0);
+
+    // Logs (only update DOM when signature changed, preserve scroll unless near bottom)
+    const logs = data.logs || [];
+    const lc = $("#log-console");
+    const lSig = logs.length ? `${logs.length}:${logs[logs.length - 1].ts}:${logs[logs.length - 1].msg}` : "empty";
+    if (lSig !== lastLogSig) {
+      lastLogSig = lSig;
+      const nearBottom = lc.scrollHeight - lc.scrollTop - lc.clientHeight < 36;
+      lc.innerHTML = logs.length
+        ? logs
+            .map((l) => `<div class="log-line${l.level === "ERROR" ? " is-err" : ""}"><span class="log-ts">[${esc((l.ts || "").slice(11))}]</span> ${l.target ? `<span class="log-tgt">[${esc(l.target)}]</span> ` : ""}${esc(l.msg)}</div>`)
+            .join("")
+        : `<div class="log-empty">暂无执行日志。点击右上角「立即拉单建单」即可启动 SAP 自动化并实时监控每一步。</div>`;
+      if (nearBottom) lc.scrollTop = lc.scrollHeight;
+    }
+
+    // Queue
+    renderQueue(rem);
+
+    // Profiles (diff-guarded so 2.5s polls never disrupt open <select> or hover state)
+    const ps = data.profiles || {};
+    const activeP = ps.active_profile || "";
+    const profs = ps.profiles || {};
+    const profKeys = Object.keys(profs);
+    const profSelSig = `${activeP}|${profKeys.map((k) => `${k}:${profs[k].sap_system || ""}`).join(",")}`;
+    if (profSelSig !== lastProfSelSig) {
+      lastProfSelSig = profSelSig;
+      $("#prof-sel").innerHTML = profKeys
+        .map((k) => `<option value="${esc(k)}" ${k === activeP ? "selected" : ""}>${esc(k)} (${esc(profs[k].sap_system || "SAP")})</option>`)
+        .join("");
+    }
+    $("#btn-del-prof").disabled = profKeys.length <= 1;
+
+    const curP = profs[activeP] || {};
+    const ws = curP.window_size || [0, 0];
+    const nextProfMeta = `系统: ${curP.sap_system || "-"} · 事务码: ${curP.tcode || "ZMMD001"} · 窗口参考: ${ws[0] ? `${ws[0]}×${ws[1]}` : "未标定"} · 已记住 ${Object.keys(curP.points || {}).length} 个点位`;
+    if ($("#prof-meta").textContent !== nextProfMeta) $("#prof-meta").textContent = nextProfMeta;
+
+    const pts = curP.points || {};
+    const pkeys = Object.keys(pts);
+    let profRowsSig = "";
+    try {
+      profRowsSig = `${activeP}|${JSON.stringify(pts)}`;
+    } catch (_) {
+      profRowsSig = String(Date.now());
+    }
+    if (profRowsSig !== lastProfRowsSig) {
+      lastProfRowsSig = profRowsSig;
+      $("#prof-tbody").innerHTML = pkeys.length
+        ? pkeys
+            .map((sk) => {
+              const pt = pts[sk];
+              return `<tr>
+                <td>
+                  <div class="cell-stack" style="max-width:240px;" title="${esc((pt.label || sk) + " (" + sk + ")")}">
+                    <div class="cell-main">${esc(pt.label || sk)}</div>
+                    <div class="cell-sub mono">${esc(sk)}</div>
+                  </div>
+                </td>
+                <td>${pt.ocr_text ? `<span class="chip chip-blue" style="max-width:200px;overflow:hidden;text-overflow:ellipsis;display:inline-block;vertical-align:middle;" title="${esc(pt.ocr_text)}">${esc(pt.ocr_text)}</span>` : `<span class="muted">—</span>`}</td>
+                <td class="mono tabular">(${pt.rx}, ${pt.ry}) · ${(pt.rx_pct * 100).toFixed(1)}%, ${(pt.ry_pct * 100).toFixed(1)}%</td>
+                <td class="muted tabular">${esc((pt.updated_at || "").slice(5, 16))}</td>
+                <td class="ops"><button type="button" class="btn btn-sm" data-del-pt="${esc(sk)}">清除重标</button></td>
+              </tr>`;
+            })
+            .join("")
+        : `<tr class="empty-row"><td colspan="5" class="muted" style="text-align:center;">暂无已记录点位</td></tr>`;
+      $$("[data-del-pt]", $("#prof-tbody")).forEach((b) => {
+        b.onclick = async () => {
+          try {
+            await req(`/api/local/profiles/${encodeURIComponent(activeP)}/points/${encodeURIComponent(b.dataset.delPt)}`, { method: "DELETE" });
+            toast("已清除该点位，下次运行将重新识别或引导标定", "ok");
+            refresh();
+          } catch (e) {
+            toast(e.message, "error");
+          }
+        };
+      });
+    }
+
+    // Populate settings once so 2.5s polls never overwrite user edits
+    if (!cfgLoaded) {
+      cfgLoaded = true;
+      $("#cfg-pmcs-url").value = cfg.pmcs_url || "http://127.0.0.1:8000";
+      $("#cfg-port").value = cfg.robot_port || 8010;
+      $("#cfg-key").value = cfg.sync_key || "";
+      $("#cfg-sys").value = cfg.sap_system || "";
+      $("#cfg-tcode").value = cfg.tcode || "ZMMD001";
+      $("#cfg-poll").value = cfg.poll_interval_min || 15;
+      $("#cfg-auto").checked = !!cfg.auto_pull;
+      $("#cfg-teach").checked = cfg.guided_teach !== false;
+    }
+  }
+
+  let _refreshBusy = false;
+  let _refreshTimer = null;
+  async function refresh() {
+    if (_refreshBusy) return;
+    _refreshBusy = true;
+    try {
+      renderAll(await req("/api/local/state", { timeoutMs: 4000 }));
+    } catch (_) {
+    } finally {
+      _refreshBusy = false;
+    }
+  }
+  function scheduleRefreshLoop() {
+    if (_refreshTimer) clearTimeout(_refreshTimer);
+    _refreshTimer = setTimeout(async () => {
+      await refresh();
+      scheduleRefreshLoop();
+    }, 2500);
+  }
+
+  // ==================== Event Bindings ====================
+  $("#q-filter").onchange = () => {
+    qPage = 1;
+    if (G) renderQueue(G.remote || {});
+  };
+  $("#q-search").oninput = (e) => {
+    qSearch = e.target.value;
+    $("#q-search").closest(".search-box")?.classList.toggle("has-val", qSearch.length > 0);
+    qPage = 1;
+    if (G) renderQueue(G.remote || {});
+  };
+  $("#q-search-clr").onmousedown = (e) => e.preventDefault();
+  $("#q-search-clr").onclick = () => {
+    qSearch = "";
+    $("#q-search").value = "";
+    $("#q-search").closest(".search-box")?.classList.remove("has-val");
+    qPage = 1;
+    if (G) renderQueue(G.remote || {});
+    $("#q-search").focus();
+  };
+
+  $("#ocr-filter").oninput = renderOcrResult;
+  $("#ocr-sort").onchange = renderOcrResult;
+
+  $("#btn-sync").onclick = async () => {
+    try {
+      const r = await req("/api/local/sync-now", { method: "POST" });
+      toast(r.ok ? "同步成功" : "同步失败：" + r.error, r.ok ? "ok" : "error");
+      refresh();
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+  $("#btn-stop").onclick = async () => {
+    try {
+      const r = await req("/api/local/stop", { method: "POST" });
+      toast(r.message || "已发送紧急停止指令", "warn");
+      refresh();
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+  document.addEventListener("keydown", (e) => {
+    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "q") {
+      e.preventDefault();
+      $("#btn-stop").click();
+    } else if (e.key === "Escape" && $("#modal-bg").classList.contains("open") && $("#modal-bg").dataset.exiting !== "true") {
+      closeModal();
+    }
+  });
+
+  $("#btn-run-create").onclick = async () => {
+    try {
+      const r = await req("/api/local/run-create", { method: "POST" });
+      toast(r.message, r.ok ? "ok" : "warn");
+      setTimeout(refresh, 500);
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+  $("#btn-q-run").onclick = () => $("#btn-run-create").click();
+  $("#btn-run-poll").onclick = async () => {
+    try {
+      const r = await req("/api/local/run-poll", { method: "POST" });
+      toast(r.message, r.ok ? "ok" : "warn");
+      setTimeout(refresh, 500);
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+  $("#btn-retry-all").onclick = async () => {
+    try {
+      const r = await req("/api/local/retry/__ALL_FAILED__", { method: "POST" });
+      toast(`已重排 ${r.count || 0} 条失败任务`, "ok");
+      refresh();
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+
+  $("#prof-sel").onchange = async () => {
+    try {
+      await req("/api/local/profiles/activate", { method: "POST", body: JSON.stringify({ name: $("#prof-sel").value }) });
+      toast("已切换平台方案", "ok");
+      refresh();
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+
+  $("#btn-new-prof").onclick = () => {
+    openModal(`
+      <h3 style="font-size:17px;font-weight:600;margin-bottom:14px;">新建多平台 / 电脑点位方案</h3>
+      <div class="form-grid">
+        <div class="field"><label>方案名称 *</label><input class="in" id="m-pn" placeholder="如：工位2K屏-3300生产"></div>
+        <div class="field"><label>SAP 系统名</label><input class="in" id="m-ps" value="${esc($("#cfg-sys").value || "")}" placeholder="留空自动探测"></div>
+        <div class="field"><label>事务码</label><input class="in" id="m-pt" value="ZMMD001"></div>
+        <div class="field"><label>备注说明</label><input class="in" id="m-pd" placeholder="可选"></div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:18px;">
+        <button type="button" class="btn" id="m-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="m-ok">创建并启用</button>
+      </div>
+    `);
+    $("#m-cancel").onclick = closeModal;
+    $("#m-ok").onclick = async () => {
+      const name = $("#m-pn").value.trim();
+      if (!name) return toast("请输入方案名称", "error");
+      try {
+        await req("/api/local/profiles", {
+          method: "POST",
+          body: JSON.stringify({
+            name,
+            sap_system: $("#m-ps").value.trim(),
+            tcode: $("#m-pt").value.trim() || "ZMMD001",
+            desc: $("#m-pd").value.trim(),
+            activate: true,
+          }),
+        });
+        closeModal();
+        toast("方案已创建并启用", "ok");
+        refresh();
+      } catch (e) {
+        toast(e.message, "error");
+      }
+    };
+  };
+
+  $("#btn-del-prof").onclick = async () => {
+    const name = $("#prof-sel").value;
+    if (!name) return;
+    const ok = await openConfirm({
+      title: "删除点位方案",
+      message: `确定删除方案「${name}」吗？删除后该方案下的所有已标定点位将被清空。`,
+      confirmText: "确认删除",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await req(`/api/local/profiles/${encodeURIComponent(name)}`, { method: "DELETE" });
+      toast("已删除方案", "ok");
+      refresh();
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+
+  $("#btn-ocr-test").onclick = async () => {
+    $("#ocr-result").innerHTML = "正在截取 SAP 窗口并运行内嵌 RapidOCR…";
+    try {
+      lastOcrRes = await req("/api/local/ocr-test", { method: "POST" });
+      renderOcrResult();
+    } catch (e) {
+      lastOcrRes = { ok: false, message: e.message };
+      renderOcrResult();
+    }
+  };
+
+  $("#btn-save-cfg").onclick = async () => {
+    const errEl = $("#cfg-err");
+    errEl.classList.add("hidden");
+    const pmcsUrl = $("#cfg-pmcs-url").value.trim();
+    const port = Number($("#cfg-port").value);
+    const key = $("#cfg-key").value.trim();
+    const tcode = $("#cfg-tcode").value.trim();
+    const poll = Number($("#cfg-poll").value);
+
+    if (!/^https?:\/\/.+/i.test(pmcsUrl)) {
+      errEl.textContent = "请输入有效的 PMCS 主平台地址（需以 http:// 或 https:// 开头）";
+      errEl.classList.remove("hidden");
+      $("#cfg-pmcs-url").focus();
+      return;
+    }
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      errEl.textContent = "监听端口必须是 1024 到 65535 之间的整数";
+      errEl.classList.remove("hidden");
+      $("#cfg-port").focus();
+      return;
+    }
+    if (!key) {
+      errEl.textContent = "双向同步密钥不能为空";
+      errEl.classList.remove("hidden");
+      $("#cfg-key").focus();
+      return;
+    }
+    if (!tcode) {
+      errEl.textContent = "SAP 领料事务码不能为空";
+      errEl.classList.remove("hidden");
+      $("#cfg-tcode").focus();
+      return;
+    }
+    if (!Number.isFinite(poll) || poll < 2) {
+      errEl.textContent = "轮询间隔不能少于 2 分钟";
+      errEl.classList.remove("hidden");
+      $("#cfg-poll").focus();
+      return;
+    }
+
+    try {
+      await req("/api/local/config", {
+        method: "PUT",
+        body: JSON.stringify({
+          pmcs_url: pmcsUrl,
+          robot_port: port,
+          sync_key: key,
+          sap_system: $("#cfg-sys").value.trim(),
+          tcode,
+          poll_interval_min: Math.round(poll),
+          auto_pull: $("#cfg-auto").checked,
+          guided_teach: $("#cfg-teach").checked,
+        }),
+      });
+      toast("配置已保存并已触发同步", "ok");
+      refresh();
+    } catch (e) {
+      errEl.textContent = e.message || "保存失败";
+      errEl.classList.remove("hidden");
+    }
+  };
+
+  $("#btn-shortcut").onclick = async () => {
+    try {
+      const r = await req("/api/local/create-shortcut", { method: "POST" });
+      toast(r.message, r.ok ? "ok" : "error");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+
+  refresh().finally(scheduleRefreshLoop);
+})();
+</script>
+</body>
+</html>

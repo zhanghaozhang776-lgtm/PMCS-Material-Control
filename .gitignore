@@ -1,0 +1,21 @@
+# Sensitive configs & encryption keys (NEVER commit)
+config/secret.key
+config/app_config.json
+sap_robot/robot_config.json
+
+# Production data, DB, PDFs, backups, Excel inbox & test archives
+data/
+sap_robot/cache_debug/
+sap_robot/cache_excels/
+sap_robot/cache_pdfs/
+
+# Embedded Python offline runtime & build artifacts
+runtime/
+__pycache__/
+*.py[cod]
+*.db
+*.db-shm
+*.db-wal
+*.log
+.DS_Store
+Thumbs.db

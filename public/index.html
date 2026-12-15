@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PMCS 多项目物料预留管控平台</title>
+  <link rel="icon" href="/brand/favicon.png">
+  <script>
+    try {
+      var t = localStorage.getItem('pmcs-theme') || localStorage.getItem('boardui:theme') || 'light';
+      var isDark = t === 'dark';
+      document.documentElement.classList.toggle('dark', isDark);
+      document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="/assets/tokens.css?v=20261214_16">
+  <link rel="stylesheet" href="/assets/main.css?v=20261214_16">
+</head>
+<body class="admin">
+  <div id="toast-box" class="toast-box" aria-label="通知"></div>
+
+  <!-- 登录层 -->
+  <div id="login-wall" class="login-wall hidden">
+    <div class="login-card">
+      <div class="login-head">
+        <div class="login-brand">
+          <img class="ws-logo lt" src="/brand/logo-blue.png" alt="SEMICORE">
+          <img class="ws-logo dk" src="/brand/logo-white.png" alt="SEMICORE">
+        </div>
+        <h2>多项目物料预留管控平台</h2>
+        <p class="sub">内网离线版 · 项目配额锁定与 SAP 领料前复核</p>
+      </div>
+      <form id="login-form">
+        <label class="field">
+          <span>登录账号（HR 人员 ID） <b>*</b></span>
+          <input type="text" id="login-user" placeholder="输入 HR 人员 ID 或登录名" data-tip="输入 HR 人员 ID 或登录名" autocomplete="username" required>
+        </label>
+        <label class="field">
+          <span>登录密码 <b>*</b></span>
+          <input type="password" id="login-pwd" placeholder="输入登录密码" data-tip="输入登录密码" autocomplete="current-password" required>
+        </label>
+        <button type="submit" class="btn btn-primary" style="width:100%;height:40px;margin-top:8px;">立即登录</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- 主后台框架 (BoardUI 风格规范) -->
+  <div class="shell" id="app-shell">
+    <aside class="sb" id="sb">
+      <!-- 品牌标识行：展开态显示烁科装备全 Logo，收起态显示图形标 -->
+      <div class="sb-ws">
+        <a class="ws-brand" href="#dashboard" title="烁科装备 · PMCS 物料管控平台">
+          <img class="ws-logo lt" src="/brand/logo-blue.png" alt="SEMICORE 烁科装备">
+          <img class="ws-logo dk" src="/brand/logo-white.png" alt="SEMICORE 烁科装备">
+          <img class="ws-mark lt" src="/brand/mark-blue.png" alt="SEMICORE">
+          <img class="ws-mark dk" src="/brand/mark-white.png" alt="SEMICORE">
+        </a>
+        <button type="button" class="icon-btn sb-collapse" id="btn-collapse" title="收起/展开侧边栏" aria-label="收起或展开侧边栏"></button>
+      </div>
+
+      <!-- 侧边栏命令面板触发器 -->
+      <button type="button" class="sb-search-btn" id="sb-search-btn" data-tip="打开命令面板：快速导航、切换库位、搜索物料 (Ctrl+K / ⌘K)">
+        <span class="ic-slot" id="ic-search"></span>
+        <span class="sb-search-txt bui-collapsible">搜索模块 / 物料…</span>
+        <kbd class="bui-collapsible">⌘K</kbd>
+      </button>
+
+      <!-- 主导航菜单 (3 分组：日常业务 / 监控协同 / 系统治理) -->
+      <nav class="sb-nav" id="sb-nav"></nav>
+
+      <!-- 底部功能与账号区 -->
+      <div class="sb-bottom">
+        <button type="button" class="sb-link sb-util" id="btn-help">
+          <span class="ic-slot" id="ic-help"></span>
+          <span class="sb-label bui-collapsible">规则说明</span>
+        </button>
+        <div class="theme-row" id="theme-row">
+          <span class="sb-label theme-lbl bui-collapsible" id="theme-lbl">浅色模式</span>
+          <label class="pmcs-switch" id="theme-switch" title="切换浅色/深色模式">
+            <input type="checkbox" id="theme-toggle" aria-label="切换浅色或深色模式">
+            <span class="pmcs-slider" aria-hidden="true">
+              <span class="pmcs-switch-thumb">
+                <span class="pmcs-switch-chip"></span>
+              </span>
+            </span>
+          </label>
+        </div>
+        <div class="team-wrap">
+          <button class="team-card" id="team-card" type="button"></button>
+          <div class="menu-pop hidden" id="team-menu">
+            <button type="button" data-act="sap-cred">绑定 / 更新 SAP 账号</button>
+            <button type="button" data-act="pwd">修改登录密码</button>
+            <button type="button" data-act="logout" style="color:var(--color-text-error-primary);">退出登录</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="mn">
+      <header class="topbar" id="topbar">
+        <div class="topbar-left">
+          <div class="topbar-crumbs" id="topbar-crumbs">
+            <span>PMCS</span>
+            <span class="crumb-sep">/</span>
+            <span class="crumb-cur">概览看板</span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <div id="global-loc-bar" class="topbar-loc-wrap"></div>
+          <button type="button" class="cmdk-trigger-btn" id="btn-cmdk" data-tip="命令面板 (Ctrl+K / ⌘K)">
+            <span class="ic-slot" id="ic-cmdk"></span>
+            <span>命令面板</span>
+            <kbd>⌘K</kbd>
+          </button>
+          <a class="icon-btn bordered hidden" id="topbar-unposted-btn" href="#unposted" data-tip="SAP 未过账卡单监控"></a>
+        </div>
+      </header>
+      <div class="mn-body">
+        <div id="main"></div>
+      </div>
+    </main>
+  </div>
+
+  <!-- 通用弹窗、抽屉与浮层容器 -->
+  <div id="modal-root"></div>
+  <div id="drawer-root"></div>
+  <div id="pmcs-float-tip"></div>
+
+  <script src="/assets/core.js?v=20261214_16"></script>
+  <script src="/assets/components.js?v=20261214_16"></script>
+  <script src="/assets/views-dashboard.js?v=20261214_16"></script>
+  <script src="/assets/views-ops.js?v=20261214_16"></script>
+  <script src="/assets/views-rpa.js?v=20261214_16"></script>
+  <script src="/assets/views-admin.js?v=20261214_16"></script>
+  <script src="/assets/app.js?v=20261214_16"></script>
+</body>
+</html>

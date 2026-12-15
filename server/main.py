@@ -1,0 +1,5277 @@
+import hmac
+import io
+import json
+import math
+import os
+import re
+import threading
+import time
+import zipfile
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Optional
+
+import pandas as pd
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .crypto_utils import (
+    create_session_token,
+    decrypt_sap_password,
+    encrypt_sap_password,
+    hash_login_password,
+    password_fingerprint,
+    verify_login_password,
+    verify_session_token,
+)
+from .database import BASE_DIR, db_read, db_write, init_db, now_str
+from .services.sap_template_gen import generate_unplanned_picking_excel
+from .services.sap_rpa_worker import (
+    DEBUG_DIR, PDF_DIR, default_sap_system, get_rpa_logs, get_rpa_runtime_status,
+    request_stop_rpa, run_fetch_single_pdf_once, run_pending_create_queue_once, run_poll_pdf_once,
+)
+from .services import sap_rpa_profiles as rpa_profiles
+from .services.backup_service import (
+    export_full_ledger_excel,
+    list_backups,
+    load_config,
+    perform_hot_backup,
+    save_config,
+)
+from .services.importer import (
+    clean_str,
+    detect_and_import_excel,
+    import_material_summary_workbook,
+    import_purchase_list_workbook,
+    resolve_watch_dir,
+    scan_inbox_once,
+    scan_source_dir,
+    to_float,
+)
+
+app = FastAPI(title="PMCS 多项目物料预留管控平台", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+)(:\d+)?$",
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def add_no_cache_headers(request, call_next):
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/assets/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
+PUBLIC_DIR = BASE_DIR / "public"
+if (PUBLIC_DIR / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=str(PUBLIC_DIR / "assets")), name="assets")
+if (PUBLIC_DIR / "brand").exists():
+    app.mount("/brand", StaticFiles(directory=str(PUBLIC_DIR / "brand")), name="brand")
+
+_BG_STARTED = False
+_LAST_BACKUP_HOUR_KEY = ""
+_LAST_SYNC_TS = 0.0
+_LAST_RPA_POLL_TS = 0.0
+_REMOTE_ROBOT_STATE = {
+    "online": False,
+    "last_heartbeat": "",
+    "last_heartbeat_ts": 0.0,
+    "machine": "",
+    "robot_url": "http://127.0.0.1:8010",
+    "active_profile": "",
+    "running": False,
+    "current_stage": "",
+    "current_target": "",
+    "current_step": "",
+    "step_index": 0,
+    "step_total": 0,
+    "last_result": "",
+    "logs": [],
+}
+_SYNCED_SLOT_KEYS = set()
+_BG_BOOT_HM = datetime.now().strftime("%H:%M")
+_BG_BOOT_DAY = datetime.now().strftime("%Y%m%d")
+# 提交领料申请后置位，让后台线程立刻推一轮 SAP 自动执行，而不是等下一轮 30 秒扫描
+_RPA_KICK = threading.Event()
+
+
+def kick_rpa_after_submit(reason: str = "") -> bool:
+    """开启 rpa_enabled 时，提交成功后立即唤醒后台 SAP 自动执行（避免"提交完就没反应"）"""
+    try:
+        cfg = load_config()
+        # 主平台只在本机 Windows 且显式开启时才直接驱动 SAP；
+        # 否则交由独立「SAP 自动领料助手」拉单执行（它有自己的 auto_pull 开关）。
+        if os.name != "nt" or not bool(cfg.get("rpa_enabled", False)):
+            return False
+    except Exception:
+        return False
+    _RPA_KICK.set()
+    return True
+
+
+def rpa_auto_hint() -> str:
+    """提交后给用户的明确指引，避免"提交完不知道还要不要手动点"的困惑"""
+    try:
+        cfg = load_config()
+    except Exception:
+        cfg = {}
+    if os.name != "nt":
+        return "当前非 Windows 环境，无法自动驱动 SAP，请到已登录 SAP 的 Windows 电脑执行。"
+    if not bool(cfg.get("rpa_enabled", False)):
+        return "「自动执行」未开启：请到【SAP 自动监控】点「立即执行待提单队列」，或启动桌面版「SAP 自动领料助手」并开启自动拉单。"
+    return ""
+
+
+ALL_MODULES = [
+    "dashboard", "inventory", "picking", "rpa-monitor", "reservations", "sap-picking",
+    "unposted", "borrows", "audit", "sync", "users", "backup",
+]
+DEFAULT_ROLE_PERMS = {
+    "ENGINEER_ADMIN": ALL_MODULES,
+    "ADMIN": ALL_MODULES,
+    "DESIGNER": ["inventory", "picking"],
+    "PM": ["dashboard", "inventory", "picking", "reservations", "sap-picking", "borrows"],
+    "BUYER": ["dashboard", "inventory", "sap-picking", "unposted"],
+    "WAREHOUSE": ["dashboard", "inventory", "picking", "sap-picking", "unposted", "audit"],
+}
+
+
+def get_role_permissions(role: str, cfg: dict | None = None) -> list[str]:
+    if role in ("ENGINEER_ADMIN", "ADMIN"):
+        return list(ALL_MODULES)
+    cfg = cfg if cfg is not None else load_config()
+    rp = cfg.get("role_permissions") or DEFAULT_ROLE_PERMS
+    perms = rp.get(role)
+    if isinstance(perms, list):
+        return [x for x in perms if x in ALL_MODULES]
+    return list(DEFAULT_ROLE_PERMS.get(role, ["inventory", "picking"]))
+
+
+def _background_loop():
+    global _LAST_BACKUP_HOUR_KEY, _LAST_SYNC_TS, _LAST_RPA_POLL_TS
+    while True:
+        try:
+            cfg = load_config()
+            sync_enabled = bool(cfg.get("sync_enabled", True))
+            now = datetime.now()
+            hm = now.strftime("%H:%M")
+            day_str = now.strftime("%Y%m%d")
+            if sync_enabled:
+                mode = cfg.get("sync_schedule_mode", "daily_window")
+                if mode == "daily_times":
+                    times = sorted({str(t).strip() for t in (cfg.get("sync_daily_times") or ["08:30", "12:30", "17:30"]) if str(t).strip()})
+                    due_slots = []
+                    for t_slot in times:
+                        sk = f"{day_str}_{t_slot}"
+                        if sk in _SYNCED_SLOT_KEYS:
+                            continue
+                        # 启动当天早于启动时刻的旧时间槽不补跑，防止下午重启立刻重扫早晨批次
+                        if day_str == _BG_BOOT_DAY and t_slot < _BG_BOOT_HM:
+                            _SYNCED_SLOT_KEYS.add(sk)
+                            continue
+                        if hm >= t_slot:
+                            due_slots.append((t_slot, sk))
+                    if due_slots:
+                        scan_inbox_once(force=False)
+                        for _, sk in due_slots:
+                            _SYNCED_SLOT_KEYS.add(sk)
+                        if len(_SYNCED_SLOT_KEYS) > 200:
+                            _SYNCED_SLOT_KEYS.difference_update({k for k in list(_SYNCED_SLOT_KEYS) if not k.startswith(day_str)})
+                else:
+                    win_s = (cfg.get("sync_window_start") or "08:30").strip()
+                    win_e = (cfg.get("sync_window_end") or "18:30").strip()
+                    in_window = (win_s <= hm <= win_e) if win_s <= win_e else (hm >= win_s or hm <= win_e)
+                    interval_min = max(1, int(cfg.get("sync_interval_minutes", 30)))
+                    now_epoch = time.time()
+                    if in_window and (now_epoch - _LAST_SYNC_TS >= interval_min * 60):
+                        scan_inbox_once(force=False)
+                        _LAST_SYNC_TS = now_epoch
+            # Scheduled hot backup
+            now = datetime.now()
+            hour_key = now.strftime("%Y%m%d_%H")
+            if now.hour in cfg.get("auto_backup_hours", [12, 18]) and _LAST_BACKUP_HOUR_KEY != hour_key:
+                perform_hot_backup("scheduled")
+                _LAST_BACKUP_HOUR_KEY = hour_key
+            # Auto-expire old LOCKED / DRAFT permits
+            with db_write() as conn:
+                conn.execute(
+                    "UPDATE issue_permit SET status='EXPIRED', updated_at=? WHERE status IN ('LOCKED', 'DRAFT') AND expire_at != '' AND expire_at < ?",
+                    (now_str(), now_str()),
+                )
+            # Automated SAP RPA (Windows only, when rpa_enabled=True)
+            if os.name == "nt" and bool(cfg.get("rpa_enabled", False)):
+                kicked = _RPA_KICK.is_set()
+                if kicked:
+                    _RPA_KICK.clear()
+                if not get_rpa_runtime_status().get("running"):
+                    with db_read() as conn:
+                        has_q = conn.execute(
+                            "SELECT 1 FROM sap_rpa_queue WHERE status IN ('QUEUED', 'PENDING') AND (task_type='CREATE_PICK' OR task_type IS NULL OR task_type='') LIMIT 1"
+                        ).fetchone()
+                    if has_q:
+                        threading.Thread(target=run_pending_create_queue_once, daemon=True).start()
+                    elif kicked:
+                        # 本次由「刚提交申请」唤醒但没有待建单任务，说明已被其它进程处理
+                        pass
+                    else:
+                        poll_min = max(2, int(cfg.get("rpa_poll_interval_min", 15)))
+                        now_epoch_rpa = time.time()
+                        if now_epoch_rpa - _LAST_RPA_POLL_TS >= poll_min * 60:
+                            _LAST_RPA_POLL_TS = now_epoch_rpa
+                            threading.Thread(target=run_poll_pdf_once, daemon=True).start()
+            elif _RPA_KICK.is_set():
+                _RPA_KICK.clear()
+        except Exception as _bg_err:
+            import traceback as _tb
+            print(f"[PMCS-BG] 后台调度异常: {_bg_err}")
+            _tb.print_exc()
+        # 提交后唤醒时缩短空转间隔，让 SAP 自动化尽快开始
+        for _ in range(30):
+            if _RPA_KICK.is_set():
+                break
+            time.sleep(1)
+
+
+def _ensure_rpa_sync_key() -> str:
+    cfg = load_config()
+    cur = (cfg.get("rpa_sync_key") or "").strip()
+    if cur and cur != "pmcs-sap-robot-2026":
+        return cur
+    import secrets as _sec
+    new_key = _sec.token_urlsafe(24)
+    cfg["rpa_sync_key"] = new_key
+    save_config(cfg)
+    return new_key
+
+
+def _safe_resolve_under(base_dir: Path, target: Path) -> Path:
+    base_res = base_dir.resolve()
+    tgt_res = target.resolve()
+    if not tgt_res.is_relative_to(base_res):
+        raise HTTPException(status_code=400, detail="非法文件路径")
+    return tgt_res
+
+
+def _sanitize_task_id(task_id: str) -> str:
+    s = (task_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", s) or ".." in s:
+        raise HTTPException(status_code=400, detail="非法任务编号格式")
+    return s
+
+
+VALID_ROLES = ("ENGINEER_ADMIN", "ADMIN", "PM", "DESIGNER", "BUYER", "WAREHOUSE")
+_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+_MAX_PDF_BYTES = 20 * 1024 * 1024
+_MAX_UPLOAD_FILENAME_BYTES = 180
+_EXCEL_PARSE_ERROR_MSG = "Excel 文件损坏或格式不受支持，请重新导出后再上传"
+
+
+_EXCEL_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_excel_cell(val):
+    if isinstance(val, str) and val and val[0] in _EXCEL_FORMULA_PREFIXES:
+        return "'" + val
+    return val
+
+
+def _ensure_finite_qty(val: Optional[float]) -> float:
+    if val is None or not math.isfinite(val):
+        raise HTTPException(status_code=400, detail="数量必须为有效有限数值")
+    return float(val)
+
+
+def _validate_upload_filename(filename: Optional[str]) -> str:
+    raw_name = Path(filename or "").name.strip()
+    if len(raw_name.encode("utf-8")) > _MAX_UPLOAD_FILENAME_BYTES:
+        raise HTTPException(status_code=400, detail="文件名过长，请缩短后重新上传")
+    return raw_name
+
+
+def _validate_pdf_bytes(data: bytes) -> bytes:
+    if not data or len(data) > _MAX_PDF_BYTES or not data.lstrip().startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail="仅支持上传有效的 PDF 文件")
+    return data
+
+
+def _check_rpa_task_retryable(conn, brows: list, bid: str) -> None:
+    for r in brows:
+        if (r["status"] or "") != "FAILED" or (r["sap_pick_no"] or "").strip() != "":
+            raise HTTPException(status_code=400, detail="仅允许重试失败且未生成 SAP 领料单号的任务")
+    permit_nos = [r["permit_no"] for r in brows if r["permit_no"]]
+    if bid:
+        p_rows = conn.execute(
+            "SELECT permit_no, status, sap_pick_no FROM issue_permit WHERE rpa_batch_id = ? OR permit_no = ?",
+            (bid, brows[0]["permit_no"]),
+        ).fetchall()
+    elif permit_nos:
+        ph = ",".join("?" * len(permit_nos))
+        p_rows = conn.execute(
+            f"SELECT permit_no, status, sap_pick_no FROM issue_permit WHERE permit_no IN ({ph})",
+            permit_nos,
+        ).fetchall()
+    else:
+        p_rows = []
+    for pr in p_rows:
+        if (pr["status"] or "") in ("SUCCESS", "RUNNING", "CANCELLED") or (pr["sap_pick_no"] or "").strip() != "":
+            raise HTTPException(status_code=400, detail="对应放行单已处于终态/执行中或已生成 SAP 领料单号，禁止重复重试")
+
+
+@app.on_event("startup")
+def on_startup():
+    global _BG_STARTED
+    init_db()
+    _ensure_rpa_sync_key()
+    if not _BG_STARTED:
+        _BG_STARTED = True
+        t = threading.Thread(target=_background_loop, daemon=True)
+        t.start()
+
+
+# ==================== Auth Helpers ====================
+def get_current_user(authorization: Optional[str] = Header(default=None), token: Optional[str] = Query(default=None)) -> dict:
+    raw = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        raw = authorization[7:].strip()
+    elif token:
+        raw = token.strip()
+    payload = verify_session_token(raw)
+    if not payload:
+        raise HTTPException(status_code=401, detail="请先登录")
+    with db_read() as conn:
+        u = conn.execute(
+            "SELECT id, username, real_name, dept, role, sap_username, sap_client, is_active, password_hash, (sap_password_enc != '') AS has_sap_pwd FROM sys_user WHERE id = ?",
+            (payload["uid"],),
+        ).fetchone()
+        if not u or not u["is_active"]:
+            raise HTTPException(status_code=401, detail="账号已禁用或不存在")
+        cur_fp = password_fingerprint(u["password_hash"] or "")
+        tok_fp = str(payload.get("pf") or "")
+        if not tok_fp or not hmac.compare_digest(tok_fp, cur_fp):
+            raise HTTPException(status_code=401, detail="登录凭证已失效，请重新登录")
+        ud = dict(u)
+        ud.pop("password_hash", None)
+        return ud
+
+
+def require_admin(user: dict = Depends(get_current_user)) -> dict:
+    if user["role"] not in ("ENGINEER_ADMIN", "ADMIN"):
+        raise HTTPException(status_code=403, detail="仅物料管理工程师/管理员可执行此操作")
+    return user
+
+
+def require_module(mod: str):
+    def _checker(user: dict = Depends(get_current_user)) -> dict:
+        if user["role"] in ("ENGINEER_ADMIN", "ADMIN"):
+            return user
+        perms = get_role_permissions(user["role"])
+        if mod not in perms:
+            raise HTTPException(status_code=403, detail=f"当前角色无权访问模块：{mod}")
+        return user
+    return _checker
+
+
+def require_any_module(*mods: str):
+    def _checker(user: dict = Depends(get_current_user)) -> dict:
+        if user["role"] in ("ENGINEER_ADMIN", "ADMIN"):
+            return user
+        perms = get_role_permissions(user["role"])
+        if not any(m in perms for m in mods):
+            raise HTTPException(status_code=403, detail="当前角色无权访问该物料接口")
+        return user
+    return _checker
+
+
+# ==================== Core Calculation Helper ====================
+def allocate_project_stock(available_physical: float, reservations: list) -> tuple[dict[str, float], float]:
+    """
+    两步配额切分（到货归属优先 + 优先级瀑布分配）：
+    1. 先满足各项目已到货锁定的现货 (arrived_locked_qty)
+    2. 剩余无归属现货按 (priority ASC, project_code ASC) 依次满足未分配的 remaining_qty
+    返回: ({PROJECT_UPPER: allocated_stock}, free_pool)
+    """
+    rem_phys = max(0.0, float(available_physical or 0))
+    ordered = sorted(
+        [r for r in reservations if float(r["remaining_qty"] or 0) > 0],
+        key=lambda r: (int(r["priority"] or 1), str(r["project_code"] or "").upper()),
+    )
+    alloc: dict[str, float] = {}
+    # Step 1: 到货归属优先
+    for r in ordered:
+        pk = str(r["project_code"] or "").upper()
+        rem_q = float(r["remaining_qty"] or 0)
+        arr_q = min(rem_q, max(0.0, float(r["arrived_locked_qty"] or 0)))
+        if arr_q > 0 and rem_phys > 0:
+            give = min(rem_phys, arr_q)
+            alloc[pk] = round(alloc.get(pk, 0.0) + give, 4)
+            rem_phys = round(max(0.0, rem_phys - give), 4)
+    # Step 2: 剩余无归属现货按优先级瀑布分配
+    for r in ordered:
+        pk = str(r["project_code"] or "").upper()
+        rem_q = float(r["remaining_qty"] or 0)
+        need = max(0.0, round(rem_q - alloc.get(pk, 0.0), 4))
+        if need > 0 and rem_phys > 0:
+            give = min(rem_phys, need)
+            alloc[pk] = round(alloc.get(pk, 0.0) + give, 4)
+            rem_phys = round(max(0.0, rem_phys - give), 4)
+    return alloc, round(rem_phys, 4)
+
+
+def compute_material_quota(conn, sap_code: str, storage_loc: str, project_code: str = "") -> dict:
+    mat = conn.execute("SELECT * FROM mdm_material_map WHERE sap_code = ?", (sap_code,)).fetchone()
+    if not mat:
+        # Try resolving by design_code
+        mat = conn.execute("SELECT * FROM mdm_material_map WHERE design_code = ?", (sap_code,)).fetchone()
+        if mat:
+            sap_code = mat["sap_code"]
+
+    if storage_loc and storage_loc != "ALL":
+        s_row = conn.execute(
+            "SELECT COALESCE(SUM(sap_qty),0) AS q, MAX(bin_loc) AS bin_loc, MAX(storage_desc) AS storage_desc, MAX(synced_at) AS synced_at FROM sap_stock_snapshot WHERE sap_code = ? AND storage_loc = ?",
+            (sap_code, storage_loc),
+        ).fetchone()
+        resv_rows = conn.execute(
+            "SELECT * FROM project_reservation WHERE sap_code = ? AND storage_loc = ? AND remaining_qty > 0 ORDER BY priority ASC, project_code ASC",
+            (sap_code, storage_loc),
+        ).fetchall()
+        locked_row = conn.execute(
+            "SELECT COALESCE(SUM(req_qty),0) AS q FROM issue_permit WHERE sap_code = ? AND storage_loc = ? AND status IN ('DRAFT','LOCKED','QUEUED','RUNNING')",
+            (sap_code, storage_loc),
+        ).fetchone()
+        unposted_rows = conn.execute(
+            "SELECT * FROM sap_picking_records WHERE sap_code = ? AND storage_loc = ? AND is_unposted_active = 1 ORDER BY create_date DESC",
+            (sap_code, storage_loc),
+        ).fetchall()
+    else:
+        s_row = conn.execute(
+            "SELECT COALESCE(SUM(sap_qty),0) AS q, MAX(bin_loc) AS bin_loc, '全部库位' AS storage_desc, MAX(synced_at) AS synced_at FROM sap_stock_snapshot WHERE sap_code = ?",
+            (sap_code,),
+        ).fetchone()
+        resv_rows = conn.execute(
+            "SELECT * FROM project_reservation WHERE sap_code = ? AND remaining_qty > 0 ORDER BY priority ASC, project_code ASC",
+            (sap_code,),
+        ).fetchall()
+        locked_row = conn.execute(
+            "SELECT COALESCE(SUM(req_qty),0) AS q FROM issue_permit WHERE sap_code = ? AND status IN ('DRAFT','LOCKED','QUEUED','RUNNING')",
+            (sap_code,),
+        ).fetchone()
+        unposted_rows = conn.execute(
+            "SELECT * FROM sap_picking_records WHERE sap_code = ? AND is_unposted_active = 1 ORDER BY create_date DESC",
+            (sap_code,),
+        ).fetchall()
+
+    po_rows = conn.execute(
+        "SELECT * FROM sap_po_open WHERE sap_code = ? ORDER BY contract_delivery ASC, id ASC",
+        (sap_code,),
+    ).fetchall()
+
+    sap_qty = float(s_row["q"] or 0)
+    locked_qty = float(locked_row["q"] or 0)
+    unposted_qty = round(sum(float(u["pick_qty"] or 0) for u in unposted_rows), 4)
+    reservations = [dict(r) for r in resv_rows]
+    total_reserved = sum(float(r["remaining_qty"]) for r in reservations)
+    own_reserved = sum(float(r["remaining_qty"]) for r in reservations if project_code and r["project_code"].upper() == project_code.upper())
+    other_reserved = total_reserved - own_reserved
+
+    # 未过账数量视同已占用；按「到货归属优先 + 优先级瀑布分配」切分各项目可领现货
+    available_physical = max(0.0, round(sap_qty - locked_qty - unposted_qty, 4))
+    alloc_map, free_pool = allocate_project_stock(available_physical, reservations)
+    for r in reservations:
+        r["allocated_stock"] = alloc_map.get(str(r["project_code"] or "").upper(), 0.0)
+    own_allocated = alloc_map.get(project_code.upper(), 0.0) if project_code else 0.0
+    max_for_project = round(own_allocated + free_pool, 4) if project_code else free_pool
+    open_po_total = round(sum(float(p["open_qty"]) for p in po_rows), 4)
+
+    return {
+        "sap_code": sap_code,
+        "material": dict(mat) if mat else None,
+        "storage_loc": storage_loc,
+        "storage_desc": s_row["storage_desc"] or "",
+        "bin_loc": s_row["bin_loc"] or "",
+        "synced_at": s_row["synced_at"] or "",
+        "sap_qty": sap_qty,
+        "locked_qty": locked_qty,
+        "unposted_qty": unposted_qty,
+        "available_physical": available_physical,
+        "total_reserved": round(total_reserved, 4),
+        "own_reserved": round(own_reserved, 4),
+        "own_allocated_stock": round(own_allocated, 4),
+        "other_reserved": round(other_reserved, 4),
+        "free_pool": free_pool,
+        "max_for_project": max_for_project,
+        "open_po_total": open_po_total,
+        "reservations": reservations,
+        "open_pos": [dict(p) for p in po_rows],
+        "unposted_picking": [dict(u) for u in unposted_rows],
+        "has_unposted_warning": len(unposted_rows) > 0,
+    }
+
+
+# ==================== Frontend Index ====================
+@app.get("/", response_class=HTMLResponse)
+def index_page():
+    idx = PUBLIC_DIR / "index.html"
+    if not idx.exists():
+        return HTMLResponse("<h1>PMCS 前端文件缺失</h1>", status_code=500)
+    return HTMLResponse(idx.read_text(encoding="utf-8"))
+
+
+# ==================== Auth APIs ====================
+class LoginReq(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/api/auth/login")
+def login(req: LoginReq):
+    ident = (req.username or "").strip()
+    with db_read() as conn:
+        u = None
+        if ident:
+            u = conn.execute("SELECT * FROM sys_user WHERE username = ?", (ident,)).fetchone()
+            if not u:
+                u = conn.execute("SELECT * FROM sys_user WHERE LOWER(username) = LOWER(?)", (ident,)).fetchone()
+            if not u:
+                hr_rows = conn.execute(
+                    "SELECT * FROM sys_user WHERE COALESCE(hr_user_id, '') != '' AND LOWER(hr_user_id) = LOWER(?)",
+                    (ident,),
+                ).fetchall()
+                if len(hr_rows) == 1:
+                    u = hr_rows[0]
+                elif len(hr_rows) > 1:
+                    raise HTTPException(status_code=400, detail="该 HR 人员 ID 对应多个账号，请联系管理员清理")
+        if not u or not verify_login_password(req.password, u["password_hash"]):
+            raise HTTPException(status_code=401, detail="登录名或密码错误")
+        if not u["is_active"]:
+            raise HTTPException(status_code=403, detail="该账号已被停用")
+        token = create_session_token(u["id"], u["username"], u["role"], pwd_fp=password_fingerprint(u["password_hash"] or ""))
+        return {
+            "token": token,
+            "user": {
+                "id": u["id"],
+                "username": u["username"],
+                "real_name": u["real_name"],
+                "dept": u["dept"],
+                "role": u["role"],
+                "sap_username": u["sap_username"],
+                "sap_client": u["sap_client"],
+                "has_sap_pwd": bool(u["sap_password_enc"]),
+                "permissions": get_role_permissions(u["role"]),
+            },
+        }
+
+
+@app.get("/api/auth/me")
+def me(user: dict = Depends(get_current_user)):
+    u = dict(user)
+    u["permissions"] = get_role_permissions(u["role"])
+    return {"user": u}
+
+
+class UpdatePwdReq(BaseModel):
+    old_password: str
+    new_password: str
+
+
+@app.put("/api/user/password")
+def update_my_password(req: UpdatePwdReq, user: dict = Depends(get_current_user)):
+    if len(req.new_password) < 6:
+        raise HTTPException(status_code=400, detail="新密码长度不能少于 6 位")
+    with db_write() as conn:
+        row = conn.execute("SELECT password_hash FROM sys_user WHERE id = ?", (user["id"],)).fetchone()
+        if not verify_login_password(req.old_password, row["password_hash"]):
+            raise HTTPException(status_code=400, detail="原密码不正确")
+        new_hash = hash_login_password(req.new_password)
+        conn.execute("UPDATE sys_user SET password_hash = ?, updated_at = ? WHERE id = ?", (new_hash, now_str(), user["id"]))
+    new_token = create_session_token(user["id"], user["username"], user["role"], pwd_fp=password_fingerprint(new_hash))
+    return {"ok": True, "token": new_token}
+
+
+class UpdateSapCredReq(BaseModel):
+    sap_username: str
+    sap_password: Optional[str] = None
+    sap_client: str = "800"
+
+
+@app.put("/api/user/sap-cred")
+def update_my_sap_cred(req: UpdateSapCredReq, user: dict = Depends(get_current_user)):
+    sap_u = (req.sap_username or "").strip()
+    sap_c = (req.sap_client or "").strip() or "800"
+    sap_p = req.sap_password or ""
+    if sap_p and not sap_u:
+        raise HTTPException(status_code=400, detail="填写 SAP 密码前必须先填写有效 SAP 账号")
+    with db_write() as conn:
+        if not sap_u:
+            conn.execute(
+                "UPDATE sys_user SET sap_username = '', sap_password_enc = '', sap_client = ?, updated_at = ? WHERE id = ?",
+                (sap_c, now_str(), user["id"]),
+            )
+        elif sap_p:
+            enc = encrypt_sap_password(sap_p)
+            conn.execute(
+                "UPDATE sys_user SET sap_username = ?, sap_password_enc = ?, sap_client = ?, updated_at = ? WHERE id = ?",
+                (sap_u, enc, sap_c, now_str(), user["id"]),
+            )
+        else:
+            conn.execute(
+                "UPDATE sys_user SET sap_username = ?, sap_client = ?, updated_at = ? WHERE id = ?",
+                (sap_u, sap_c, now_str(), user["id"]),
+            )
+    return {"ok": True}
+
+
+# ==================== Admin: Users & Batch Create ====================
+@app.get("/api/admin/users")
+def list_users(user: dict = Depends(require_admin)):
+    with db_read() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, username, real_name, dept, role, sap_username, sap_client, is_active,
+                   sap_applicant_id, hr_user_id, sap_dept_code, org_unit_code, org_unit_name, company_code,
+                   (COALESCE(sap_password_enc, '') != '') AS has_sap_pwd, created_at, updated_at
+            FROM sys_user ORDER BY id ASC
+            """
+        ).fetchall()
+    return {"items": [dict(r) for r in rows]}
+
+
+class UserCreateReq(BaseModel):
+    username: str
+    password: str = ""
+    real_name: str
+    dept: str = ""
+    role: str = "DESIGNER"
+    sap_username: str = ""
+    sap_password: str = ""
+    sap_client: str = "800"
+    sap_applicant_id: str = ""
+    hr_user_id: str = ""
+    sap_dept_code: str = ""
+    org_unit_code: str = ""
+    org_unit_name: str = ""
+    company_code: str = "3300"
+
+
+@app.post("/api/admin/users")
+def create_user(req: UserCreateReq, admin: dict = Depends(require_admin)):
+    actor_role = str(admin.get("role") or "").upper()
+    if actor_role != "ENGINEER_ADMIN" and req.role == "ENGINEER_ADMIN":
+        raise HTTPException(status_code=403, detail="仅工程师管理员（ENGINEER_ADMIN）可创建工程师管理员账号")
+    uname = (req.username or "").strip()
+    rname = (req.real_name or "").strip()
+    hr_id = (req.hr_user_id or "").strip() or uname
+    if not uname or not rname:
+        raise HTTPException(status_code=400, detail="登录名和姓名不能为空")
+    if len(uname) > 64 or len(rname) > 64:
+        raise HTTPException(status_code=400, detail="登录名和姓名长度不能超过 64 个字符")
+    if req.role not in VALID_ROLES:
+        raise HTTPException(status_code=400, detail=f"非法角色：{req.role}")
+    raw_pwd = req.password or ""
+    if len(raw_pwd.strip()) < 4:
+        raise HTTPException(status_code=400, detail="PMCS 平台登录密码至少需要 4 位")
+    sap_user = (req.sap_username or "").strip()
+    sap_pwd = req.sap_password or ""
+    if sap_pwd and not sap_user:
+        raise HTTPException(
+            status_code=400,
+            detail="填写 SAP 密码前必须先填写 SAP 账号！请勿将 PMCS 平台登录密码填到 SAP 密码栏",
+        )
+    ts = now_str()
+    enc = encrypt_sap_password(sap_pwd) if sap_pwd else ""
+    with db_write() as conn:
+        dup_u = conn.execute(
+            "SELECT id, username FROM sys_user WHERE LOWER(username) = LOWER(?)", (uname,)
+        ).fetchone()
+        if dup_u:
+            raise HTTPException(status_code=400, detail=f"登录账号 {uname} 已存在")
+        if hr_id:
+            dup_hr = conn.execute(
+                "SELECT id, username FROM sys_user WHERE COALESCE(hr_user_id, '') != '' AND LOWER(hr_user_id) = LOWER(?)",
+                (hr_id,),
+            ).fetchone()
+            if dup_hr:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"HR 人员 ID {hr_id} 已绑定到账号 {dup_hr['username']}，请勿重复创建",
+                )
+        try:
+            conn.execute(
+                """
+                INSERT INTO sys_user (
+                    username, password_hash, real_name, dept, role, sap_username, sap_password_enc, sap_client,
+                    sap_applicant_id, hr_user_id, sap_dept_code, org_unit_code, org_unit_name, company_code,
+                    is_active, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    uname, hash_login_password(raw_pwd), rname, req.dept.strip(),
+                    req.role, sap_user, enc, req.sap_client.strip() or "800",
+                    req.sap_applicant_id.strip(), hr_id, req.sap_dept_code.strip(),
+                    req.org_unit_code.strip(), req.org_unit_name.strip(), req.company_code.strip() or "3300",
+                    ts, ts,
+                ),
+            )
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"创建失败(可能登录名已存在): {e}")
+    return {"ok": True}
+
+
+_ROLE_LABEL_CN = {
+    "ENGINEER_ADMIN": "物料管理工程师",
+    "ADMIN": "系统管理员",
+    "DESIGNER": "研发设计师",
+    "PM": "项目经理",
+    "BUYER": "采购员",
+    "WAREHOUSE": "仓管员",
+}
+
+
+def _record_admin_audit(conn, admin: dict, action_type: str, target_ids, target_usernames, detail: str = ""):
+    """记录账号治理审计日志（严禁写入任何密码明文/密文）"""
+    if isinstance(target_ids, (list, tuple, set)):
+        t_ids = ",".join(str(x) for x in target_ids)
+    else:
+        t_ids = str(target_ids or "")
+    if isinstance(target_usernames, (list, tuple, set)):
+        t_names = ",".join(str(x) for x in target_usernames)
+    else:
+        t_names = str(target_usernames or "")
+    conn.execute(
+        """
+        INSERT INTO admin_audit_log (
+            action_type, actor_id, actor_username, actor_name,
+            target_ids, target_usernames, detail, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            str(action_type or ""),
+            int((admin or {}).get("id") or 0),
+            str((admin or {}).get("username") or ""),
+            str((admin or {}).get("real_name") or ""),
+            t_ids,
+            t_names,
+            str(detail or ""),
+            now_str(),
+        ),
+    )
+
+
+def _upsert_users_from_lines(lines: str, default_password: str, admin: dict) -> dict:
+    """内部行解析与 sys_user upsert 逻辑：登录名,姓名,部门,角色,SAP账号,SAP密码(可选)"""
+    role_map = {
+        "设计师": "DESIGNER", "研发": "DESIGNER", "研发设计师": "DESIGNER", "DESIGNER": "DESIGNER",
+        "管理员": "ENGINEER_ADMIN", "物料工程师": "ENGINEER_ADMIN", "物料管理工程师": "ENGINEER_ADMIN", "ENGINEER_ADMIN": "ENGINEER_ADMIN",
+        "系统管理员": "ADMIN", "ADMIN": "ADMIN",
+        "项目经理": "PM", "PM": "PM",
+        "采购": "BUYER", "采购员": "BUYER", "BUYER": "BUYER",
+        "仓管": "WAREHOUSE", "仓库": "WAREHOUSE", "仓管员": "WAREHOUSE", "WAREHOUSE": "WAREHOUSE",
+    }
+    actor_role = str((admin or {}).get("role") or "").upper()
+    ts = now_str()
+    created, updated, errors = 0, 0, []
+    with db_write() as conn:
+        for idx, raw in enumerate((lines or "").splitlines(), start=1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [p.strip() for p in line.replace("，", ",").replace("\t", ",").split(",")]
+            if len(parts) < 2:
+                errors.append(f"第{idx}行格式不足(至少需要 登录名,姓名)")
+                continue
+            uname = parts[0]
+            rname = parts[1]
+            dept = parts[2] if len(parts) > 2 else ""
+            role_raw = parts[3] if len(parts) > 3 and parts[3] else "DESIGNER"
+            role = role_map.get(role_raw.upper(), role_map.get(role_raw, "DESIGNER"))
+            sap_u = parts[4] if len(parts) > 4 else ""
+            sap_p = parts[5] if len(parts) > 5 else ""
+            if sap_p and not sap_u:
+                errors.append(f"第{idx}行({uname})：未填写 SAP 账号时禁止写入 SAP 密码")
+                continue
+            enc = encrypt_sap_password(sap_p) if (sap_p and sap_u) else ""
+
+            exists = conn.execute("SELECT id, role FROM sys_user WHERE LOWER(username) = LOWER(?)", (uname,)).fetchone()
+            if actor_role != "ENGINEER_ADMIN":
+                if exists and str(exists["role"] or "").upper() == "ENGINEER_ADMIN":
+                    errors.append(f"第{idx}行({uname})：无权覆盖工程师管理员（ENGINEER_ADMIN）账号")
+                    continue
+                if role == "ENGINEER_ADMIN":
+                    errors.append(f"第{idx}行({uname})：无权将账号角色设为工程师管理员（ENGINEER_ADMIN）")
+                    continue
+
+            if exists:
+                if enc:
+                    conn.execute(
+                        "UPDATE sys_user SET real_name=?, dept=?, role=?, sap_username=?, sap_password_enc=?, updated_at=? WHERE id=?",
+                        (rname, dept, role, sap_u, enc, ts, exists["id"]),
+                    )
+                elif not sap_u:
+                    conn.execute(
+                        "UPDATE sys_user SET real_name=?, dept=?, role=?, sap_username='', sap_password_enc='', updated_at=? WHERE id=?",
+                        (rname, dept, role, ts, exists["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE sys_user SET real_name=?, dept=?, role=?, sap_username=?, updated_at=? WHERE id=?",
+                        (rname, dept, role, sap_u, ts, exists["id"]),
+                    )
+                updated += 1
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO sys_user (username, password_hash, real_name, dept, role, sap_username, sap_password_enc, sap_client, is_active, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, '800', 1, ?, ?)
+                    """,
+                    (uname, hash_login_password(default_password or "123456"), rname, dept, role, sap_u, enc, ts, ts),
+                )
+                created += 1
+    return {"created": created, "updated": updated, "errors": errors}
+
+
+@app.post("/api/admin/users/batch-excel")
+async def batch_create_users_excel(file: UploadFile = File(...), admin: dict = Depends(require_admin)):
+    _validate_upload_filename(file.filename)
+    content = await file.read()
+    try:
+        df = pd.read_excel(io.BytesIO(content), dtype=str)
+    except (zipfile.BadZipFile, OSError, ValueError, KeyError, Exception):
+        raise HTTPException(status_code=400, detail=_EXCEL_PARSE_ERROR_MSG)
+    lines = []
+    for _, r in df.iterrows():
+        u = clean_str(r.get("登录名") or r.get("username"))
+        n = clean_str(r.get("姓名") or r.get("real_name"))
+        if not u or not n:
+            continue
+        d = clean_str(r.get("部门") or r.get("dept"))
+        role = clean_str(r.get("角色") or r.get("role") or "DESIGNER")
+        su = clean_str(r.get("SAP账号") or r.get("sap_username"))
+        sp = clean_str(r.get("SAP密码") or r.get("sap_password"))
+        lines.append(f"{u},{n},{d},{role},{su},{sp}")
+    return _upsert_users_from_lines("\n".join(lines), "123456", admin)
+
+
+@app.get("/api/admin/users/template")
+def download_user_template(admin: dict = Depends(require_admin)):
+    df = pd.DataFrame([
+        {"登录名": "zhangsan", "姓名": "张三", "部门": "键合机械部", "角色": "设计师", "SAP账号": "3300MM021", "SAP密码": ""},
+        {"登录名": "lisi", "姓名": "李四", "部门": "电气部", "角色": "设计师", "SAP账号": "3300MM022", "SAP密码": ""},
+    ])
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        df.to_excel(w, index=False, sheet_name="批量账号导入模版")
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=pmcs_users_template.xlsx"},
+    )
+
+
+@app.get("/api/admin/users/export")
+def export_users_excel(admin: dict = Depends(require_admin)):
+    """导出全量平台账号（严禁查询/导出 password_hash 与 sap_password_enc）"""
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    with db_read() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, username, real_name, dept, org_unit_name, org_unit_code, company_code,
+                   sap_applicant_id, hr_user_id, sap_dept_code, role, sap_username,
+                   (COALESCE(sap_password_enc, '') != '') AS has_sap_pwd, is_active, created_at
+            FROM sys_user
+            ORDER BY id ASC
+            """
+        ).fetchall()
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "平台账号清单"
+
+    headers = [
+        ("登录名", 18),
+        ("姓名", 16),
+        ("部门", 18),
+        ("所属单位名称", 22),
+        ("所属单位代码", 16),
+        ("公司代码", 12),
+        ("人员ID", 14),
+        ("HR人员ID", 16),
+        ("申请部门代码", 16),
+        ("角色", 16),
+        ("SAP账号", 16),
+        ("SAP密码状态", 14),
+        ("启用状态", 12),
+        ("创建时间", 20),
+    ]
+    header_font = Font(bold=True, color="1F2937")
+    header_fill = PatternFill(start_color="F3F4F6", end_color="F3F4F6", fill_type="solid")
+    for col_idx, (title, width) in enumerate(headers, start=1):
+        cell = ws.cell(row=1, column=col_idx, value=title)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        col_letter = openpyxl.utils.get_column_letter(col_idx)
+        ws.column_dimensions[col_letter].width = width
+    ws.freeze_panes = "A2"
+
+    for row_idx, r in enumerate(rows, start=2):
+        role_code = str(r["role"] or "")
+        role_cn = _ROLE_LABEL_CN.get(role_code, role_code)
+        vals = [
+            r["username"] or "",
+            r["real_name"] or "",
+            r["dept"] or "",
+            r["org_unit_name"] or "",
+            r["org_unit_code"] or "",
+            r["company_code"] or "",
+            r["sap_applicant_id"] or "",
+            r["hr_user_id"] or "",
+            r["sap_dept_code"] or "",
+            role_cn,
+            r["sap_username"] or "",
+            "已存密" if r["has_sap_pwd"] else "未设置",
+            "启用" if r["is_active"] else "已停用",
+            r["created_at"] or "",
+        ]
+        for col_idx, val in enumerate(vals, start=1):
+            ws.cell(row=row_idx, column=col_idx, value=_sanitize_excel_cell(str(val)))
+
+    with db_write() as conn:
+        _record_admin_audit(
+            conn,
+            admin,
+            "EXPORT_USERS",
+            "",
+            "",
+            f"导出全量平台账号 {len(rows)} 条",
+        )
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    fname = f"pmcs_users_export_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename={fname}"},
+    )
+
+
+class BatchResetPwdReq(BaseModel):
+    user_ids: list[int]
+    new_password: str
+
+
+@app.post("/api/admin/users/batch-reset-password")
+def batch_reset_users_password(req: BatchResetPwdReq, admin: dict = Depends(require_admin)):
+    clean_ids = list(dict.fromkeys(
+        int(x) for x in (req.user_ids or [])
+        if not isinstance(x, bool) and isinstance(x, int) and x > 0
+    ))
+    if not clean_ids:
+        raise HTTPException(status_code=400, detail="请至少选择一个有效账号")
+    new_pwd = (req.new_password or "").strip()
+    if len(new_pwd) < 4:
+        raise HTTPException(status_code=400, detail="新密码长度不能少于 4 位")
+    actor_role = str(admin.get("role") or "").upper()
+    ts = now_str()
+    ph = ",".join("?" for _ in clean_ids)
+    with db_write() as conn:
+        targets = conn.execute(
+            f"SELECT id, username, role FROM sys_user WHERE id IN ({ph}) ORDER BY id ASC",
+            clean_ids,
+        ).fetchall()
+        found_ids = {int(r["id"]) for r in targets}
+        missing = [i for i in clean_ids if i not in found_ids]
+        if missing:
+            raise HTTPException(status_code=404, detail=f"部分目标账号不存在: {missing}")
+        if actor_role != "ENGINEER_ADMIN":
+            if any(str(r["role"] or "").upper() == "ENGINEER_ADMIN" for r in targets):
+                raise HTTPException(status_code=403, detail="仅工程师管理员（ENGINEER_ADMIN）可批量重置工程师管理员账号密码")
+        for r in targets:
+            pwd_hash = hash_login_password(new_pwd)
+            conn.execute(
+                "UPDATE sys_user SET password_hash = ?, updated_at = ? WHERE id = ?",
+                (pwd_hash, ts, int(r["id"])),
+            )
+        t_ids = [int(r["id"]) for r in targets]
+        t_names = [str(r["username"]) for r in targets]
+        _record_admin_audit(
+            conn,
+            admin,
+            "BATCH_RESET_PASSWORD",
+            t_ids,
+            t_names,
+            f"批量重置 {len(targets)} 个账号登录密码",
+        )
+    return {"ok": True, "updated": len(targets), "usernames": t_names}
+
+
+class BatchDeleteUsersReq(BaseModel):
+    user_ids: list[int]
+
+
+def _delete_users_tx(conn, target_ids: list[int], admin: dict, action_type: str) -> dict:
+    clean_ids = list(dict.fromkeys(
+        int(x) for x in (target_ids or [])
+        if not isinstance(x, bool) and isinstance(x, int) and x > 0
+    ))
+    if not clean_ids:
+        raise HTTPException(status_code=400, detail="请至少选择一个有效账号")
+    if int(admin["id"]) in clean_ids:
+        raise HTTPException(status_code=400, detail="禁止删除当前登录账号")
+    ph = ",".join("?" for _ in clean_ids)
+    targets = conn.execute(
+        f"SELECT id, username, role, is_active FROM sys_user WHERE id IN ({ph}) ORDER BY id ASC",
+        clean_ids,
+    ).fetchall()
+    found_ids = {int(r["id"]) for r in targets}
+    missing = [i for i in clean_ids if i not in found_ids]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"部分目标账号不存在: {missing}")
+    actor_role = str(admin.get("role") or "").upper()
+    if actor_role != "ENGINEER_ADMIN":
+        if any(str(r["role"] or "").upper() == "ENGINEER_ADMIN" for r in targets):
+            raise HTTPException(status_code=403, detail="仅工程师管理员（ENGINEER_ADMIN）可删除工程师管理员账号")
+    del_active_ea = sum(
+        1 for r in targets
+        if str(r["role"] or "").upper() == "ENGINEER_ADMIN" and int(r["is_active"] or 0) == 1
+    )
+    if del_active_ea > 0:
+        total_active_ea = int(
+            conn.execute(
+                "SELECT COUNT(*) AS c FROM sys_user WHERE role = 'ENGINEER_ADMIN' AND is_active = 1"
+            ).fetchone()["c"] or 0
+        )
+        if total_active_ea - del_active_ea < 1:
+            raise HTTPException(status_code=400, detail="系统至少需保留 1 个启用状态的工程师管理员（ENGINEER_ADMIN）")
+    rpa_hits = conn.execute(
+        f"SELECT DISTINCT user_id FROM sap_rpa_queue WHERE user_id IN ({ph}) AND status IN ('PENDING','QUEUED','RUNNING')",
+        clean_ids,
+    ).fetchall()
+    permit_hits = conn.execute(
+        f"SELECT DISTINCT applicant_id FROM issue_permit WHERE applicant_id IN ({ph}) AND status IN ('LOCKED','QUEUED','RUNNING')",
+        clean_ids,
+    ).fetchall()
+    blocked_ids = {int(r["user_id"]) for r in rpa_hits} | {int(r["applicant_id"]) for r in permit_hits}
+    if blocked_ids:
+        blocked_names = [str(r["username"]) for r in targets if int(r["id"]) in blocked_ids]
+        raise HTTPException(
+            status_code=400,
+            detail=f"以下账号存在在途领料单或 SAP 自动任务，禁止删除：{', '.join(blocked_names)}",
+        )
+    conn.execute(f"DELETE FROM sys_user WHERE id IN ({ph})", clean_ids)
+    t_ids = [int(r["id"]) for r in targets]
+    t_names = [str(r["username"]) for r in targets]
+    _record_admin_audit(
+        conn,
+        admin,
+        action_type,
+        t_ids,
+        t_names,
+        f"删除 {len(targets)} 个平台账号",
+    )
+    return {"ok": True, "deleted": len(targets), "usernames": t_names}
+
+
+@app.post("/api/admin/users/batch-delete")
+def batch_delete_users(req: BatchDeleteUsersReq, admin: dict = Depends(require_admin)):
+    with db_write() as conn:
+        return _delete_users_tx(conn, req.user_ids, admin, "BATCH_DELETE_USER")
+
+
+@app.delete("/api/admin/users/{uid:int}")
+def delete_user(uid: int, admin: dict = Depends(require_admin)):
+    with db_write() as conn:
+        return _delete_users_tx(conn, [uid], admin, "DELETE_USER")
+
+
+class UserToggleReq(BaseModel):
+    real_name: Optional[str] = None
+    dept: Optional[str] = None
+    is_active: Optional[int] = None
+    role: Optional[str] = None
+    reset_password: Optional[str] = None
+    sap_username: Optional[str] = None
+    sap_password: Optional[str] = None
+    clear_sap_password: Optional[bool] = False
+    sap_applicant_id: Optional[str] = None
+    hr_user_id: Optional[str] = None
+    sap_dept_code: Optional[str] = None
+    org_unit_code: Optional[str] = None
+    org_unit_name: Optional[str] = None
+    company_code: Optional[str] = None
+
+
+UserUpdateReq = UserToggleReq
+
+
+@app.put("/api/admin/users/{uid:int}")
+def update_user(uid: int, req: UserToggleReq, admin: dict = Depends(require_admin)):
+    ts = now_str()
+    actor_role = str(admin.get("role") or "").upper()
+    with db_write() as conn:
+        target = conn.execute(
+            "SELECT id, username, role, is_active, sap_username, sap_password_enc FROM sys_user WHERE id=?",
+            (uid,),
+        ).fetchone()
+        if not target:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        target_role = str(target["role"] or "").upper()
+        target_active = int(target["is_active"] or 0)
+        if actor_role != "ENGINEER_ADMIN":
+            if target_role == "ENGINEER_ADMIN":
+                raise HTTPException(status_code=403, detail="仅工程师管理员（ENGINEER_ADMIN）可修改工程师管理员账号")
+            if req.role is not None and req.role == "ENGINEER_ADMIN":
+                raise HTTPException(status_code=403, detail="仅工程师管理员（ENGINEER_ADMIN）可将用户角色设为 ENGINEER_ADMIN")
+        will_deactivate = req.is_active is not None and req.is_active == 0
+        will_demote = req.role is not None and req.role != "ENGINEER_ADMIN"
+        if target_role == "ENGINEER_ADMIN" and target_active == 1 and (will_deactivate or will_demote):
+            active_ea_cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM sys_user WHERE role = 'ENGINEER_ADMIN' AND is_active = 1"
+            ).fetchone()["c"]
+            if int(active_ea_cnt or 0) <= 1:
+                raise HTTPException(status_code=400, detail="系统至少需保留一个处于启用状态的工程师管理员（ENGINEER_ADMIN）")
+        # SAP 凭据防误填与一致性前置校验（在写入任何字段前拦截）
+        final_sap_user = (
+            req.sap_username.strip()
+            if req.sap_username is not None
+            else (target["sap_username"] or "").strip()
+        )
+        if (not req.clear_sap_password) and req.sap_password and (not final_sap_user):
+            raise HTTPException(
+                status_code=400,
+                detail="填写 SAP 密码前必须先填写 SAP 账号！请勿将 PMCS 平台登录密码填到 SAP 密码栏",
+            )
+        if req.hr_user_id is not None:
+            hr_clean = req.hr_user_id.strip()
+            if hr_clean:
+                dup_hr = conn.execute(
+                    "SELECT id, username FROM sys_user WHERE LOWER(hr_user_id) = LOWER(?) AND id != ? LIMIT 1",
+                    (hr_clean, uid),
+                ).fetchone()
+                if dup_hr:
+                    raise HTTPException(status_code=400, detail=f"HR 人员 ID「{hr_clean}」已被账号 {dup_hr['username']} 占用")
+        if req.reset_password is not None and req.reset_password != "":
+            if len(req.reset_password.strip()) < 4:
+                raise HTTPException(status_code=400, detail="PMCS 平台登录密码至少需要 4 位")
+        if req.real_name is not None:
+            rn = req.real_name.strip()
+            if not rn:
+                raise HTTPException(status_code=400, detail="工程师姓名不能为空")
+            if len(rn) > 64:
+                raise HTTPException(status_code=400, detail="工程师姓名长度不能超过 64 个字符")
+            conn.execute("UPDATE sys_user SET real_name=?, updated_at=? WHERE id=?", (rn, ts, uid))
+        if req.dept is not None:
+            conn.execute("UPDATE sys_user SET dept=?, updated_at=? WHERE id=?", (req.dept.strip(), ts, uid))
+        if req.is_active is not None:
+            if req.is_active not in (0, 1):
+                raise HTTPException(status_code=400, detail="is_active 仅支持 0 或 1")
+            if int(uid) == int(admin["id"]) and req.is_active == 0:
+                raise HTTPException(status_code=400, detail="禁止管理员停用自身账号")
+            conn.execute("UPDATE sys_user SET is_active=?, updated_at=? WHERE id=?", (req.is_active, ts, uid))
+        if req.role is not None:
+            if req.role not in VALID_ROLES:
+                raise HTTPException(status_code=400, detail=f"非法角色：{req.role}")
+            conn.execute("UPDATE sys_user SET role=?, updated_at=? WHERE id=?", (req.role, ts, uid))
+        if req.reset_password is not None and req.reset_password != "":
+            conn.execute(
+                "UPDATE sys_user SET password_hash=?, updated_at=? WHERE id=?",
+                (hash_login_password(req.reset_password), ts, uid),
+            )
+            _record_admin_audit(
+                conn,
+                admin,
+                "RESET_PASSWORD",
+                [uid],
+                [str(target["username"])],
+                "管理员重置单账号登录密码",
+            )
+        if req.sap_username is not None:
+            conn.execute("UPDATE sys_user SET sap_username=?, updated_at=? WHERE id=?", (final_sap_user, ts, uid))
+        if req.clear_sap_password:
+            conn.execute("UPDATE sys_user SET sap_password_enc='', updated_at=? WHERE id=?", (ts, uid))
+        elif req.sap_password:
+            conn.execute("UPDATE sys_user SET sap_password_enc=?, updated_at=? WHERE id=?", (encrypt_sap_password(req.sap_password), ts, uid))
+        elif req.sap_username is not None and final_sap_user == "":
+            conn.execute("UPDATE sys_user SET sap_password_enc='', updated_at=? WHERE id=?", (ts, uid))
+        for fld in ("sap_applicant_id", "hr_user_id", "sap_dept_code", "org_unit_code", "org_unit_name", "company_code"):
+            val = getattr(req, fld, None)
+            if val is not None:
+                conn.execute(f"UPDATE sys_user SET {fld}=?, updated_at=? WHERE id=?", (val.strip(), ts, uid))
+    return {"ok": True}
+
+
+@app.post("/api/admin/users/import-personnel")
+async def import_personnel_list(file: UploadFile = File(...), admin: dict = Depends(require_admin)):
+    """导入《人员清单_3300.xlsx》：自动解析人员ID/HR人员ID/申请部门/所属单位/公司，并兼容 PMCS批量建号导入表，按 HR人员ID 或 姓名一键匹配/新建账号"""
+    import openpyxl
+
+    _validate_upload_filename(file.filename)
+    raw = await file.read()
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    except (zipfile.BadZipFile, OSError, ValueError, KeyError, Exception):
+        raise HTTPException(status_code=400, detail=_EXCEL_PARSE_ERROR_MSG)
+    ts = now_str()
+    default_pwd_hash = hash_login_password("123456")
+
+    def _s(v):
+        if v is None:
+            return ""
+        s = str(v).strip()
+        return s[:-2] if s.endswith(".0") and s[:-2].isdigit() else s
+
+    sap_by_uname = {}
+    sap_by_name = {}
+    if "PMCS批量建号导入表" in wb.sheetnames:
+        ws2 = wb["PMCS批量建号导入表"]
+        rows2 = list(ws2.iter_rows(values_only=True))
+        if rows2:
+            hdr2 = [_s(c) for c in rows2[0]]
+            idx2 = {h: i for i, h in enumerate(hdr2)}
+            for r in rows2[1:]:
+                u_login = _s(r[idx2["登录名"]]) if "登录名" in idx2 and idx2["登录名"] < len(r) else ""
+                u_name = _s(r[idx2["姓名"]]) if "姓名" in idx2 and idx2["姓名"] < len(r) else ""
+                u_sap = _s(r[idx2["SAP账号"]]) if "SAP账号" in idx2 and idx2["SAP账号"] < len(r) else ""
+                u_pwd = _s(r[idx2["SAP密码"]]) if "SAP密码" in idx2 and idx2["SAP密码"] < len(r) else ""
+                u_role = _s(r[idx2["角色"]]) if "角色" in idx2 and idx2["角色"] < len(r) else ""
+                if u_login:
+                    sap_by_uname[u_login.lower()] = (u_sap, u_pwd, u_role)
+                if u_name:
+                    sap_by_name[u_name] = (u_sap, u_pwd, u_role)
+
+    ws_name = "人员清单" if "人员清单" in wb.sheetnames else wb.sheetnames[0]
+    ws = wb[ws_name]
+    rows = list(ws.iter_rows(values_only=True))
+    wb.close()
+    if not rows or len(rows) < 2:
+        raise HTTPException(status_code=400, detail="人员清单文件为空或缺少数据行")
+
+    hdr = [_s(c) for c in rows[0]]
+    col = {h: i for i, h in enumerate(hdr)}
+    if "人员ID" not in col or "人员姓名" not in col:
+        raise HTTPException(status_code=400, detail="未识别到「人员ID」「人员姓名」列，请上传标准《人员清单_3300.xlsx》")
+
+    def _get(r, key):
+        i = col.get(key)
+        return _s(r[i]) if (i is not None and i < len(r)) else ""
+
+    actor_role = str(admin.get("role") or "").upper()
+    updated, created = 0, 0
+    warnings: list[str] = []
+    affected_ids: list[int] = []
+    affected_names: list[str] = []
+    with db_write() as conn:
+        for r in rows[1:]:
+            app_id = _get(r, "人员ID")
+            hr_id = _get(r, "HR人员ID")
+            name = _get(r, "人员姓名")
+            dept_code = _get(r, "申请部门")
+            dept_desc = _get(r, "申请部门描述")
+            org_code = _get(r, "所属单位")
+            org_name = _get(r, "所属单位名称")
+            comp_code = _get(r, "公司") or "3300"
+            if not app_id and not name:
+                continue
+
+            extra = sap_by_uname.get(hr_id.lower()) or sap_by_name.get(name) or ("", "", "")
+            sap_u, sap_p, _ = extra
+            sap_p_enc = encrypt_sap_password(sap_p) if (sap_p and sap_u) else ""
+
+            ex = None
+            if hr_id:
+                ex = conn.execute(
+                    "SELECT id, username, role, sap_username, sap_password_enc FROM sys_user WHERE LOWER(hr_user_id)=LOWER(?) LIMIT 1",
+                    (hr_id,),
+                ).fetchone()
+                if not ex:
+                    ex = conn.execute(
+                        "SELECT id, username, role, sap_username, sap_password_enc FROM sys_user WHERE LOWER(username)=LOWER(?) LIMIT 1",
+                        (hr_id,),
+                    ).fetchone()
+            if not ex and name:
+                name_rows = conn.execute(
+                    "SELECT id, username, role, sap_username, sap_password_enc FROM sys_user WHERE real_name=?",
+                    (name,),
+                ).fetchall()
+                if len(name_rows) > 1:
+                    warnings.append(f"姓名「{name}」命中 {len(name_rows)} 条同名账号且无匹配 HR ID，已跳过以免误覆盖")
+                    continue
+                if len(name_rows) == 1:
+                    ex = name_rows[0]
+
+            if ex:
+                if actor_role != "ENGINEER_ADMIN" and str(ex["role"] or "").upper() == "ENGINEER_ADMIN":
+                    warnings.append(f"账号 {ex['username']} 为工程师管理员（ENGINEER_ADMIN），无权修改，已跳过")
+                    continue
+                eff_sap_u = (ex["sap_username"] or "").strip() or sap_u
+                eff_sap_p_enc = sap_p_enc if (eff_sap_u and sap_p_enc) else ""
+                conn.execute(
+                    """
+                    UPDATE sys_user
+                    SET sap_applicant_id=?, hr_user_id=?, sap_dept_code=?,
+                        dept=CASE WHEN ?!='' THEN ? ELSE dept END,
+                        org_unit_code=?, org_unit_name=?, company_code=?,
+                        sap_username=CASE WHEN sap_username='' AND ?!='' THEN ? ELSE sap_username END,
+                        sap_password_enc=CASE WHEN sap_password_enc='' AND ?!='' THEN ? ELSE sap_password_enc END,
+                        updated_at=?
+                    WHERE id=?
+                    """,
+                    (app_id, hr_id, dept_code, dept_desc, dept_desc, org_code, org_name, comp_code, sap_u, sap_u, eff_sap_p_enc, eff_sap_p_enc, ts, ex["id"]),
+                )
+                updated += 1
+                affected_ids.append(int(ex["id"]))
+                affected_names.append(str(ex["username"]))
+            else:
+                uname = hr_id or f"u_{app_id}"
+                if conn.execute("SELECT 1 FROM sys_user WHERE LOWER(username)=LOWER(?) LIMIT 1", (uname,)).fetchone():
+                    warnings.append(f"登录名「{uname}」已存在（忽略大小写），已跳过新建")
+                    continue
+                new_pwd_hash = hash_login_password("123456")
+                cur = conn.execute(
+                    """
+                    INSERT INTO sys_user (
+                        username, password_hash, real_name, dept, role,
+                        sap_username, sap_password_enc, sap_client,
+                        sap_applicant_id, hr_user_id, sap_dept_code, org_unit_code, org_unit_name, company_code,
+                        is_active, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'DESIGNER', ?, ?, '800', ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    (uname, new_pwd_hash, name or uname, dept_desc, sap_u, sap_p_enc, app_id, hr_id, dept_code, org_code, org_name, comp_code, ts, ts),
+                )
+                created += 1
+                if cur.lastrowid:
+                    affected_ids.append(int(cur.lastrowid))
+                affected_names.append(uname)
+        _record_admin_audit(
+            conn,
+            admin,
+            "IMPORT_PERSONNEL",
+            affected_ids[:50],
+            affected_names[:50],
+            f"导入人员清单({ws_name})：新建 {created}，更新 {updated}，跳过警告 {len(warnings)}",
+        )
+    return {"ok": True, "updated": updated, "created": created, "warnings": warnings, "sheet": ws_name}
+
+
+@app.get("/api/admin/role-permissions")
+def get_admin_role_permissions(admin: dict = Depends(require_admin)):
+    cfg = load_config()
+    rp = cfg.get("role_permissions") or DEFAULT_ROLE_PERMS
+    return {"role_permissions": rp, "all_modules": ALL_MODULES}
+
+
+class UpdateRolePermsReq(BaseModel):
+    role_permissions: dict[str, list[str]]
+
+
+@app.put("/api/admin/role-permissions")
+def update_admin_role_permissions(req: UpdateRolePermsReq, admin: dict = Depends(require_admin)):
+    if not isinstance(req.role_permissions, dict) or not req.role_permissions:
+        raise HTTPException(status_code=400, detail="角色权限配置不能为空")
+    cfg = load_config()
+    cleaned = {k: list(v) for k, v in DEFAULT_ROLE_PERMS.items()}
+    existing_rp = cfg.get("role_permissions")
+    if isinstance(existing_rp, dict):
+        for role, mods in existing_rp.items():
+            if role not in ("ENGINEER_ADMIN", "ADMIN") and isinstance(mods, list):
+                cleaned[role] = [m for m in mods if m in ALL_MODULES]
+    for role, mods in req.role_permissions.items():
+        if role in ("ENGINEER_ADMIN", "ADMIN"):
+            cleaned[role] = list(ALL_MODULES)
+        elif isinstance(mods, list):
+            cleaned[role] = [m for m in mods if m in ALL_MODULES]
+    cleaned["ENGINEER_ADMIN"] = list(ALL_MODULES)
+    cleaned["ADMIN"] = list(ALL_MODULES)
+    cfg["role_permissions"] = cleaned
+    save_config(cfg)
+    return {"ok": True, "role_permissions": cleaned}
+
+
+# ==================== Dashboard ====================
+@app.get("/api/dashboard/summary")
+def dashboard_summary(storage_loc: str = "1001", user: dict = Depends(require_module("dashboard"))):
+    with db_read() as conn:
+        mat_cnt = conn.execute("SELECT COUNT(*) AS c FROM mdm_material_map").fetchone()["c"]
+        if storage_loc and storage_loc != "ALL":
+            inv_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_stock_snapshot WHERE storage_loc = ? AND sap_qty > 0", (storage_loc,)).fetchone()["c"]
+            resv_cnt = conn.execute("SELECT COUNT(*) AS c FROM project_reservation WHERE storage_loc = ? AND remaining_qty > 0", (storage_loc,)).fetchone()["c"]
+            shortage_resv = conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM project_reservation r
+                LEFT JOIN sap_stock_snapshot s ON r.sap_code = s.sap_code AND r.storage_loc = s.storage_loc
+                WHERE r.storage_loc = ? AND r.remaining_qty > COALESCE(s.sap_qty, 0)
+                """,
+                (storage_loc,),
+            ).fetchone()["c"]
+            unposted_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE storage_loc = ? AND is_unposted_active = 1", (storage_loc,)).fetchone()["c"]
+        else:
+            inv_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_stock_snapshot WHERE sap_qty > 0").fetchone()["c"]
+            resv_cnt = conn.execute("SELECT COUNT(*) AS c FROM project_reservation WHERE remaining_qty > 0").fetchone()["c"]
+            shortage_resv = conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM project_reservation r
+                LEFT JOIN sap_stock_snapshot s ON r.sap_code = s.sap_code AND r.storage_loc = s.storage_loc
+                WHERE r.remaining_qty > COALESCE(s.sap_qty, 0)
+                """
+            ).fetchone()["c"]
+            unposted_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE is_unposted_active = 1").fetchone()["c"]
+
+        open_po_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_po_open").fetchone()["c"]
+        permit_cnt = conn.execute("SELECT COUNT(*) AS c FROM issue_audit_trail").fetchone()["c"]
+        pending_borrow = conn.execute("SELECT COUNT(*) AS c FROM borrow_request WHERE status = 'PENDING'").fetchone()["c"]
+        open_variance = conn.execute("SELECT COUNT(*) AS c FROM stock_variance_alert WHERE alert_status = 'OPEN'").fetchone()["c"]
+
+        locs = [dict(r) for r in conn.execute(
+            "SELECT storage_loc, MAX(storage_desc) AS storage_desc, COUNT(*) AS sku_cnt, SUM(CASE WHEN sap_qty > 0 THEN 1 ELSE 0 END) AS in_stock_cnt FROM sap_stock_snapshot GROUP BY storage_loc ORDER BY storage_loc"
+        ).fetchall()]
+        all_in_stock_sku = sum(int(x["in_stock_cnt"] or 0) for x in locs)
+        all_unposted_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE is_unposted_active = 1").fetchone()["c"]
+        total_picking_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records").fetchone()["c"]
+        posted_picking_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE posted_flag = 'X'").fetchone()["c"]
+
+        reserved_projects = [r["project_code"] for r in conn.execute(
+            "SELECT DISTINCT project_code FROM project_reservation WHERE project_code != '' AND remaining_qty > 0 ORDER BY project_code"
+        ).fetchall()]
+        if storage_loc and storage_loc != "ALL":
+            proj_resv_dist = [dict(r) for r in conn.execute(
+                "SELECT project_code, COUNT(*) AS sku_cnt, ROUND(SUM(remaining_qty),2) AS total_qty FROM project_reservation WHERE remaining_qty > 0 AND storage_loc = ? GROUP BY project_code ORDER BY sku_cnt DESC",
+                (storage_loc,),
+            ).fetchall()]
+            unposted_by_user = [dict(r) for r in conn.execute(
+                "SELECT COALESCE(NULLIF(applicant_name,''), '未填写') AS applicant_name, COUNT(*) AS cnt, ROUND(SUM(pick_qty),2) AS total_qty FROM sap_picking_records WHERE is_unposted_active = 1 AND storage_loc = ? GROUP BY applicant_name ORDER BY cnt DESC LIMIT 6",
+                (storage_loc,),
+            ).fetchall()]
+            recent_unposted = [dict(r) for r in conn.execute(
+                "SELECT pk.*, COALESCE(m.design_code, '') AS design_code FROM sap_picking_records pk LEFT JOIN mdm_material_map m ON pk.sap_code = m.sap_code WHERE pk.is_unposted_active = 1 AND pk.storage_loc = ? ORDER BY pk.create_date DESC LIMIT 8",
+                (storage_loc,),
+            ).fetchall()]
+        else:
+            proj_resv_dist = [dict(r) for r in conn.execute(
+                "SELECT project_code, COUNT(*) AS sku_cnt, ROUND(SUM(remaining_qty),2) AS total_qty FROM project_reservation WHERE remaining_qty > 0 GROUP BY project_code ORDER BY sku_cnt DESC"
+            ).fetchall()]
+            unposted_by_user = [dict(r) for r in conn.execute(
+                "SELECT COALESCE(NULLIF(applicant_name,''), '未填写') AS applicant_name, COUNT(*) AS cnt, ROUND(SUM(pick_qty),2) AS total_qty FROM sap_picking_records WHERE is_unposted_active = 1 GROUP BY applicant_name ORDER BY cnt DESC LIMIT 6"
+            ).fetchall()]
+            recent_unposted = [dict(r) for r in conn.execute(
+                "SELECT pk.*, COALESCE(m.design_code, '') AS design_code FROM sap_picking_records pk LEFT JOIN mdm_material_map m ON pk.sap_code = m.sap_code WHERE pk.is_unposted_active = 1 ORDER BY pk.create_date DESC LIMIT 8"
+            ).fetchall()]
+        po_proj_dist = [dict(r) for r in conn.execute(
+            "SELECT project_code, COUNT(*) AS row_cnt, ROUND(SUM(open_qty),2) AS total_qty FROM sap_po_open WHERE project_code != '' GROUP BY project_code ORDER BY row_cnt DESC LIMIT 6"
+        ).fetchall()]
+        monthly_picking = [dict(r) for r in conn.execute(
+            """
+            SELECT substr(create_date, 1, 7) AS ym,
+                   COUNT(*) AS total_cnt,
+                   SUM(CASE WHEN posted_flag = 'X' THEN 1 ELSE 0 END) AS posted_cnt,
+                   SUM(CASE WHEN storage_loc = '1001' THEN 1 ELSE 0 END) AS loc_1001,
+                   SUM(CASE WHEN storage_loc = '1004' THEN 1 ELSE 0 END) AS loc_1004
+            FROM sap_picking_records
+            WHERE length(create_date) >= 7
+            GROUP BY ym
+            ORDER BY ym ASC
+            """
+        ).fetchall()]
+        recent_logs = [dict(r) for r in conn.execute("SELECT * FROM file_ingest_log ORDER BY id DESC LIMIT 6").fetchall()]
+
+        recent_orders = [dict(r) for r in conn.execute(
+            "SELECT order_no, MAX(order_desc) AS order_desc, COUNT(*) AS cnt FROM sap_picking_records WHERE order_no != '' GROUP BY order_no ORDER BY cnt DESC LIMIT 12"
+        ).fetchall()]
+        cfg = load_config()
+
+    picking_projects = cfg.get("picking_projects") or reserved_projects or ["HB", "FB", "FB-运动台"]
+    plants = cfg.get("plants") or [cfg.get("default_plant", "3300")]
+    picking_orders = cfg.get("picking_orders") or [{"order_no": o["order_no"], "desc": o["order_desc"], "project_code": ""} for o in recent_orders]
+    return {
+        "sap_defaults": {
+            "default_plant": cfg.get("default_plant", "3300"),
+            "plants": plants,
+            "picking_projects": picking_projects,
+            "picking_orders": picking_orders,
+            "default_movement_type": cfg.get("default_movement_type", "261"),
+            "editable_movement_types": cfg.get("editable_movement_types", ["261", "201", "221", "311"]),
+            "allow_edit_movement_type": cfg.get("allow_edit_movement_type", True),
+            "recent_orders": recent_orders,
+        },
+        "reserved_projects": reserved_projects,
+        "kpi": {
+            "material_count": mat_cnt,
+            "in_stock_sku": inv_cnt,
+            "all_in_stock_sku": all_in_stock_sku,
+            "reserved_sku": resv_cnt,
+            "shortage_reserved_sku": shortage_resv,
+            "open_po_rows": open_po_cnt,
+            "unposted_picking": unposted_cnt,
+            "all_unposted_picking": all_unposted_cnt,
+            "total_picking_count": total_picking_cnt,
+            "posted_picking_count": posted_picking_cnt,
+            "permit_count": permit_cnt,
+            "pending_borrow": pending_borrow,
+            "open_variance": open_variance,
+        },
+        "storage_locs": locs,
+        "projects": picking_projects,
+        "proj_resv_dist": proj_resv_dist,
+        "po_proj_dist": po_proj_dist,
+        "unposted_by_user": unposted_by_user,
+        "monthly_picking": monthly_picking,
+        "recent_logs": recent_logs,
+        "recent_unposted": recent_unposted,
+    }
+
+
+def _parse_col_filters(raw: str) -> dict[str, list[str]]:
+    if not raw or not raw.strip():
+        return {}
+    try:
+        obj = json.loads(raw)
+        if not isinstance(obj, dict):
+            return {}
+        out: dict[str, list[str]] = {}
+        for k, v in obj.items():
+            if isinstance(v, list):
+                out[str(k)] = [str(x) for x in v]
+        return out
+    except Exception:
+        return {}
+
+
+# ==================== Material Search & Detail ====================
+@app.get("/api/materials/search")
+def search_materials(
+    q: str = "",
+    storage_loc: str = "1001",
+    project_code: str = "",
+    only_in_stock: bool = False,
+    only_in_transit: bool = False,
+    only_reserved: bool = False,
+    only_project_reserved: bool = False,
+    only_unposted: bool = False,
+    part_type: str = "",
+    limit: int = 50000,
+    page: int = 1,
+    page_size: int = 0,
+    sort_by: str = "",
+    sort_dir: str = "desc",
+    col_filters: str = "",
+    user: dict = Depends(require_module("inventory")),
+):
+    q = q.strip()
+    q_escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    like = f"%{q_escaped}%"
+    cf = _parse_col_filters(col_filters)
+    dir_sql = "ASC" if (sort_dir or "").lower() == "asc" else "DESC"
+
+    joins_sql = """
+            LEFT JOIN (
+                SELECT sap_code, MAX(storage_loc) AS storage_loc, MAX(bin_loc) AS bin_loc, SUM(sap_qty) AS sap_qty
+                FROM sap_stock_snapshot
+                WHERE (? = 'ALL' OR storage_loc = ?)
+                GROUP BY sap_code
+            ) s ON m.sap_code = s.sap_code
+            LEFT JOIN (
+                SELECT sap_code, SUM(remaining_qty) AS total_reserved
+                FROM project_reservation
+                WHERE (? = 'ALL' OR storage_loc = ?) AND remaining_qty > 0
+                GROUP BY sap_code
+            ) r_all ON m.sap_code = r_all.sap_code
+            LEFT JOIN (
+                SELECT sap_code, SUM(remaining_qty) AS own_reserved
+                FROM project_reservation
+                WHERE (? = 'ALL' OR storage_loc = ?) AND UPPER(project_code) = UPPER(?) AND remaining_qty > 0
+                GROUP BY sap_code
+            ) r_own ON m.sap_code = r_own.sap_code
+            LEFT JOIN (
+                SELECT sap_code, SUM(req_qty) AS locked_qty
+                FROM issue_permit
+                WHERE (? = 'ALL' OR storage_loc = ?) AND status IN ('DRAFT','LOCKED','QUEUED','RUNNING')
+                GROUP BY sap_code
+            ) p_lk ON m.sap_code = p_lk.sap_code
+            LEFT JOIN (
+                SELECT sap_code, SUM(open_qty) AS open_po_qty
+                FROM sap_po_open
+                GROUP BY sap_code
+            ) po ON m.sap_code = po.sap_code
+            LEFT JOIN (
+                SELECT sap_code, COUNT(*) AS unposted_cnt, SUM(pick_qty) AS unposted_qty
+                FROM sap_picking_records
+                WHERE (? = 'ALL' OR storage_loc = ?) AND is_unposted_active = 1
+                GROUP BY sap_code
+            ) pk ON m.sap_code = pk.sap_code
+    """
+    join_params = [
+        storage_loc, storage_loc,
+        storage_loc, storage_loc,
+        storage_loc, storage_loc, project_code,
+        storage_loc, storage_loc,
+        storage_loc, storage_loc,
+    ]
+
+    where_sql = "WHERE 1=1"
+    where_params: list = []
+    needs_joins_for_count = False
+    if q:
+        where_sql += " AND (m.sap_code LIKE ? ESCAPE '\\' OR m.design_code LIKE ? ESCAPE '\\' OR m.material_name LIKE ? ESCAPE '\\' OR m.spec LIKE ? ESCAPE '\\' OR m.brand_model LIKE ? ESCAPE '\\' OR m.brand LIKE ? ESCAPE '\\')"
+        where_params.extend([like, like, like, like, like, like])
+    if only_in_stock:
+        where_sql += " AND COALESCE(s.sap_qty, 0) > 0"
+        needs_joins_for_count = True
+    if only_in_transit:
+        where_sql += " AND COALESCE(po.open_po_qty, 0) > 0"
+        needs_joins_for_count = True
+    if only_reserved:
+        where_sql += " AND COALESCE(r_all.total_reserved, 0) > 0"
+        needs_joins_for_count = True
+    if only_project_reserved and project_code and project_code.upper() != "ALL":
+        where_sql += " AND COALESCE(r_own.own_reserved, 0) > 0"
+        needs_joins_for_count = True
+    if only_unposted:
+        where_sql += " AND COALESCE(pk.unposted_cnt, 0) > 0"
+        needs_joins_for_count = True
+    if part_type and part_type != "ALL":
+        where_sql += " AND m.part_type = ?"
+        where_params.append(part_type)
+
+    # Server-side column header filters
+    for col_k, vals in cf.items():
+        if len(vals) == 0:
+            where_sql += " AND 1=0"
+            continue
+        if col_k == "part_type":
+            norm = ["" if v == "(空白)" else v for v in vals]
+            ph = ",".join("?" * len(norm))
+            where_sql += f" AND COALESCE(m.part_type, '') IN ({ph})"
+            where_params.extend(norm)
+        elif col_k == "unposted_cnt":
+            has_yes = "有卡单" in vals
+            has_no = "无" in vals
+            if has_yes and not has_no:
+                where_sql += " AND COALESCE(pk.unposted_cnt, 0) > 0"
+                needs_joins_for_count = True
+            elif has_no and not has_yes:
+                where_sql += " AND COALESCE(pk.unposted_cnt, 0) = 0"
+                needs_joins_for_count = True
+            elif not has_yes and not has_no:
+                where_sql += " AND 1=0"
+        elif col_k == "design_code":
+            norm = ["" if v == "(空白)" else v for v in vals]
+            ph = ",".join("?" * len(norm))
+            where_sql += f" AND COALESCE(m.design_code, '') IN ({ph})"
+            where_params.extend(norm)
+        elif col_k == "material_name":
+            norm = ["" if v == "(空白)" else v for v in vals]
+            ph = ",".join("?" * len(norm))
+            where_sql += f" AND COALESCE(m.material_name, '') IN ({ph})"
+            where_params.extend(norm)
+
+    sort_map = {
+        "design_code": f"m.design_code {dir_sql}, m.sap_code {dir_sql}",
+        "material_name": f"m.material_name {dir_sql}, m.sap_code ASC",
+        "part_type": f"m.part_type {dir_sql}, m.sap_code ASC",
+        "sap_qty": f"sap_qty {dir_sql}, m.sap_code ASC",
+        "open_po_qty": f"open_po_qty {dir_sql}, m.sap_code ASC",
+        "other_reserved": f"MAX(0, COALESCE(r_all.total_reserved, 0) - COALESCE(r_own.own_reserved, 0)) {dir_sql}, m.sap_code ASC",
+        "own_reserved": f"own_reserved {dir_sql}, m.sap_code ASC",
+        "free_pool": f"MAX(0, COALESCE(s.sap_qty, 0) - COALESCE(p_lk.locked_qty, 0) - COALESCE(pk.unposted_qty, 0) - COALESCE(r_all.total_reserved, 0)) {dir_sql}, m.sap_code ASC",
+        "max_for_project": (
+            f"MAX(0, COALESCE(s.sap_qty, 0) - COALESCE(p_lk.locked_qty, 0) - COALESCE(pk.unposted_qty, 0) - MAX(0, COALESCE(r_all.total_reserved, 0) - COALESCE(r_own.own_reserved, 0))) {dir_sql}, m.sap_code ASC"
+            if project_code
+            else f"MAX(0, COALESCE(s.sap_qty, 0) - COALESCE(p_lk.locked_qty, 0) - COALESCE(pk.unposted_qty, 0) - COALESCE(r_all.total_reserved, 0)) {dir_sql}, m.sap_code ASC"
+        ),
+        "unposted_cnt": f"unposted_cnt {dir_sql}, unposted_qty {dir_sql}, m.sap_code ASC",
+    }
+    order_sql = sort_map.get(sort_by, "unposted_cnt DESC, total_reserved DESC, sap_qty DESC, m.sap_code ASC")
+
+    use_paging = page_size > 0
+    total = 0
+    eff_page = max(1, page)
+    eff_ps = min(max(10, page_size), 500) if use_paging else min(max(10, limit), 2000)
+    part_types: list[str] = []
+    facets: dict = {}
+
+    with db_read() as conn:
+        if use_paging:
+            if needs_joins_for_count:
+                total = conn.execute(
+                    f"SELECT COUNT(*) AS c FROM mdm_material_map m {joins_sql} {where_sql}",
+                    join_params + where_params,
+                ).fetchone()["c"]
+            else:
+                total = conn.execute(
+                    f"SELECT COUNT(*) AS c FROM mdm_material_map m {where_sql}",
+                    where_params,
+                ).fetchone()["c"]
+            total_pages = max(1, (total + eff_ps - 1) // eff_ps)
+            if eff_page > total_pages:
+                eff_page = total_pages
+            offset = (eff_page - 1) * eff_ps
+            sql = f"""
+                SELECT m.sap_code, m.design_code, m.mdm_code, m.material_name, m.spec, m.unit, m.brand, m.brand_model, m.part_type, m.control_level,
+                       COALESCE(s.sap_qty, 0) AS sap_qty, COALESCE(s.bin_loc, '') AS bin_loc, COALESCE(s.storage_loc, ?) AS storage_loc,
+                       COALESCE(r_all.total_reserved, 0) AS total_reserved,
+                       COALESCE(r_own.own_reserved, 0) AS own_reserved,
+                       COALESCE(p_lk.locked_qty, 0) AS locked_qty,
+                       COALESCE(po.open_po_qty, 0) AS open_po_qty,
+                       COALESCE(pk.unposted_cnt, 0) AS unposted_cnt,
+                       COALESCE(pk.unposted_qty, 0) AS unposted_qty
+                FROM mdm_material_map m
+                {joins_sql}
+                {where_sql}
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?
+            """
+            rows = conn.execute(sql, [storage_loc] + join_params + where_params + [eff_ps, offset]).fetchall()
+            pt_rows = conn.execute(
+                "SELECT COALESCE(NULLIF(part_type, ''), '(空白)') AS v, COUNT(*) AS c FROM mdm_material_map GROUP BY v ORDER BY c DESC, v ASC"
+            ).fetchall()
+            part_types = [r["v"] for r in pt_rows if r["v"] != "(空白)"]
+            all_mat_cnt = sum(int(r["c"]) for r in pt_rows)
+            unp_yes = conn.execute(
+                "SELECT COUNT(DISTINCT sap_code) AS c FROM sap_picking_records WHERE (? = 'ALL' OR storage_loc = ?) AND is_unposted_active = 1",
+                (storage_loc, storage_loc),
+            ).fetchone()["c"]
+            facets = {
+                "part_type": [[r["v"], int(r["c"])] for r in pt_rows],
+                "unposted_cnt": [["无", max(0, all_mat_cnt - int(unp_yes))], ["有卡单", int(unp_yes)]],
+            }
+        else:
+            sql = f"""
+                SELECT m.sap_code, m.design_code, m.mdm_code, m.material_name, m.spec, m.unit, m.brand, m.brand_model, m.part_type, m.control_level,
+                       COALESCE(s.sap_qty, 0) AS sap_qty, COALESCE(s.bin_loc, '') AS bin_loc, COALESCE(s.storage_loc, ?) AS storage_loc,
+                       COALESCE(r_all.total_reserved, 0) AS total_reserved,
+                       COALESCE(r_own.own_reserved, 0) AS own_reserved,
+                       COALESCE(p_lk.locked_qty, 0) AS locked_qty,
+                       COALESCE(po.open_po_qty, 0) AS open_po_qty,
+                       COALESCE(pk.unposted_cnt, 0) AS unposted_cnt,
+                       COALESCE(pk.unposted_qty, 0) AS unposted_qty
+                FROM mdm_material_map m
+                {joins_sql}
+                {where_sql}
+                ORDER BY {order_sql}
+                LIMIT ?
+            """
+            rows = conn.execute(sql, [storage_loc] + join_params + where_params + [eff_ps]).fetchall()
+            total = len(rows)
+
+        resv_by_sap: dict[str, list[dict]] = {}
+        if rows:
+            if len(rows) <= 800:
+                sap_codes = list({r["sap_code"] for r in rows})
+                ph = ",".join("?" * len(sap_codes))
+                resv_rows = conn.execute(
+                    f"SELECT sap_code, project_code, remaining_qty, arrived_locked_qty, priority FROM project_reservation WHERE (? = 'ALL' OR storage_loc = ?) AND remaining_qty > 0 AND sap_code IN ({ph})",
+                    [storage_loc, storage_loc] + sap_codes,
+                ).fetchall()
+            else:
+                resv_rows = conn.execute(
+                    "SELECT sap_code, project_code, remaining_qty, arrived_locked_qty, priority FROM project_reservation WHERE (? = 'ALL' OR storage_loc = ?) AND remaining_qty > 0",
+                    (storage_loc, storage_loc),
+                ).fetchall()
+            for rr in resv_rows:
+                resv_by_sap.setdefault(rr["sap_code"], []).append(dict(rr))
+
+    items = []
+    for r in rows:
+        d = dict(r)
+        sap_q = float(d["sap_qty"])
+        locked = float(d["locked_qty"])
+        unp_q = float(d.get("unposted_qty") or 0)
+        tot_r = float(d["total_reserved"])
+        own_r = float(d["own_reserved"])
+        other_r = max(0.0, round(tot_r - own_r, 4))
+        avail_phys = max(0.0, round(sap_q - locked - unp_q, 4))
+        r_list = resv_by_sap.get(d["sap_code"], [])
+        if r_list:
+            alloc_map, free_pool = allocate_project_stock(avail_phys, r_list)
+            own_alloc = alloc_map.get(project_code.upper(), 0.0) if project_code else 0.0
+        else:
+            free_pool = avail_phys
+            own_alloc = 0.0
+        d["available_physical"] = avail_phys
+        d["other_reserved"] = other_r
+        d["free_pool"] = free_pool
+        d["own_allocated_stock"] = own_alloc
+        d["max_for_project"] = round(own_alloc + free_pool, 4) if project_code else free_pool
+        items.append(d)
+    if use_paging:
+        return {
+            "items": items,
+            "total": total,
+            "page": eff_page,
+            "page_size": eff_ps,
+            "part_types": part_types,
+            "facets": facets,
+        }
+    return {"items": items, "total": total}
+
+
+@app.get("/api/materials/suggest")
+def suggest_materials(
+    q: str = "",
+    storage_loc: str = "1001",
+    project_code: str = "",
+    limit: int = 100,
+    user: dict = Depends(require_any_module("inventory", "picking", "reservations", "borrows")),
+):
+    """实时预览物料编码匹配列表（严格以物料编码 design_code 为准，与 /detail 配额口径完全一致）"""
+    q = q.strip()
+    like = f"%{q}%"
+    prefix = f"{q}%"
+    with db_read() as conn:
+        sql = """
+            SELECT m.design_code, m.sap_code, m.material_name, m.brand_model, m.brand, m.spec, m.unit, m.part_type,
+                   COALESCE(s.sap_qty, 0) AS sap_qty,
+                   COALESCE((SELECT SUM(open_qty) FROM sap_po_open po WHERE po.sap_code = m.sap_code), 0) AS open_po_qty,
+                   COALESCE((SELECT SUM(remaining_qty) FROM project_reservation r WHERE r.sap_code = m.sap_code AND (? = 'ALL' OR r.storage_loc = ?) AND r.remaining_qty > 0), 0) AS total_reserved,
+                   COALESCE((SELECT SUM(remaining_qty) FROM project_reservation r WHERE r.sap_code = m.sap_code AND (? = 'ALL' OR r.storage_loc = ?) AND UPPER(r.project_code) = UPPER(?) AND r.remaining_qty > 0), 0) AS own_reserved,
+                   COALESCE((SELECT SUM(req_qty) FROM issue_permit p WHERE p.sap_code = m.sap_code AND (? = 'ALL' OR p.storage_loc = ?) AND p.status IN ('DRAFT','LOCKED','QUEUED','RUNNING')), 0) AS locked_qty,
+                   COALESCE((SELECT COUNT(*) FROM sap_picking_records pk WHERE pk.sap_code = m.sap_code AND (? = 'ALL' OR pk.storage_loc = ?) AND pk.is_unposted_active = 1), 0) AS unposted_cnt,
+                   COALESCE((SELECT SUM(pick_qty) FROM sap_picking_records pk WHERE pk.sap_code = m.sap_code AND (? = 'ALL' OR pk.storage_loc = ?) AND pk.is_unposted_active = 1), 0) AS unposted_qty
+            FROM mdm_material_map m
+            LEFT JOIN (
+                SELECT sap_code, SUM(sap_qty) AS sap_qty
+                FROM sap_stock_snapshot
+                WHERE (? = 'ALL' OR storage_loc = ?)
+                GROUP BY sap_code
+            ) s ON m.sap_code = s.sap_code
+            WHERE m.design_code != ''
+        """
+        params = [
+            storage_loc, storage_loc,
+            storage_loc, storage_loc, project_code,
+            storage_loc, storage_loc,
+            storage_loc, storage_loc,
+            storage_loc, storage_loc,
+            storage_loc, storage_loc,
+        ]
+        if q:
+            sql += " AND (m.design_code LIKE ? OR m.sap_code LIKE ? OR m.material_name LIKE ? OR m.spec LIKE ? OR m.brand_model LIKE ?)"
+            params.extend([like, like, like, like, like])
+            sql += " ORDER BY CASE WHEN m.design_code LIKE ? OR m.sap_code LIKE ? THEN 0 WHEN m.design_code LIKE ? OR m.sap_code LIKE ? THEN 1 ELSE 2 END, COALESCE(s.sap_qty, 0) DESC, m.design_code ASC LIMIT ?"
+            params.extend([prefix, prefix, like, like, min(max(10, limit), 200)])
+        else:
+            sql += " ORDER BY COALESCE(s.sap_qty, 0) DESC, m.design_code ASC LIMIT ?"
+            params.append(min(max(10, limit), 200))
+        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        if q and len(rows) < min(max(10, limit), 200):
+            seen_saps = {r["sap_code"] for r in rows}
+            extra_rows = conn.execute(
+                """
+                SELECT COALESCE(NULLIF(s.design_code,''), s.sap_code) AS design_code,
+                       s.sap_code,
+                       '' AS material_name, '' AS brand_model, '' AS brand, '' AS spec,
+                       MAX(s.unit) AS unit, '' AS part_type,
+                       SUM(s.sap_qty) AS sap_qty,
+                       COALESCE((SELECT SUM(open_qty) FROM sap_po_open po WHERE po.sap_code = s.sap_code), 0) AS open_po_qty,
+                       COALESCE((SELECT SUM(remaining_qty) FROM project_reservation r WHERE r.sap_code = s.sap_code AND (? = 'ALL' OR r.storage_loc = ?) AND r.remaining_qty > 0), 0) AS total_reserved,
+                       COALESCE((SELECT SUM(remaining_qty) FROM project_reservation r WHERE r.sap_code = s.sap_code AND (? = 'ALL' OR r.storage_loc = ?) AND UPPER(r.project_code) = UPPER(?) AND r.remaining_qty > 0), 0) AS own_reserved,
+                       COALESCE((SELECT SUM(req_qty) FROM issue_permit p WHERE p.sap_code = s.sap_code AND (? = 'ALL' OR p.storage_loc = ?) AND p.status IN ('DRAFT','LOCKED','QUEUED','RUNNING')), 0) AS locked_qty,
+                       COALESCE((SELECT COUNT(*) FROM sap_picking_records pk WHERE pk.sap_code = s.sap_code AND (? = 'ALL' OR pk.storage_loc = ?) AND pk.is_unposted_active = 1), 0) AS unposted_cnt,
+                       COALESCE((SELECT SUM(pick_qty) FROM sap_picking_records pk WHERE pk.sap_code = s.sap_code AND (? = 'ALL' OR pk.storage_loc = ?) AND pk.is_unposted_active = 1), 0) AS unposted_qty
+                FROM sap_stock_snapshot s
+                WHERE (? = 'ALL' OR s.storage_loc = ?)
+                  AND (s.sap_code LIKE ? OR s.design_code LIKE ?)
+                  AND NOT EXISTS (SELECT 1 FROM mdm_material_map m WHERE m.sap_code = s.sap_code)
+                GROUP BY s.sap_code
+                LIMIT 20
+                """,
+                (
+                    storage_loc, storage_loc,
+                    storage_loc, storage_loc, project_code,
+                    storage_loc, storage_loc,
+                    storage_loc, storage_loc,
+                    storage_loc, storage_loc,
+                    storage_loc, storage_loc,
+                    like, like,
+                ),
+            ).fetchall()
+            for er in extra_rows:
+                if er["sap_code"] not in seen_saps:
+                    rows.append(dict(er))
+
+        resv_by_sap: dict[str, list[dict]] = {}
+        for rr in conn.execute(
+            "SELECT sap_code, project_code, remaining_qty, arrived_locked_qty, priority FROM project_reservation WHERE (? = 'ALL' OR storage_loc = ?) AND remaining_qty > 0",
+            (storage_loc, storage_loc),
+        ).fetchall():
+            resv_by_sap.setdefault(rr["sap_code"], []).append(dict(rr))
+
+    items = []
+    for r in rows:
+        d = dict(r)
+        sap_q = float(d["sap_qty"] or 0)
+        locked_q = float(d.get("locked_qty") or 0)
+        unp_q = float(d.get("unposted_qty") or 0)
+        tot_r = float(d["total_reserved"] or 0)
+        own_r = float(d["own_reserved"] or 0)
+        avail_phys = max(0.0, round(sap_q - locked_q - unp_q, 4))
+        r_list = resv_by_sap.get(d["sap_code"], [])
+        if r_list:
+            alloc_map, free_pool = allocate_project_stock(avail_phys, r_list)
+            own_alloc = alloc_map.get(project_code.upper(), 0.0) if project_code else 0.0
+        else:
+            free_pool = avail_phys
+            own_alloc = 0.0
+        d["available_physical"] = avail_phys
+        d["other_reserved"] = max(0.0, round(tot_r - own_r, 4))
+        d["own_allocated_stock"] = own_alloc
+        d["free_pool"] = free_pool
+        d["max_for_project"] = round(own_alloc + free_pool, 4) if project_code else free_pool
+        items.append(d)
+    return {"items": items}
+
+
+@app.get("/api/materials/{sap_code}/detail")
+def material_detail(sap_code: str, storage_loc: str = "1001", project_code: str = "", user: dict = Depends(require_any_module("inventory", "picking", "reservations", "borrows"))):
+    with db_read() as conn:
+        return compute_material_quota(conn, sap_code, storage_loc, project_code)
+
+
+# ==================== Reservations (物料工程师核心调控) ====================
+@app.get("/api/reservations")
+def list_reservations(project_code: str = "", storage_loc: str = "1001", q: str = "", only_shortage: bool = False, user: dict = Depends(require_module("reservations"))):
+    with db_read() as conn:
+        sql = """
+            SELECT r.*, COALESCE(m.design_code,'') AS design_code, COALESCE(m.material_name,'') AS material_name,
+                   COALESCE(m.brand_model,'') AS brand_model, COALESCE(m.brand,'') AS brand,
+                   COALESCE(m.spec,'') AS spec, COALESCE(m.unit,'') AS unit, COALESCE(m.part_type,'') AS part_type,
+                   COALESCE(s.sap_qty, 0) AS sap_qty,
+                   COALESCE((SELECT SUM(open_qty) FROM sap_po_open po WHERE po.sap_code = r.sap_code AND po.project_code = r.project_code), 0) AS proj_open_po,
+                   COALESCE((SELECT COUNT(*) FROM sap_picking_records pk WHERE pk.sap_code = r.sap_code AND pk.storage_loc = r.storage_loc AND pk.is_unposted_active = 1), 0) AS unposted_cnt
+            FROM project_reservation r
+            LEFT JOIN mdm_material_map m ON r.sap_code = m.sap_code
+            LEFT JOIN sap_stock_snapshot s ON r.sap_code = s.sap_code AND r.storage_loc = s.storage_loc
+            WHERE 1=1
+        """
+        params = []
+        if project_code and project_code != "ALL":
+            sql += " AND r.project_code = ?"
+            params.append(project_code)
+        if storage_loc and storage_loc != "ALL":
+            sql += " AND r.storage_loc = ?"
+            params.append(storage_loc)
+        if q.strip():
+            like = f"%{q.strip()}%"
+            sql += " AND (r.sap_code LIKE ? OR m.design_code LIKE ? OR m.material_name LIKE ?)"
+            params.extend([like, like, like])
+        if only_shortage:
+            sql += " AND r.remaining_qty > 0"
+        sql += " ORDER BY r.priority ASC, r.updated_at DESC LIMIT 20000"
+        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        pair_set = {(r["sap_code"], r["storage_loc"]) for r in rows}
+        pair_alloc: dict[tuple[str, str], tuple[dict[str, float], float]] = {}
+        if pair_set:
+            loc_cond = " AND storage_loc = ?" if (storage_loc and storage_loc != "ALL") else ""
+            loc_args = (storage_loc,) if loc_cond else ()
+            stock_map: dict[tuple[str, str], float] = {
+                (x["sap_code"], x["storage_loc"]): float(x["q"] or 0)
+                for x in conn.execute(
+                    f"SELECT sap_code, storage_loc, COALESCE(SUM(sap_qty),0) AS q FROM sap_stock_snapshot WHERE 1=1{loc_cond} GROUP BY sap_code, storage_loc",
+                    loc_args,
+                ).fetchall()
+            }
+            locked_map: dict[tuple[str, str], float] = {
+                (x["sap_code"], x["storage_loc"]): float(x["q"] or 0)
+                for x in conn.execute(
+                    f"SELECT sap_code, storage_loc, COALESCE(SUM(req_qty),0) AS q FROM issue_permit WHERE status IN ('DRAFT','LOCKED','QUEUED','RUNNING'){loc_cond} GROUP BY sap_code, storage_loc",
+                    loc_args,
+                ).fetchall()
+            }
+            unposted_map: dict[tuple[str, str], float] = {
+                (x["sap_code"], x["storage_loc"]): float(x["q"] or 0)
+                for x in conn.execute(
+                    f"SELECT sap_code, storage_loc, COALESCE(SUM(pick_qty),0) AS q FROM sap_picking_records WHERE is_unposted_active=1{loc_cond} GROUP BY sap_code, storage_loc",
+                    loc_args,
+                ).fetchall()
+            }
+            resv_map: dict[tuple[str, str], list[dict]] = {}
+            for x in conn.execute(
+                f"SELECT sap_code, storage_loc, project_code, remaining_qty, arrived_locked_qty, priority FROM project_reservation WHERE remaining_qty > 0{loc_cond}",
+                loc_args,
+            ).fetchall():
+                resv_map.setdefault((x["sap_code"], x["storage_loc"]), []).append(dict(x))
+            for sc, sl in pair_set:
+                sq = stock_map.get((sc, sl), 0.0)
+                lq = locked_map.get((sc, sl), 0.0)
+                uq = unposted_map.get((sc, sl), 0.0)
+                all_r = resv_map.get((sc, sl), [])
+                avail_p = max(0.0, round(sq - lq - uq, 4))
+                pair_alloc[(sc, sl)] = (allocate_project_stock(avail_p, all_r)[0], avail_p)
+
+        for r in rows:
+            alloc_map, avail_p = pair_alloc.get((r["sap_code"], r["storage_loc"]), ({}, 0.0))
+            alloc_q = alloc_map.get(str(r["project_code"] or "").upper(), 0.0)
+            rem_q = float(r.get("remaining_qty") or 0)
+            po_q = float(r.get("proj_open_po") or 0)
+            short_stock = max(0.0, round(rem_q - alloc_q, 4))
+            net_short = max(0.0, round(short_stock - po_q, 4))
+            r["net_physical_stock"] = avail_p
+            r["allocated_stock"] = alloc_q
+            r["shortage_vs_stock"] = short_stock
+            r["net_shortage_after_po"] = net_short
+            if short_stock <= 0:
+                r["kit_status"] = "现货充足"
+            elif net_short <= 0:
+                r["kit_status"] = "在途可覆盖"
+            else:
+                r["kit_status"] = "真缺料"
+        if only_shortage:
+            rows = [r for r in rows if r["shortage_vs_stock"] > 0 or r["kit_status"] != "现货充足"]
+    return {"items": rows}
+
+
+@app.get("/api/reservations/arrival-logs")
+def list_arrival_lock_logs(limit: int = 200, user: dict = Depends(require_module("reservations"))):
+    with db_read() as conn:
+        rows = conn.execute("SELECT * FROM po_arrival_lock_log ORDER BY id DESC LIMIT ?", (min(max(10, limit), 2000),)).fetchall()
+    return {"items": [dict(r) for r in rows]}
+
+
+class ReservationUpsertReq(BaseModel):
+    project_code: str
+    code: str  # 支持输入设计编码或SAP编码
+    storage_loc: str = "1001"
+    target_qty: float
+    priority: int = 1
+    remark: str = ""
+    reason: str = "工程师手动调控"
+
+
+@app.post("/api/reservations/upsert")
+def upsert_reservation(req: ReservationUpsertReq, admin: dict = Depends(require_admin)):
+    _ensure_finite_qty(req.target_qty)
+    if req.target_qty < 0:
+        raise HTTPException(status_code=400, detail="预留数量不能为负数")
+    proj = req.project_code.strip()
+    raw_code = req.code.strip()
+    if not proj or not raw_code:
+        raise HTTPException(status_code=400, detail="项目号和物料编码不能为空")
+
+    ts = now_str()
+    with db_write() as conn:
+        # 自动编码归一
+        m = conn.execute("SELECT sap_code FROM mdm_material_map WHERE sap_code = ? OR design_code = ? OR mdm_code = ? LIMIT 1", (raw_code, raw_code, raw_code)).fetchone()
+        sap_code = m["sap_code"] if m else raw_code
+
+        existing = conn.execute(
+            "SELECT * FROM project_reservation WHERE project_code = ? AND sap_code = ? AND storage_loc = ?",
+            (proj, sap_code, req.storage_loc),
+        ).fetchone()
+        if existing:
+            before_q = float(existing["remaining_qty"])
+            consumed = float(existing["consumed_qty"])
+            new_rem = max(0.0, round(req.target_qty - consumed, 4))
+            new_arr = min(float(existing["arrived_locked_qty"] or 0), new_rem)
+            conn.execute(
+                "UPDATE project_reservation SET target_qty=?, remaining_qty=?, arrived_locked_qty=?, priority=?, remark=?, updated_by=?, updated_at=? WHERE id=?",
+                (req.target_qty, new_rem, new_arr, req.priority, req.remark, admin["real_name"], ts, existing["id"]),
+            )
+            act = "调增预留" if new_rem > before_q else ("释放预留" if new_rem == 0 else "调减预留")
+        else:
+            before_q = 0.0
+            new_rem = float(req.target_qty)
+            conn.execute(
+                """
+                INSERT INTO project_reservation (project_code, sap_code, storage_loc, target_qty, consumed_qty, remaining_qty, priority, remark, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                """,
+                (proj, sap_code, req.storage_loc, req.target_qty, new_rem, req.priority, req.remark, admin["real_name"], ts),
+            )
+            act = "新增预留"
+
+        conn.execute(
+            """
+            INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (proj, sap_code, req.storage_loc, act, before_q, new_rem, req.reason or req.remark, admin["real_name"], ts),
+        )
+    return {"ok": True, "sap_code": sap_code, "remaining_qty": new_rem}
+
+
+@app.post("/api/reservations/batch-import")
+async def batch_import_reservations(
+    file: UploadFile = File(...),
+    default_project: str = Query(default="HB"),
+    storage_loc: str = Query(default="1001"),
+    admin: dict = Depends(require_admin),
+):
+    safe_fname = _validate_upload_filename(file.filename)
+    content = await file.read()
+    try:
+        df = pd.read_excel(io.BytesIO(content), dtype=str)
+    except (zipfile.BadZipFile, OSError, ValueError, KeyError, Exception):
+        raise HTTPException(status_code=400, detail=_EXCEL_PARSE_ERROR_MSG)
+    ts = now_str()
+    ok_cnt, warn_list = 0, []
+    with db_write() as conn:
+        for idx, r in df.iterrows():
+            proj = clean_str(r.get("项目") or r.get("项目号") or default_project)
+            raw_code = clean_str(r.get("物料编码*") or r.get("物料编码") or r.get("内控料号") or r.get("SAP编码") or r.get("SAP料号") or r.get("MDM编码"))
+            remark = clean_str(r.get("备注"))
+            if not raw_code:
+                continue
+            raw_qty_val = None
+            for qcol in ("预留数量*", "预留数量", "目标预留数", "需求数量", "数量"):
+                if qcol in df.columns:
+                    v = r.get(qcol)
+                    if v is not None and not pd.isna(v) and str(v).strip() != "":
+                        raw_qty_val = str(v).strip()
+                        break
+            try:
+                if raw_qty_val is None:
+                    raise ValueError("空数量")
+                qty = float(raw_qty_val.replace(",", ""))
+            except (ValueError, TypeError):
+                warn_list.append(f"第{idx+2}行 {raw_code} 预留数量非法({raw_qty_val})，已跳过")
+                continue
+            if not math.isfinite(qty) or qty < 0:
+                warn_list.append(f"第{idx+2}行 {raw_code} 预留数量必须为非负有限数值({raw_qty_val})，已跳过")
+                continue
+            m = conn.execute("SELECT sap_code FROM mdm_material_map WHERE sap_code = ? OR design_code = ? OR mdm_code = ? LIMIT 1", (raw_code, raw_code, raw_code)).fetchone()
+            sap_code = m["sap_code"] if m else raw_code
+            if not m:
+                warn_list.append(f"第{idx+2}行 {raw_code} 未在主数据匹配到映射，已按原编码写入")
+            existing = conn.execute("SELECT * FROM project_reservation WHERE project_code=? AND sap_code=? AND storage_loc=?", (proj, sap_code, storage_loc)).fetchone()
+            before_q = float(existing["remaining_qty"]) if existing else 0.0
+            consumed = float(existing["consumed_qty"]) if existing else 0.0
+            new_rem = max(0.0, round(qty - consumed, 4))
+            if existing:
+                conn.execute(
+                    "UPDATE project_reservation SET target_qty=?, remaining_qty=?, arrived_locked_qty=MIN(COALESCE(arrived_locked_qty, 0), ?), remark=?, updated_by=?, updated_at=? WHERE id=?",
+                    (qty, new_rem, new_rem, remark, admin["real_name"], ts, existing["id"]),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO project_reservation (project_code, sap_code, storage_loc, target_qty, consumed_qty, remaining_qty, priority, remark, updated_by, updated_at) VALUES (?,?,?,?,0,?,1,?,?,?)",
+                    (proj, sap_code, storage_loc, qty, new_rem, remark, admin["real_name"], ts),
+                )
+            conn.execute(
+                "INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (proj, sap_code, storage_loc, "批量导入", before_q, new_rem, f"导入文件:{file.filename}", admin["real_name"], ts),
+            )
+            ok_cnt += 1
+    return {"ok": True, "imported": ok_cnt, "warnings": warn_list[:20]}
+
+
+@app.get("/api/reservations/template")
+def download_reservation_template(user: dict = Depends(get_current_user)):
+    df = pd.DataFrame([
+        {"项目": "HB", "物料编码*": "0767-60200-007-P01", "预留数量*": 10, "备注": "HB机台一期备料锁定（以物料编码唯一为准，系统自动映射SAP编码）"},
+        {"项目": "FB", "物料编码*": "0766-60200-001-P01", "预留数量*": 5, "备注": "FB核心气动件锁定"},
+    ])
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        df.to_excel(w, index=False, sheet_name="项目预留导入模版")
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=pmcs_reservation_template.xlsx"},
+    )
+
+
+@app.get("/api/reservations/logs")
+def reservation_logs(limit: int = 100, user: dict = Depends(require_module("reservations"))):
+    with db_read() as conn:
+        rows = conn.execute("SELECT * FROM reservation_change_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return {"items": [dict(r) for r in rows]}
+
+
+# ==================== Issue Permit (领料核对 + SAP模板必填校验 + 批量创建) ====================
+class PermitApplyReq(BaseModel):
+    project_code: str
+    code: str
+    storage_loc: str = "1001"
+    req_qty: float
+    movement_type: str = "261"
+    special_stock: str = ""  # "", "B", "E", "Q"
+    order_no: str = ""
+    plant: str = "3300"
+    batch_no: str = ""
+    cost_center: str = ""
+    customer_code: str = ""
+    req_date: str = ""
+    sales_order: str = ""
+    sales_order_item: str = ""
+    wbs_element: str = ""
+    remark: str = ""
+    unposted_warning_ack: bool = False
+    auto_dispatch_sap: bool = True
+
+
+class BatchPermitReq(BaseModel):
+    items: list[PermitApplyReq]
+    unposted_warning_ack: bool = False
+    auto_dispatch_sap: bool = True
+
+
+def _validate_sap_template_fields(req: PermitApplyReq) -> list[str]:
+    errs = []
+    mv = (req.movement_type or "261").strip()
+    sp = (req.special_stock or "").strip().upper()
+    if not mv:
+        errs.append("移动类型不能为空（默认 261）")
+    if not (req.order_no or "").strip():
+        errs.append("订单号* 为红色必填项")
+    if not (req.code or "").strip():
+        errs.append("物料* 为红色必填项")
+    if not (req.plant or "").strip():
+        errs.append("工厂* 为红色必填项")
+    if not (req.storage_loc or "").strip() or req.storage_loc == "ALL":
+        errs.append("存储地点* 为红色必填项（请指定具体库位如 1001）")
+    if req.req_qty is not None and not math.isfinite(req.req_qty):
+        raise HTTPException(status_code=400, detail="数量必须为有效有限数值")
+    if req.req_qty is None or req.req_qty <= 0:
+        errs.append("领料数量* 必须大于 0")
+    if sp == "B" and not (req.customer_code or "").strip():
+        errs.append("特殊库存为 B 时，必须填写「客户」")
+    if sp == "E" and (not (req.sales_order or "").strip() or not (req.sales_order_item or "").strip()):
+        errs.append("特殊库存为 E 时，必须填写「销售订单号」和「销售订单行项目」")
+    if sp == "Q" and not (req.wbs_element or "").strip():
+        errs.append("特殊库存为 Q 时，必须填写「WBS元素」")
+    return errs
+
+
+def _next_flow_no(conn) -> str:
+    """生成唯一领料流程单号：FLYYYYMMDD0001（1个流程单对应1个流程号，不产生子流程单）"""
+    prefix = "FL" + datetime.now().strftime("%Y%m%d")
+    r1 = conn.execute(
+        "SELECT COUNT(DISTINCT rpa_batch_id) AS c FROM issue_permit WHERE rpa_batch_id LIKE ?",
+        (f"{prefix}%",),
+    ).fetchone()["c"]
+    r2 = conn.execute(
+        "SELECT COUNT(*) AS c FROM sap_rpa_queue WHERE batch_id LIKE ? OR permit_no LIKE ?",
+        (f"{prefix}%", f"{prefix}%"),
+    ).fetchone()["c"]
+    seq = max(int(r1 or 0), int(r2 or 0)) + 1
+    while True:
+        cand = f"{prefix}{seq:04d}"
+        exists = conn.execute(
+            "SELECT 1 FROM issue_permit WHERE rpa_batch_id = ? OR permit_no = ? LIMIT 1",
+            (cand, cand),
+        ).fetchone()
+        if not exists:
+            return cand
+        seq += 1
+
+
+def _create_single_permit_in_conn(
+    conn,
+    req: PermitApplyReq,
+    user: dict,
+    cfg: dict,
+    ts: str,
+    seq_offset: int = 0,
+    flow_no: str = "",
+    line_idx: int = 1,
+    create_queue: bool = True,
+    initial_status: str = "QUEUED",
+    skip_quota_check: bool = False,
+    precomputed_info: Optional[dict] = None,
+) -> dict:
+    proj = req.project_code.strip()
+    info = precomputed_info if precomputed_info is not None else compute_material_quota(conn, req.code.strip(), req.storage_loc, proj)
+    sap_code = info["sap_code"]
+    mat = info["material"] or {}
+
+    if info["has_unposted_warning"] and not req.unposted_warning_ack:
+        return {"error_type": "UNPOSTED", "info": info, "sap_code": sap_code}
+
+    control_level = mat.get("control_level", "A")
+    if (not skip_quota_check) and control_level == "A" and req.req_qty > info["max_for_project"] + 1e-6:
+        return {
+            "error_type": "EXCEED_QUOTA",
+            "message": f"超额拦截！物料 {mat.get('design_code') or sap_code} 当前 SAP 库存 {info['sap_qty']}，未过账占用 {info['unposted_qty']}，平台队列冻结 {info['locked_qty']}，净可用现货 {info['available_physical']}（他项预留 {info['other_reserved']}，本项目预留实分 {info['own_allocated_stock']}，公共池 {info['free_pool']}），项目 {proj} 最多可领 {info['max_for_project']}。",
+            "info": info,
+            "sap_code": sap_code,
+        }
+
+    exp = (datetime.now() + timedelta(hours=int(cfg.get("permit_expire_hours", 24)))).strftime("%Y-%m-%d %H:%M:%S")
+    fno = (flow_no or "").strip() or _next_flow_no(conn)
+    # 内部物料行主键：FL202612120001#1、#2...（对外统一只展示流程号 fno，无子流程单）
+    row_key = f"{fno}#{line_idx}"
+    unpost_detail = "; ".join(f"{x['pick_no']}({x['applicant_name']},{x['approval_status']},数量{x['pick_qty']})" for x in info["unposted_picking"])
+    mv = (req.movement_type or cfg.get("default_movement_type", "261")).strip()
+    sp = (req.special_stock or "").strip().upper()
+    req_date = (req.req_date or "").strip() or datetime.now().strftime("%Y-%m-%d")
+    plant = (req.plant or cfg.get("default_plant", "3300")).strip()
+
+    conn.execute(
+        """
+        INSERT INTO issue_permit (
+            permit_no, rpa_batch_id, project_code, sap_code, design_code, material_name, storage_loc, req_qty,
+            applicant_id, applicant_name, sap_username, unposted_warning_ack, unposted_warning_detail,
+            movement_type, special_stock, order_no, plant, batch_no, cost_center,
+            customer_code, req_date, sales_order, sales_order_item, wbs_element,
+            remark, status, expire_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            row_key, fno, proj, sap_code, mat.get("design_code", ""), mat.get("material_name", ""),
+            req.storage_loc, req.req_qty, user["id"], user["real_name"], user.get("sap_username", ""),
+            1 if req.unposted_warning_ack else 0, unpost_detail,
+            mv, sp, req.order_no.strip(), plant, req.batch_no.strip(), req.cost_center.strip(),
+            req.customer_code.strip(), req_date, req.sales_order.strip(), req.sales_order_item.strip(),
+            req.wbs_element.strip(), req.remark.strip(), initial_status, exp, ts, ts,
+        ),
+    )
+    conn.execute(
+        """
+        INSERT INTO issue_audit_trail (
+            permit_no, project_code, applicant_name, sap_username, sap_code, design_code, material_name,
+            storage_loc, req_qty, snap_sap_qty, snap_proj_resv, snap_other_resv, snap_free_qty,
+            had_unposted_warning, exec_status, remark, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            fno, proj, user["real_name"], user.get("sap_username", ""), sap_code,
+            mat.get("design_code", ""), mat.get("material_name", ""), req.storage_loc, req.req_qty,
+            info["sap_qty"], info["own_reserved"], info["other_reserved"], info["free_pool"],
+            1 if info["has_unposted_warning"] else 0, initial_status, f"[MT:{mv}][订单:{req.order_no.strip()}] {req.remark}".strip(), ts,
+        ),
+    )
+    if create_queue:
+        conn.execute(
+            "INSERT INTO sap_rpa_queue (task_id, permit_no, batch_id, user_id, task_type, status, created_at) VALUES (?, ?, ?, ?, 'CREATE_PICK', 'QUEUED', ?)",
+            (f"TASK-{fno}", fno, fno, user["id"], ts),
+        )
+    return {"ok": True, "permit_no": row_key, "flow_no": fno, "sap_code": sap_code}
+
+
+@app.post("/api/permits/apply")
+def apply_issue_permit(req: PermitApplyReq, user: dict = Depends(require_module("picking"))):
+    proj = req.project_code.strip()
+    if not proj:
+        raise HTTPException(status_code=400, detail="请选择领用项目")
+    errs = _validate_sap_template_fields(req)
+    if errs:
+        raise HTTPException(status_code=400, detail="；".join(errs))
+
+    ts = now_str()
+    cfg = load_config()
+    init_st = "QUEUED" if req.auto_dispatch_sap else "DRAFT"
+    with db_write() as conn:
+        res = _create_single_permit_in_conn(conn, req, user, cfg, ts, create_queue=req.auto_dispatch_sap, initial_status=init_st)
+        if res.get("error_type") == "UNPOSTED":
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "UNPOSTED_SAP_PICKING",
+                    "message": "该料号在 SAP 领料记录中存在未过账需求（过账发货无 X 标识），直接提交同料号将导致 SAP 报错！请核对下方未过账单据后确认。",
+                    "unposted_records": res["info"]["unposted_picking"],
+                },
+            )
+        if res.get("error_type") == "EXCEED_QUOTA":
+            info = res["info"]
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "EXCEED_QUOTA",
+                    "message": res["message"],
+                    "quota_info": {
+                        "sap_qty": info["sap_qty"],
+                        "other_reserved": info["other_reserved"],
+                        "own_reserved": info["own_reserved"],
+                        "free_pool": info["free_pool"],
+                        "max_for_project": info["max_for_project"],
+                        "reservations": info["reservations"],
+                    },
+                },
+            )
+    if req.auto_dispatch_sap:
+        kicked = kick_rpa_after_submit(res["permit_no"])
+        hint = "" if kicked else rpa_auto_hint()
+        msg = (
+            f"核对通过！已生成领料留痕单 {res['permit_no']}（移动类型 {req.movement_type} · 订单 {req.order_no}）。"
+            + ("SAP 自动领料已开始执行。" if kicked else "")
+        )
+    else:
+        kicked = False
+        hint = "已暂存为「待手动执行」，可在流程列表中随时点击「执行 SAP 领料」。"
+        msg = f"核对通过！已创建领料流程单 {res['flow_no']}（暂未推送 SAP，配额已锁定，可随时手动执行）。"
+    return {
+        "ok": True,
+        "permit_no": res["permit_no"],
+        "flow_no": res["flow_no"],
+        "sap_code": res["sap_code"],
+        "status": init_st,
+        "rpa_auto_started": kicked,
+        "rpa_hint": hint,
+        "message": msg,
+    }
+
+
+@app.post("/api/permits/batch-apply")
+def batch_apply_permits(req: BatchPermitReq, user: dict = Depends(require_module("picking"))):
+    if not req.items:
+        raise HTTPException(status_code=400, detail="请至少添加一条领料明细")
+
+    all_errs = []
+    for idx, it in enumerate(req.items, start=1):
+        if not it.project_code.strip():
+            all_errs.append(f"第 {idx} 行：未指定领用项目")
+        for e in _validate_sap_template_fields(it):
+            all_errs.append(f"第 {idx} 行({it.code})：{e}")
+    if all_errs:
+        raise HTTPException(status_code=400, detail="\n".join(all_errs[:8]))
+
+    ts = now_str()
+    cfg = load_config()
+    created = []
+    unposted_warnings = []
+    quota_errors = []
+
+    with db_write() as conn:
+        # Pass 1: Pre-check all rows cleanly (按 (sap_code, storage_loc) 统一累计本项目预留与公共池消耗，防同批跨项目/多行超领与瀑布漂移)
+        rem_own_by_proj: dict[tuple[str, str, str], float] = {}
+        rem_free_by_mat: dict[tuple[str, str], float] = {}
+        used_by_mat: dict[tuple[str, str], float] = {}
+        pass1_infos: dict[int, dict] = {}
+        for idx, it in enumerate(req.items, start=1):
+            it_ack = it.unposted_warning_ack or req.unposted_warning_ack
+            proj_clean = it.project_code.strip()
+            info = compute_material_quota(conn, it.code.strip(), it.storage_loc, proj_clean)
+            pass1_infos[idx] = info
+            if info["has_unposted_warning"] and not it_ack:
+                unposted_warnings.append({
+                    "row": idx,
+                    "sap_code": info["sap_code"],
+                    "material_name": (info["material"] or {}).get("material_name", ""),
+                    "records": info["unposted_picking"],
+                })
+            mat = info["material"] or {}
+            mk = (info["sap_code"], it.storage_loc)
+            pk = (info["sap_code"], it.storage_loc, proj_clean.upper())
+            if mk not in rem_free_by_mat:
+                rem_free_by_mat[mk] = float(info["free_pool"] or 0.0)
+            if pk not in rem_own_by_proj:
+                rem_own_by_proj[pk] = float(info["own_allocated_stock"] or 0.0)
+            avail_own = rem_own_by_proj[pk]
+            avail_free = rem_free_by_mat[mk]
+            rem_cap = max(0.0, round(avail_own + avail_free, 4))
+            already_mat = used_by_mat.get(mk, 0.0)
+            qty = float(it.req_qty or 0.0)
+            if mat.get("control_level", "A") == "A" and qty > rem_cap + 1e-6:
+                quota_errors.append(
+                    f"第 {idx} 行({(mat.get('design_code') or info['sap_code'])})：申请 {qty} 超出剩余可领上限 {rem_cap}"
+                    + (f"（同批同料号已占 {already_mat}）" if already_mat > 0 else "")
+                )
+            use_own = min(avail_own, qty)
+            use_free = max(0.0, round(qty - use_own, 4))
+            rem_own_by_proj[pk] = max(0.0, round(avail_own - use_own, 4))
+            rem_free_by_mat[mk] = max(0.0, round(avail_free - use_free, 4))
+            used_by_mat[mk] = round(already_mat + qty, 4)
+
+        if quota_errors:
+            raise HTTPException(status_code=400, detail="批量校验拦截：\n" + "\n".join(quota_errors[:8]))
+        if unposted_warnings:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "BATCH_UNPOSTED_SAP_PICKING",
+                    "message": f"共有 {len(unposted_warnings)} 个料号存在 SAP 未过账卡单（无 X 标识），请确认后重新提交。",
+                    "warnings": unposted_warnings,
+                },
+            )
+
+        # Pass 2: 生成唯一流程号（同一事务内沿用 Pass 1 配额核验结果，杜绝同批多行写入引发的瀑布漂移误拒）
+        init_st = "QUEUED" if req.auto_dispatch_sap else "DRAFT"
+        flow_no = _next_flow_no(conn)
+        for idx, it in enumerate(req.items, start=1):
+            it_copy = it.model_copy(update={"unposted_warning_ack": it.unposted_warning_ack or req.unposted_warning_ack})
+            res = _create_single_permit_in_conn(
+                conn, it_copy, user, cfg, ts,
+                flow_no=flow_no, line_idx=idx, create_queue=False, initial_status=init_st,
+                skip_quota_check=True, precomputed_info=pass1_infos[idx],
+            )
+            if not res.get("ok"):
+                raise HTTPException(status_code=400, detail=res.get("message", "创建流程单失败"))
+            created.append({"line_no": idx, "permit_no": res["permit_no"], "sap_code": res["sap_code"], "req_qty": it.req_qty})
+        if req.auto_dispatch_sap:
+            conn.execute(
+                "INSERT INTO sap_rpa_queue (task_id, permit_no, batch_id, user_id, task_type, status, created_at) VALUES (?, ?, ?, ?, 'CREATE_PICK', 'QUEUED', ?)",
+                (f"TASK-{flow_no}", flow_no, flow_no, user["id"], ts),
+            )
+
+    kicked = kick_rpa_after_submit(f"flow {flow_no} x{len(created)}") if req.auto_dispatch_sap else False
+    return {
+        "ok": True,
+        "flow_no": flow_no,
+        "batch_id": flow_no,
+        "status": init_st,
+        "count": len(created),
+        "created": created,
+        "rpa_auto_started": kicked,
+        "rpa_hint": "" if req.auto_dispatch_sap else "已创建领料流程单（暂不执行 SAP），配额已锁定，可随时点击「执行 SAP 领料」。",
+    }
+
+
+@app.post("/api/permits/batch/{batch_id}/dispatch-sap")
+def dispatch_batch_to_sap(batch_id: str, user: dict = Depends(require_module("picking"))):
+    """将已创建但尚未执行 SAP 的流程单（DRAFT）随时推入 SAP 自动领料队列"""
+    ts = now_str()
+    is_designer = str(user.get("role") or "").upper() == "DESIGNER"
+    expired_detected = False
+    with db_write() as conn:
+        if is_designer:
+            any_rows = conn.execute(
+                "SELECT applicant_id FROM issue_permit WHERE rpa_batch_id = ?",
+                (batch_id,),
+            ).fetchall()
+            if any_rows and any(int(r["applicant_id"] or 0) != int(user["id"]) for r in any_rows):
+                raise HTTPException(status_code=403, detail="仅可查看或操作本人提交的领料单")
+        rows = conn.execute(
+            "SELECT * FROM issue_permit WHERE rpa_batch_id = ? AND status = 'DRAFT' ORDER BY rowid ASC",
+            (batch_id,),
+        ).fetchall()
+        if not rows:
+            raise HTTPException(status_code=400, detail="该流程单不存在或已推送至 SAP 队列")
+        if user["role"] not in ("ENGINEER_ADMIN", "ADMIN") and any(int(r["applicant_id"] or 0) != int(user["id"]) for r in rows):
+            detail_msg = "仅可查看或操作本人提交的领料单" if is_designer else "仅管理员或申请人本人可触发该流程单的 SAP 执行"
+            raise HTTPException(status_code=403, detail=detail_msg)
+
+        # 复检 1：是否已超过 expire_at 有效期（过期则提交事务置为 EXPIRED 后再报错）
+        if any((r["expire_at"] or "").strip() and (r["expire_at"] or "").strip() < ts for r in rows):
+            conn.execute(
+                "UPDATE issue_permit SET status='EXPIRED', updated_at=? WHERE rpa_batch_id=? AND status='DRAFT'",
+                (ts, batch_id),
+            )
+            conn.execute(
+                "UPDATE issue_audit_trail SET exec_status='EXPIRED' WHERE permit_no=? AND exec_status='DRAFT'",
+                (batch_id,),
+            )
+            expired_detected = True
+        else:
+            # 复检 2：按最新 sap_stock_snapshot（扣除未过账卡单与其他单据冻结，不含本单自身锁定量）复核实时库存
+            req_by_mat: dict[tuple[str, str], float] = {}
+            label_by_mat: dict[tuple[str, str], str] = {}
+            for r in rows:
+                mk = (str(r["sap_code"] or ""), str(r["storage_loc"] or "1001"))
+                req_by_mat[mk] = round(req_by_mat.get(mk, 0.0) + float(r["req_qty"] or 0.0), 4)
+                if mk not in label_by_mat:
+                    label_by_mat[mk] = (r["design_code"] or r["sap_code"] or "")
+            stock_errors: list[str] = []
+            for (sc, sl), need_qty in req_by_mat.items():
+                mat_row = conn.execute("SELECT control_level FROM mdm_material_map WHERE sap_code=?", (sc,)).fetchone()
+                ctrl = (mat_row["control_level"] if mat_row else "A") or "A"
+                if ctrl != "A":
+                    continue
+                sq = float((conn.execute(
+                    "SELECT COALESCE(SUM(sap_qty),0) AS q FROM sap_stock_snapshot WHERE sap_code=? AND storage_loc=?",
+                    (sc, sl),
+                ).fetchone() or {"q": 0})["q"] or 0)
+                uq = float((conn.execute(
+                    "SELECT COALESCE(SUM(pick_qty),0) AS q FROM sap_picking_records WHERE sap_code=? AND storage_loc=? AND is_unposted_active=1",
+                    (sc, sl),
+                ).fetchone() or {"q": 0})["q"] or 0)
+                other_lq = float((conn.execute(
+                    "SELECT COALESCE(SUM(req_qty),0) AS q FROM issue_permit WHERE sap_code=? AND storage_loc=? AND status IN ('DRAFT','LOCKED','QUEUED','RUNNING') AND rpa_batch_id != ?",
+                    (sc, sl, batch_id),
+                ).fetchone() or {"q": 0})["q"] or 0)
+                avail_phys = max(0.0, round(sq - uq - other_lq, 4))
+                if need_qty > avail_phys + 1e-6:
+                    shortage = round(need_qty - avail_phys, 4)
+                    stock_errors.append(
+                        f"物料 {label_by_mat[(sc, sl)]}({sl}) 当前实时净可用库存仅 {avail_phys}（SAP库存 {sq} - 未过账 {uq} - 其他冻结 {other_lq}），本单需求 {need_qty}，缺口 {shortage}"
+                    )
+            if stock_errors:
+                raise HTTPException(status_code=400, detail="推入 SAP 前库存复检不足，已阻断：\n" + "\n".join(stock_errors[:8]))
+
+            applicant_id = int(rows[0]["applicant_id"] or user["id"])
+            conn.execute(
+                "UPDATE issue_permit SET status='QUEUED', updated_at=? WHERE rpa_batch_id=? AND status='DRAFT'",
+                (ts, batch_id),
+            )
+            conn.execute(
+                "UPDATE issue_audit_trail SET exec_status='QUEUED' WHERE permit_no=? AND exec_status='DRAFT'",
+                (batch_id,),
+            )
+            existing_q = conn.execute(
+                "SELECT task_id FROM sap_rpa_queue WHERE task_id=? OR batch_id=? LIMIT 1",
+                (f"TASK-{batch_id}", batch_id),
+            ).fetchone()
+            if existing_q:
+                conn.execute(
+                    "UPDATE sap_rpa_queue SET status='QUEUED', step_msg='已手动触发执行 SAP 领料', error_msg='', updated_at=? WHERE task_id=?",
+                    (ts, existing_q["task_id"]),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO sap_rpa_queue (task_id, permit_no, batch_id, user_id, task_type, status, step_msg, created_at, updated_at) VALUES (?, ?, ?, ?, 'CREATE_PICK', 'QUEUED', '已手动触发执行 SAP 领料', ?, ?)",
+                    (f"TASK-{batch_id}", batch_id, batch_id, applicant_id, ts, ts),
+                )
+    if expired_detected:
+        raise HTTPException(status_code=400, detail="领料单已过期，请重新提交")
+    kicked = kick_rpa_after_submit(f"dispatch {batch_id}")
+    hint = "" if kicked else rpa_auto_hint()
+    return {
+        "ok": True,
+        "flow_no": batch_id,
+        "batch_id": batch_id,
+        "count": len(rows),
+        "status": "QUEUED",
+        "rpa_auto_started": kicked,
+        "rpa_hint": hint,
+        "message": f"流程单 {batch_id}（{len(rows)} 项物料）已推入 SAP 领料队列。",
+    }
+
+
+@app.get("/api/permits/import-template")
+def download_permit_import_template(user: dict = Depends(get_current_user)):
+    """下载平台领料批量导入模板（以唯一「物料编码*」为准，系统自动映射 SAP 编码）"""
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "领料批量导入模板"
+    headers = [
+        ("移动类型", False), ("特殊库存", False), ("订单号*", True), ("物料编码*", True),
+        ("物料描述(选填)", False), ("工厂*", True), ("存储地点*", True), ("批次", False),
+        ("领料数量*", True), ("需求日期", False), ("客户", False), ("销售订单号", False),
+        ("销售订单行项目", False), ("WBS元素", False), ("成本中心", False), ("备注", False),
+    ]
+    for c_idx, (title, is_req) in enumerate(headers, start=1):
+        cell = ws.cell(1, c_idx, title)
+        cell.font = Font(name="微软雅黑", size=10, bold=True, color="FF0000" if is_req else "000000")
+        cell.fill = PatternFill("solid", fgColor="F5F5F7")
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        ws.column_dimensions[openpyxl.utils.get_column_letter(c_idx)].width = 18 if is_req else 14
+
+    sample = ["261", "", "100097593", "0766-60200-001-P01", "Silencer,AN15-C08", "3300", "1001", "", 1, datetime.now().strftime("%Y-%m-%d"), "", "", "", "", "", "以物料编码唯一为准"]
+    for c_idx, val in enumerate(sample, start=1):
+        ws.cell(2, c_idx, val)
+
+    ws2 = wb.create_sheet("填写说明")
+    ws2.cell(1, 1, "1. 平台内所有业务均以「物料编码*」为唯一主键，导入后系统自动通过主数据映射关系匹配 SAP 编码。").font = Font(bold=True)
+    ws2.cell(2, 1, "2. 红色表头为必填项：订单号*、物料编码*、工厂*、存储地点*、领料数量*；有批次管理的物料需填写「批次」。").font = Font(color="FF0000", bold=True)
+    ws2.cell(3, 1, "3. 特殊库存条件必填：B→客户，E→销售订单号+销售订单行项目，Q→WBS元素。")
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=PMCS_Picking_Import_Template.xlsx"},
+    )
+
+
+@app.post("/api/permits/batch-preview-excel")
+async def batch_preview_excel(
+    file: UploadFile = File(...),
+    project_code: str = Query(default="FB"),
+    default_order_no: str = Query(default=""),
+    default_storage_loc: str = Query(default=""),
+    default_plant: str = Query(default=""),
+    default_movement_type: str = Query(default=""),
+    user: dict = Depends(require_module("picking")),
+):
+    _validate_upload_filename(file.filename)
+    raw = await file.read()
+    try:
+        df = pd.read_excel(io.BytesIO(raw), sheet_name=0, dtype=str).fillna("")
+    except (zipfile.BadZipFile, OSError, ValueError, KeyError, Exception):
+        raise HTTPException(status_code=400, detail=_EXCEL_PARSE_ERROR_MSG)
+
+    cfg = load_config()
+    rows_out = []
+    running_preview_used: dict[tuple[str, str, str], float] = {}
+    with db_read() as conn:
+        for idx, r in df.iterrows():
+            mv = clean_str(r.get("移动类型")) or default_movement_type.strip() or cfg.get("default_movement_type", "261")
+            sp = clean_str(r.get("特殊库存")).upper()
+            order_no = clean_str(r.get("订单号*") if "订单号*" in df.columns else r.get("订单号")) or default_order_no.strip()
+            # 优先识别「物料编码* / 物料编码」，兼容旧 SAP 模板「物料* / 物料」
+            raw_code = clean_str(
+                r.get("物料编码*") if "物料编码*" in df.columns else (
+                    r.get("物料编码") if "物料编码" in df.columns else (
+                        r.get("物料*") if "物料*" in df.columns else r.get("物料")
+                    )
+                )
+            )
+            plant = clean_str(r.get("工厂*") if "工厂*" in df.columns else r.get("工厂")) or default_plant.strip() or cfg.get("default_plant", "3300")
+            loc = clean_str(r.get("存储地点*") if "存储地点*" in df.columns else r.get("存储地点")) or default_storage_loc.strip() or "1001"
+            batch_no = clean_str(r.get("批次"))
+            raw_qty_val = r.get("领料数量*") if "领料数量*" in df.columns else r.get("领料数量")
+            qty = to_float(raw_qty_val)
+            qty_nonfinite = not math.isfinite(qty)
+            if qty_nonfinite:
+                qty = 0.0
+            cust = clean_str(r.get("客户"))
+            req_date = clean_str(r.get("需求日期"))
+            so = clean_str(r.get("销售订单号"))
+            so_item = clean_str(r.get("销售订单行项目"))
+            wbs = clean_str(r.get("WBS元素"))
+            cc = clean_str(r.get("成本中心"))
+            remark = clean_str(r.get("备注"))
+
+            if not raw_code and not order_no and qty == 0 and not qty_nonfinite and not clean_str(raw_qty_val):
+                continue
+
+            field_errs = []
+            if qty_nonfinite:
+                field_errs.append("领料数量* 必须为有效有限数值")
+            try:
+                req_obj = PermitApplyReq(
+                    project_code=project_code, code=raw_code, storage_loc=loc, req_qty=qty,
+                    movement_type=mv, special_stock=sp, order_no=order_no, plant=plant,
+                    batch_no=batch_no, cost_center=cc, customer_code=cust, req_date=req_date,
+                    sales_order=so, sales_order_item=so_item, wbs_element=wbs, remark=remark,
+                )
+                for fe in _validate_sap_template_fields(req_obj):
+                    if fe not in field_errs:
+                        field_errs.append(fe)
+            except HTTPException as he:
+                msg = str(he.detail or "字段校验失败")
+                if msg not in field_errs:
+                    field_errs.append(msg)
+                qty = 0.0
+            except Exception as exc:
+                msg = f"字段格式非法：{exc}"
+                if msg not in field_errs:
+                    field_errs.append(msg)
+                qty = 0.0
+            info = compute_material_quota(conn, raw_code, loc, project_code) if raw_code else None
+            mat = (info["material"] or {}) if info else {}
+            mapping_found = bool(info and info.get("material"))
+            if raw_code and not mapping_found:
+                field_errs.append(f"物料编码 {raw_code} 未在主数据表中找到 SAP 映射关系")
+            quota_ok = True
+            quota_msg = ""
+            rem_cap_p = info["max_for_project"] if info else 0.0
+            if info:
+                rk = (info["sap_code"], loc, project_code.strip().upper())
+                already_p = running_preview_used.get(rk, 0.0)
+                rem_cap_p = max(0.0, round(info["max_for_project"] - already_p, 4))
+                if mat.get("control_level", "A") == "A" and qty > rem_cap_p + 1e-6:
+                    quota_ok = False
+                    quota_msg = f"超配额：申请 {qty} > 剩余可领 {rem_cap_p}" + (f"（同批已占 {already_p}）" if already_p > 0 else "")
+                elif not field_errs:
+                    running_preview_used[rk] = round(already_p + qty, 4)
+
+            rows_out.append({
+                "row_no": int(idx) + 2,
+                "project_code": project_code,
+                "movement_type": mv,
+                "special_stock": sp,
+                "order_no": order_no,
+                "design_code": mat.get("design_code") or raw_code,
+                "sap_code": info["sap_code"] if info else raw_code,
+                "code": mat.get("design_code") or raw_code,
+                "mapping_found": mapping_found,
+                "material_name": mat.get("material_name", "") or clean_str(r.get("物料描述") or r.get("物料描述(选填)")),
+                "plant": plant,
+                "storage_loc": loc,
+                "batch_no": batch_no,
+                "req_qty": qty,
+                "customer_code": cust,
+                "req_date": req_date,
+                "sales_order": so,
+                "sales_order_item": so_item,
+                "wbs_element": wbs,
+                "cost_center": cc,
+                "remark": remark,
+                "sap_qty": info["sap_qty"] if info else 0,
+                "open_po_total": info["open_po_total"] if info else 0,
+                "max_for_project": info["max_for_project"] if info else 0,
+                "has_unposted": info["has_unposted_warning"] if info else False,
+                "unposted_cnt": len(info["unposted_picking"]) if info else 0,
+                "field_errors": field_errs,
+                "quota_ok": quota_ok,
+                "quota_msg": quota_msg,
+                "can_submit": len(field_errs) == 0 and quota_ok,
+            })
+    return {"items": rows_out}
+
+
+@app.get("/api/permits/export-sap-template")
+def export_sap_picking_template(status: str = "QUEUED", user: dict = Depends(require_module("picking"))):
+    """导出完全符合《计划外领料导入模板.xlsx》规范的 SAP 导入文件（第一页签即数据，红色标注必填列）"""
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill, Alignment
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "生产计划外领料导入模板"
+
+    headers = [
+        ("移动类型", False), ("特殊库存", False), ("订单号*", True), ("成本中心", False),
+        ("资产编号", False), ("资产次级编号", False), ("工序号", False), ("物料*", True),
+        ("物料描述", False), ("工厂*", True), ("存储地点*", True), ("批次", False),
+        ("客户", False), ("需求日期", False), ("领料数量*", True), ("销售订单号", False),
+        ("销售订单行项目", False), ("WBS元素", False), ("备注", False),
+    ]
+    for c_idx, (title, is_req) in enumerate(headers, start=1):
+        cell = ws.cell(1, c_idx, title)
+        cell.font = Font(name="微软雅黑", size=10, bold=True, color="FF0000" if is_req else "000000")
+        cell.fill = PatternFill("solid", fgColor="F5F5F7")
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        ws.column_dimensions[openpyxl.utils.get_column_letter(c_idx)].width = 16 if is_req else 14
+
+    with db_read() as conn:
+        sql = "SELECT p.* FROM issue_permit p WHERE 1=1"
+        params = []
+        if str(user.get("role") or "").upper() == "DESIGNER":
+            sql += " AND p.applicant_id = ?"
+            params.append(int(user["id"]))
+        if status and status != "ALL":
+            st_list = [s.strip().upper() for s in status.split(",") if s.strip()]
+            if len(st_list) == 1:
+                sql += " AND p.status = ?"
+                params.append(st_list[0])
+            elif st_list:
+                sql += f" AND p.status IN ({','.join(['?'] * len(st_list))})"
+                params.extend(st_list)
+        sql += " ORDER BY p.created_at DESC LIMIT 500"
+        rows = conn.execute(sql, params).fetchall()
+
+    if not rows:
+        ws.cell(2, 1, "261")
+    else:
+        for r_idx, r in enumerate(rows, start=2):
+            ws.cell(r_idx, 1, _sanitize_excel_cell(r["movement_type"] or "261"))
+            ws.cell(r_idx, 2, _sanitize_excel_cell(r["special_stock"] or ""))
+            ws.cell(r_idx, 3, _sanitize_excel_cell(r["order_no"] or ""))
+            ws.cell(r_idx, 4, _sanitize_excel_cell(r["cost_center"] or ""))
+            ws.cell(r_idx, 8, _sanitize_excel_cell(r["sap_code"]))
+            ws.cell(r_idx, 9, _sanitize_excel_cell(r["material_name"] or ""))
+            ws.cell(r_idx, 10, _sanitize_excel_cell(r["plant"] or "3300"))
+            ws.cell(r_idx, 11, _sanitize_excel_cell(r["storage_loc"]))
+            ws.cell(r_idx, 12, _sanitize_excel_cell(r["batch_no"] or ""))
+            ws.cell(r_idx, 13, _sanitize_excel_cell(r["customer_code"] or ""))
+            ws.cell(r_idx, 14, _sanitize_excel_cell(r["req_date"] or ""))
+            ws.cell(r_idx, 15, float(r["req_qty"]))
+            ws.cell(r_idx, 16, _sanitize_excel_cell(r["sales_order"] or ""))
+            ws.cell(r_idx, 17, _sanitize_excel_cell(r["sales_order_item"] or ""))
+            ws.cell(r_idx, 18, _sanitize_excel_cell(r["wbs_element"] or ""))
+            ws.cell(r_idx, 19, _sanitize_excel_cell(f"[{r['project_code']}|物料编码:{r['design_code'] or r['sap_code']}] {r['remark'] or ''}".strip()))
+
+    ws2 = wb.create_sheet("重要！！填写说明")
+    ws2.cell(1, 1, "上传文件时，EXCEL页面需保持在第一个页签，否则上传会报错！！！").font = Font(color="FF0000", bold=True)
+    notes = [
+        ["领退料类别", "类别描述", "移动类型", "特殊库存类型", "使用业务场景", "填写字段说明"],
+        ["生产领料", "计划外领料", "261", "空", "计划外领料（从通用库存）", "261、物料号、工厂、库存地点、领料数量、生产订单号"],
+        ["生产领料", "计划外领料", "261", "B", "计划外领料（从B库存）", "261、物料号、工厂、库存地点、领料数量、生产订单号、客户"],
+        ["生产领料", "计划外领料", "261", "E", "计划外领料（从E库存）", "261、物料号、工厂、库存地点、领料数量、生产订单号、销售订单、销售订单行"],
+        ["生产领料", "计划外领料", "261", "Q", "计划外领料（从Q库存）", "261、物料号、工厂、库存地点、领料数量、生产订单号、WBS编号"],
+    ]
+    for r_i, row_vals in enumerate(notes, start=3):
+        for c_i, v in enumerate(row_vals, start=2):
+            ws2.cell(r_i, c_i, v)
+    ws2.cell(8, 2, "有批次的物料需要填写批次！！！").font = Font(color="FF0000", bold=True)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=SAP_261_Picking_Import.xlsx"},
+    )
+
+
+@app.get("/api/permits")
+def list_permits(status: str = "", project_code: str = "", q: str = "", limit: int = 500, user: dict = Depends(require_module("picking"))):
+    eff_limit = min(max(10, limit), 20000)
+    with db_read() as conn:
+        where_sql = "WHERE 1=1"
+        params = []
+        if str(user.get("role") or "").upper() == "DESIGNER":
+            where_sql += " AND p.applicant_id = ?"
+            params.append(int(user["id"]))
+        if status and status != "ALL":
+            where_sql += " AND p.status = ?"
+            params.append(status)
+        if project_code and project_code != "ALL":
+            where_sql += " AND p.project_code = ?"
+            params.append(project_code)
+        if q.strip():
+            like = f"%{q.strip()}%"
+            q_match = "(p.rpa_batch_id LIKE ? OR p.permit_no LIKE ? OR p.sap_pick_no LIKE ? OR p.sap_doc_no LIKE ? OR p.design_code LIKE ? OR p.sap_code LIKE ? OR p.material_name LIKE ? OR p.order_no LIKE ? OR p.applicant_name LIKE ?)"
+            sub_q_match = "(rpa_batch_id LIKE ? OR permit_no LIKE ? OR sap_pick_no LIKE ? OR sap_doc_no LIKE ? OR design_code LIKE ? OR sap_code LIKE ? OR material_name LIKE ? OR order_no LIKE ? OR applicant_name LIKE ?)"
+            where_sql += f" AND ({q_match} OR (COALESCE(p.rpa_batch_id, '') != '' AND p.rpa_batch_id IN (SELECT DISTINCT rpa_batch_id FROM issue_permit WHERE COALESCE(rpa_batch_id, '') != '' AND {sub_q_match})))"
+            params.extend([like] * 18)
+        total_lines = conn.execute(f"SELECT COUNT(*) AS c FROM issue_permit p {where_sql}", params).fetchone()["c"]
+        sql = f"SELECT p.* FROM issue_permit p {where_sql} ORDER BY p.created_at DESC, p.rowid ASC LIMIT ?"
+        rows = [dict(r) for r in conn.execute(sql, params + [eff_limit]).fetchall()]
+        # Attach latest RPA queue state & queue position per flow (batch_id) or legacy permit_no
+        q_rows = conn.execute(
+            "SELECT id, task_id, permit_no, batch_id, status, step_msg, error_msg FROM sap_rpa_queue ORDER BY id ASC"
+        ).fetchall()
+        q_map = {}
+        queued_order = []
+        for qr in q_rows:
+            qrd = dict(qr)
+            key = (qrd.get("batch_id") or "").strip() or qrd["permit_no"]
+            q_map[key] = qrd
+            q_map[qrd["permit_no"]] = qrd
+            if qrd["status"] in ("QUEUED", "PENDING") and key not in queued_order:
+                queued_order.append(key)
+        pos_map = {k: idx + 1 for idx, k in enumerate(queued_order)}
+        pick_nos = [str(it.get("sap_pick_no") or "").strip() for it in rows if str(it.get("sap_pick_no") or "").strip()]
+        appr_map = _approved_pick_no_map(conn, pick_nos)
+        pdf_set = _existing_pdf_set()
+        for item in rows:
+            fkey = (item.get("rpa_batch_id") or "").strip() or item["permit_no"]
+            qinfo = q_map.get(fkey) or q_map.get(item["permit_no"])
+            item["rpa_status"] = qinfo["status"] if qinfo else ""
+            item["rpa_step_msg"] = (qinfo.get("step_msg") or "") if qinfo else ""
+            item["rpa_task_id"] = qinfo["task_id"] if qinfo else ""
+            item["rpa_queue_pos"] = pos_map.get(fkey, 0)
+            pno = str(item.get("sap_pick_no") or "").strip()
+            has_pdf = bool((item.get("sap_pdf_path") or "").strip()) or (pno.upper() in pdf_set if pno else False)
+            item["has_pdf"] = has_pdf
+            if pno and pno.upper() in appr_map:
+                ok_exp, _ = appr_map[pno.upper()]
+                item["can_export_pdf"] = bool(ok_exp)
+            else:
+                st_cur = str(item.get("sap_approval_status") or "").strip()
+                item["can_export_pdf"] = bool(
+                    st_cur in ("批准", "待打印PDF", "已批准")
+                    or st_cur.upper() == "APPROVED"
+                    or str(item.get("status") or "").upper() == "SUCCESS"
+                )
+    return {"items": rows, "total_lines": total_lines}
+
+
+# ==================== SAP RPA 自动领料 & PDF 领料单 ====================
+@app.get("/api/permits/{permit_no}/sap-excel")
+def download_permit_sap_excel(permit_no: str, user: dict = Depends(require_module("picking"))):
+    """下载严格按 SAP 计划外领料模板生成的无空行 Excel（支持直接传流程单号 FL... 或旧版单号）"""
+    with db_read() as conn:
+        permits = [dict(r) for r in conn.execute(
+            "SELECT * FROM issue_permit WHERE rpa_batch_id = ? ORDER BY rowid ASC", (permit_no,)
+        ).fetchall()]
+        if not permits:
+            p = conn.execute("SELECT * FROM issue_permit WHERE permit_no = ?", (permit_no,)).fetchone()
+            if not p:
+                raise HTTPException(status_code=404, detail="流程单不存在")
+            p = dict(p)
+            bid = (p.get("rpa_batch_id") or "").strip()
+            if bid:
+                permits = [dict(r) for r in conn.execute(
+                    "SELECT * FROM issue_permit WHERE rpa_batch_id = ? ORDER BY rowid ASC", (bid,)
+                ).fetchall()]
+            else:
+                permits = [p]
+        if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE"):
+            if any(int(x.get("applicant_id") or 0) != int(user["id"]) for x in permits):
+                detail_msg = "仅可查看或操作本人提交的领料单" if str(user.get("role") or "").upper() == "DESIGNER" else "无权下载他人领料单 SAP 模板"
+                raise HTTPException(status_code=403, detail=detail_msg)
+    out_path = generate_unplanned_picking_excel(permits)
+    fname = out_path.name
+    try:
+        data = out_path.read_bytes()
+    finally:
+        try:
+            out_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+    from urllib.parse import quote
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}"},
+    )
+
+
+@app.get("/api/permits/{permit_no}/pdf")
+def view_permit_pdf(permit_no: str, user: dict = Depends(get_current_user)):
+    """在线预览或下载 SAP 已批准领料单 PDF（支持直接传流程单号 FL... 或旧版单号）"""
+    with db_read() as conn:
+        p = conn.execute(
+            "SELECT permit_no, applicant_id, sap_pick_no, sap_pdf_path FROM issue_permit WHERE (rpa_batch_id = ? OR permit_no = ?) AND sap_pdf_path != '' LIMIT 1",
+            (permit_no, permit_no),
+        ).fetchone()
+        if not p:
+            p = conn.execute(
+                "SELECT permit_no, applicant_id, sap_pick_no, sap_pdf_path FROM issue_permit WHERE rpa_batch_id = ? OR permit_no = ? LIMIT 1",
+                (permit_no, permit_no),
+            ).fetchone()
+        if not p:
+            raise HTTPException(status_code=404, detail="流程单不存在")
+        if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") and int(p["applicant_id"] or 0) != int(user["id"]):
+            detail_msg = "仅可查看或操作本人提交的领料单" if str(user.get("role") or "").upper() == "DESIGNER" else "无权查看他人领料单 PDF"
+            raise HTTPException(status_code=403, detail=detail_msg)
+        rel = (p["sap_pdf_path"] or "").strip()
+        if not rel:
+            raise HTTPException(status_code=404, detail="该放行单尚未生成领料单 PDF（可能仍在审批中）")
+        pdf_file = _safe_resolve_under(PDF_DIR.parent, PDF_DIR.parent / rel)
+        if not pdf_file.exists():
+            raise HTTPException(status_code=404, detail="领料单 PDF 文件不存在，请重新触发拉取")
+    from urllib.parse import quote
+    tag = p['sap_pick_no'] or permit_no
+    fname = f"领料单_{tag}.pdf"
+    return FileResponse(
+        str(pdf_file),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"inline; filename=\"{tag}.pdf\"; filename*=UTF-8''{quote(fname)}"},
+    )
+
+
+# ==================== 按 SAP 领料单号一键导出/预览 PDF（支持全部历史领料单与卡单） ====================
+_PDF_FETCH_LOCK = threading.Lock()
+_PDF_FETCH_JOBS: dict[str, dict] = {}
+
+
+def _sanitize_pick_no(pick_no: str) -> str:
+    import re as _re
+    s = (pick_no or "").strip().upper()
+    if not _re.fullmatch(r"[A-Z0-9_-]{4,32}", s):
+        raise HTTPException(status_code=400, detail=f"非法 SAP 领料单号格式: {pick_no}")
+    return s
+
+
+def _existing_pdf_set() -> set[str]:
+    try:
+        if not PDF_DIR.exists():
+            return set()
+        return {p.stem.upper() for p in PDF_DIR.glob("*.pdf") if p.is_file() and p.stat().st_size > 1024}
+    except Exception:
+        return set()
+
+
+def _get_poll_sap_credentials(cfg: dict) -> tuple[str, str]:
+    u = (cfg.get("rpa_poll_sap_username") or "").strip()
+    p = decrypt_sap_password(cfg.get("rpa_poll_sap_password_enc") or "")
+    if u and p:
+        return u, p
+    with db_read() as conn:
+        adm = conn.execute(
+            "SELECT sap_username, sap_password_enc FROM sys_user "
+            "WHERE role IN ('ENGINEER_ADMIN','ADMIN') AND sap_username != '' AND sap_password_enc != '' LIMIT 1"
+        ).fetchone()
+        if adm:
+            return (adm["sap_username"] or "").strip(), decrypt_sap_password(adm["sap_password_enc"] or "")
+    return "", ""
+
+
+def _is_remote_robot_online() -> bool:
+    return bool(_REMOTE_ROBOT_STATE.get("online")) and (time.time() - float(_REMOTE_ROBOT_STATE.get("last_heartbeat_ts") or 0) <= 20.0)
+
+
+def _check_pick_no_access(user: dict, safe_no: str, perms: list[str]) -> None:
+    role = str(user.get("role") or "").upper()
+    uid = int(user.get("id") or 0)
+    if role == "DESIGNER":
+        with db_read() as conn:
+            row = conn.execute(
+                "SELECT p.applicant_id FROM issue_permit p WHERE p.sap_pick_no = ? AND p.applicant_id = ? LIMIT 1",
+                (safe_no, uid),
+            ).fetchone()
+        if not row:
+            raise HTTPException(status_code=403, detail="仅可查看或操作本人提交的领料单")
+        return
+    if role in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") or "sap-picking" in perms or "unposted" in perms:
+        return
+    uname = str(user.get("username") or "").strip().lower()
+    with db_read() as conn:
+        row = conn.execute(
+            """
+            SELECT p.applicant_id, u.username
+            FROM issue_permit p
+            LEFT JOIN sys_user u ON p.applicant_id = u.id
+            WHERE p.sap_pick_no = ?
+              AND ((? != '' AND LOWER(COALESCE(u.username, '')) = ?) OR (? > 0 AND p.applicant_id = ?))
+            LIMIT 1
+            """,
+            (safe_no, uname, uname, uid, uid),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=403, detail="无权访问他人申请的 SAP 领料单 PDF")
+
+
+@app.get("/api/sap-picking/pdf/{pick_no}")
+def view_sap_picking_pdf(
+    pick_no: str,
+    download: int = 0,
+    user: dict = Depends(get_current_user),
+):
+    """在线预览或直接导出任意 SAP 领料单号（含历史领料单/未过账卡单/新提流程单）的 PDF"""
+    perms = get_role_permissions(user["role"])
+    if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") and not any(m in perms for m in ("sap-picking", "unposted", "picking")):
+        raise HTTPException(status_code=403, detail="当前角色无权查看 SAP 领料单 PDF")
+    safe_no = _sanitize_pick_no(pick_no)
+    _check_pick_no_access(user, safe_no, perms)
+    pdf_file = (PDF_DIR / f"{safe_no}.pdf").resolve()
+    if not pdf_file.exists() or pdf_file.stat().st_size < 1024:
+        raise HTTPException(status_code=404, detail=f"领料单 {safe_no} 尚未从 SAP 导出 PDF，请先点击「SAP导出查看」")
+    from urllib.parse import quote
+    fname = f"领料单_{safe_no}.pdf"
+    disp = "attachment" if int(download or 0) else "inline"
+    return FileResponse(
+        str(pdf_file),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disp}; filename="{safe_no}.pdf"; filename*=UTF-8\'\'{quote(fname)}'},
+    )
+
+
+_APPROVED_STATUS_MARKS = ("批准", "待打印PDF", "已批准", "APPROVED")
+
+
+def _approved_pick_no_map(conn, pick_nos: list[str]) -> dict[str, tuple[bool, str]]:
+    """
+    批量判断领料单号是否已通过 SAP 审批（以定期刷新的 sap_picking_records Excel 快照为准，
+    未出现在 Excel 快照中时回退检查 issue_permit.sap_approval_status）。
+    返回 {PICK_NO_UPPER: (is_approved, status_label)}。
+    """
+    uniq = list({str(x or "").strip().upper() for x in pick_nos if str(x or "").strip()})
+    if not uniq:
+        return {}
+    out: dict[str, tuple[bool, str]] = {}
+    rec_groups: dict[str, list[tuple[str, str]]] = {}
+    for idx in range(0, len(uniq), 400):
+        chunk = uniq[idx:idx + 400]
+        ph = ",".join("?" * len(chunk))
+        for r in conn.execute(
+            f"SELECT UPPER(TRIM(pick_no)) AS pno, TRIM(COALESCE(approval_status, '')) AS st, TRIM(COALESCE(posted_flag, '')) AS pf FROM sap_picking_records WHERE UPPER(TRIM(pick_no)) IN ({ph})",
+            chunk,
+        ).fetchall():
+            rec_groups.setdefault(r["pno"], []).append((r["st"], r["pf"]))
+
+    missing: list[str] = []
+    for pno in uniq:
+        rows = rec_groups.get(pno)
+        if rows:
+            statuses = [st for st, _ in rows if st]
+            all_posted = all(pf.upper() == "X" for _, pf in rows)
+            if any(st == "拒绝" or "拒" in st or "退回" in st for st in statuses):
+                out[pno] = (False, "拒绝")
+            elif all_posted or (statuses and all(st == "批准" or st.upper() == "APPROVED" for st in statuses)):
+                out[pno] = (True, "批准")
+            else:
+                out[pno] = (False, statuses[0] if statuses else "准备中")
+        else:
+            missing.append(pno)
+
+    if missing:
+        pm_groups: dict[str, list[tuple[str, str]]] = {}
+        for idx in range(0, len(missing), 400):
+            chunk = missing[idx:idx + 400]
+            ph = ",".join("?" * len(chunk))
+            for r in conn.execute(
+                f"SELECT UPPER(TRIM(sap_pick_no)) AS pno, TRIM(COALESCE(sap_approval_status, '')) AS ast, TRIM(COALESCE(status, '')) AS st FROM issue_permit WHERE UPPER(TRIM(sap_pick_no)) IN ({ph})",
+                chunk,
+            ).fetchall():
+                pm_groups.setdefault(r["pno"], []).append((r["ast"], r["st"]))
+        for pno in missing:
+            prows = pm_groups.get(pno)
+            if not prows:
+                out[pno] = (False, "等待Excel确认")
+                continue
+            asts = [a for a, _ in prows if a]
+            sts = [s.upper() for _, s in prows if s]
+            if any(a == "拒绝" or "拒" in a for a in asts):
+                out[pno] = (False, "拒绝")
+            elif any(s == "SUCCESS" for s in sts) or any(a in _APPROVED_STATUS_MARKS or a.upper() == "APPROVED" for a in asts):
+                out[pno] = (True, asts[0] if asts else "批准")
+            else:
+                out[pno] = (False, asts[0] if asts else "等待Excel确认")
+    return out
+
+
+def _is_pick_no_approved_for_pdf(conn, pick_no: str) -> tuple[bool, str]:
+    pno = str(pick_no or "").strip().upper()
+    if not pno:
+        return (False, "单号为空")
+    return _approved_pick_no_map(conn, [pno]).get(pno, (False, "等待Excel确认"))
+
+
+class FetchPdfReq(BaseModel):
+    plant: str = "3300"
+    force: bool = False
+
+
+@app.post("/api/sap-picking/fetch-pdf/{pick_no}")
+def trigger_sap_picking_pdf_fetch(
+    pick_no: str,
+    req: Optional[FetchPdfReq] = None,
+    user: dict = Depends(get_current_user),
+):
+    """一键按领料单号调起 SAP（优先通知在线独立助手，否则本机执行）查询并导出领料单 PDF（仅审批通过后允许导出）"""
+    perms = get_role_permissions(user["role"])
+    if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") and not any(m in perms for m in ("sap-picking", "unposted", "picking")):
+        raise HTTPException(status_code=403, detail="当前角色无权触发 SAP 领料单导出")
+    safe_no = _sanitize_pick_no(pick_no)
+    _check_pick_no_access(user, safe_no, perms)
+    plant = ((req.plant if req else "") or "3300").strip() or "3300"
+    force = bool(req.force) if req else False
+    if force and user["role"] not in ("ENGINEER_ADMIN", "ADMIN"):
+        raise HTTPException(status_code=403, detail="仅管理员可强制删除本地缓存并重新拉取 PDF")
+    pdf_file = (PDF_DIR / f"{safe_no}.pdf").resolve()
+    if not force and pdf_file.exists() and pdf_file.stat().st_size > 1024:
+        return {
+            "ok": True,
+            "status": "READY",
+            "pick_no": safe_no,
+            "pdf_url": f"/api/sap-picking/pdf/{safe_no}",
+            "download_url": f"/api/sap-picking/pdf/{safe_no}?download=1",
+            "message": "本地已缓存该领料单 PDF，可直接预览导出",
+        }
+
+    # 硬校验：只有 SAP 审批状态确认「批准」（以定期刷新的 SAP 领料单 Excel 快照为准）才允许触发 SAP 导出 PDF
+    with db_read() as conn:
+        approved_ok, appr_label = _is_pick_no_approved_for_pdf(conn, safe_no)
+    if not approved_ok:
+        raise HTTPException(
+            status_code=400,
+            detail=f"领料单 {safe_no} 当前审批状态为「{appr_label}」，仅审批通过（批准）并同步最新 SAP 领料单 Excel 后方可导出 PDF",
+        )
+
+    if force and pdf_file.exists():
+        try:
+            pdf_file.unlink()
+        except Exception:
+            pass
+
+    ts = now_str()
+    now_ts = time.time()
+    robot_online = _is_remote_robot_online()
+    any_engine_running = bool(_REMOTE_ROBOT_STATE.get("running") and robot_online) or bool(get_rpa_runtime_status().get("running"))
+    with _PDF_FETCH_LOCK:
+        cur = _PDF_FETCH_JOBS.get(safe_no)
+        if cur and cur.get("status") in ("QUEUED", "RUNNING"):
+            cur_upd = float(cur.get("updated_ts") or cur.get("requested_ts") or 0)
+            cur_age = now_ts - cur_upd
+            # 仅当任务确实活跃时才复用：
+            # - RUNNING：必须有引擎正在执行且未超过 3 分钟；若 8000/8010 均已空闲超过 8 秒，视为僵尸状态直接重建 QUEUED！
+            # - QUEUED：25 秒内刚入队（等待 3 秒心跳接单）或引擎正在忙其他任务时复用；否则重新入队刷新 requested_ts
+            still_alive = False
+            if cur.get("status") == "RUNNING":
+                still_alive = (any_engine_running and cur_age < 240.0) or (cur_age < 8.0)
+            elif cur.get("status") == "QUEUED":
+                still_alive = (cur_age < 25.0) or (any_engine_running and cur_age < 240.0)
+            if still_alive:
+                return {
+                    "ok": True,
+                    "status": cur["status"],
+                    "pick_no": safe_no,
+                    "message": cur.get("message") or "该领料单正在队列中等待 SAP 导出...",
+                }
+        _PDF_FETCH_JOBS[safe_no] = {
+            "pick_no": safe_no,
+            "plant": plant,
+            "status": "QUEUED",
+            "message": "已下发至 SAP 助手，正在调起 SAP 查询导出...",
+            "error": "",
+            "requested_by": user.get("real_name") or user.get("username") or "",
+            "requested_at": ts,
+            "requested_ts": now_ts,
+            "updated_at": ts,
+            "updated_ts": now_ts,
+        }
+
+    # 优先交由在线的独立 SAP 自动领料助手(8010)通过 3 秒心跳接单执行；未在线则由本机(8000)直接执行
+    if robot_online:
+        return {
+            "ok": True,
+            "status": "QUEUED",
+            "pick_no": safe_no,
+            "via": "robot",
+            "message": "已通知在线「SAP 自动领料助手」调起 SAP 导出该领料单，预计 10~25 秒完成",
+        }
+
+    def _on_local_st(st: str, msg: str = "", err: str = ""):
+        with _PDF_FETCH_LOCK:
+            job = _PDF_FETCH_JOBS.get(safe_no)
+            if job:
+                job.update({"status": st, "message": msg, "error": err, "updated_at": now_str(), "updated_ts": time.time()})
+
+    threading.Thread(
+        target=run_fetch_single_pdf_once,
+        args=(safe_no, plant, _on_local_st),
+        daemon=True,
+    ).start()
+    return {
+        "ok": True,
+        "status": "QUEUED",
+        "pick_no": safe_no,
+        "via": "local",
+        "message": "已启动本机 SAP 领料单导出，预计 10~25 秒完成",
+    }
+
+
+@app.get("/api/sap-picking/fetch-pdf/{pick_no}/status")
+def get_sap_picking_pdf_status(pick_no: str, user: dict = Depends(get_current_user)):
+    """查询指定领料单号 PDF 的导出状态"""
+    perms = get_role_permissions(user["role"])
+    if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") and not any(m in perms for m in ("sap-picking", "unposted", "picking")):
+        raise HTTPException(status_code=403, detail="当前角色无权查询 SAP 领料单 PDF 状态")
+    safe_no = _sanitize_pick_no(pick_no)
+    _check_pick_no_access(user, safe_no, perms)
+    pdf_file = (PDF_DIR / f"{safe_no}.pdf").resolve()
+    if pdf_file.exists() and pdf_file.stat().st_size > 1024:
+        with _PDF_FETCH_LOCK:
+            if safe_no in _PDF_FETCH_JOBS:
+                _PDF_FETCH_JOBS[safe_no].update({"status": "READY", "message": "导出完成，可立即查看", "error": "", "updated_at": now_str()})
+        return {
+            "ok": True,
+            "status": "READY",
+            "pick_no": safe_no,
+            "pdf_url": f"/api/sap-picking/pdf/{safe_no}",
+            "download_url": f"/api/sap-picking/pdf/{safe_no}?download=1",
+            "message": "导出完成，可立即预览或下载",
+            "error": "",
+        }
+    with _PDF_FETCH_LOCK:
+        job = dict(_PDF_FETCH_JOBS.get(safe_no) or {})
+    if not job:
+        return {"ok": True, "status": "NONE", "pick_no": safe_no, "message": "尚未导出", "error": ""}
+    return {"ok": True, **job}
+
+
+@app.post("/api/permits/{permit_no}/upload-pdf")
+async def upload_permit_pdf(permit_no: str, file: UploadFile = File(...), user: dict = Depends(get_current_user)):
+    """管理员/仓管手动补传领料单 PDF 兜底入口"""
+    if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE"):
+        raise HTTPException(status_code=403, detail="仅管理员或仓管员可上传领料单 PDF")
+    raw_bytes = _validate_pdf_bytes(await file.read())
+    ts = now_str()
+    with db_write() as conn:
+        p = conn.execute(
+            "SELECT permit_no, rpa_batch_id, sap_pick_no FROM issue_permit WHERE permit_no = ? OR rpa_batch_id = ? ORDER BY rowid ASC LIMIT 1",
+            (permit_no, permit_no),
+        ).fetchone()
+        if not p:
+            raise HTTPException(status_code=404, detail="放行单不存在")
+        bid = (p["rpa_batch_id"] or "").strip()
+        raw_tag = (p["sap_pick_no"] or bid or p["permit_no"]).strip()
+        tag = re.sub(r"[^A-Za-z0-9_.-]", "_", raw_tag).strip("._") or "permit"
+        if ".." in tag:
+            raise HTTPException(status_code=400, detail="非法文件路径")
+        PDF_DIR.mkdir(parents=True, exist_ok=True)
+        out_f = _safe_resolve_under(PDF_DIR, PDF_DIR / f"{tag}.pdf")
+        out_f.write_bytes(raw_bytes)
+        rel = f"pdfs/{tag}.pdf"
+        if bid:
+            conn.execute(
+                "UPDATE issue_permit SET sap_approval_status='批准', sap_pdf_path=?, sap_pdf_synced_at=?, updated_at=? WHERE rpa_batch_id=?",
+                (rel, ts, ts, bid),
+            )
+        else:
+            conn.execute(
+                "UPDATE issue_permit SET sap_approval_status='批准', sap_pdf_path=?, sap_pdf_synced_at=?, updated_at=? WHERE permit_no=?",
+                (rel, ts, ts, p["permit_no"]),
+            )
+    return {"ok": True, "pdf_path": rel}
+
+
+def _enrich_rpa_queue_rows(conn, limit: int = 1000) -> list[dict]:
+    """按流程单汇总 RPA 队列（1个流程单只展示1条任务，附带下挂物料数与摘要）"""
+    q_rows = [dict(r) for r in conn.execute(
+        """
+        SELECT q.*, u.sap_username, u.sap_applicant_id, u.sap_dept_code,
+               (u.sap_password_enc != '') AS has_sap_pwd
+        FROM sap_rpa_queue q
+        LEFT JOIN sys_user u ON q.user_id = u.id
+        ORDER BY q.id DESC LIMIT ?
+        """,
+        (min(max(20, limit), 5000),),
+    ).fetchall()]
+    batch_ids = list({(r.get("batch_id") or "").strip() for r in q_rows if (r.get("batch_id") or "").strip()})
+    permit_nos = list({(r.get("permit_no") or "").strip() for r in q_rows if (r.get("permit_no") or "").strip()})
+    lines_by_batch: dict[str, list[dict]] = {}
+    lines_by_permit: dict[str, list[dict]] = {}
+    for idx in range(0, len(batch_ids), 400):
+        chunk = batch_ids[idx:idx + 400]
+        ph = ",".join("?" * len(chunk))
+        for x in conn.execute(f"SELECT * FROM issue_permit WHERE rpa_batch_id IN ({ph}) ORDER BY rowid ASC", chunk).fetchall():
+            xd = dict(x)
+            lines_by_batch.setdefault(xd.get("rpa_batch_id") or "", []).append(xd)
+    for idx in range(0, len(permit_nos), 400):
+        chunk = permit_nos[idx:idx + 400]
+        ph = ",".join("?" * len(chunk))
+        for x in conn.execute(f"SELECT * FROM issue_permit WHERE permit_no IN ({ph}) ORDER BY rowid ASC", chunk).fetchall():
+            xd = dict(x)
+            lines_by_permit.setdefault(xd.get("permit_no") or "", []).append(xd)
+
+    seen_flow = set()
+    result = []
+    for r in q_rows:
+        bid = (r.get("batch_id") or "").strip()
+        fkey = bid or r["permit_no"]
+        if bid and fkey in seen_flow:
+            continue
+        seen_flow.add(fkey)
+        lines = lines_by_batch.get(bid, []) if bid else []
+        if not lines:
+            lines = lines_by_permit.get(r["permit_no"], [])
+        head = lines[0] if lines else {}
+        cnt = len(lines)
+        total_qty = round(sum(float(x.get("req_qty") or 0) for x in lines), 4) if lines else 0
+        first_code = head.get("design_code") or head.get("sap_code") or ""
+        first_name = head.get("material_name") or ""
+        r["permit_no"] = fkey
+        r["item_count"] = cnt
+        r["project_code"] = head.get("project_code", "")
+        r["design_code"] = f"{first_code} 等{cnt}项" if cnt > 1 else first_code
+        r["sap_code"] = head.get("sap_code", "")
+        r["material_name"] = f"{first_name}（共{cnt}项物料）" if cnt > 1 else first_name
+        r["req_qty"] = total_qty
+        r["order_no"] = head.get("order_no", "")
+        r["plant"] = head.get("plant", "")
+        r["storage_loc"] = head.get("storage_loc", "")
+        r["applicant_name"] = head.get("applicant_name", "")
+        r["permit_status"] = head.get("status", "")
+        r["permit_pick_no"] = next((x.get("sap_pick_no") for x in lines if x.get("sap_pick_no")), "")
+        r["sap_approval_status"] = next((x.get("sap_approval_status") for x in lines if x.get("sap_approval_status")), "")
+        r["sap_pdf_path"] = next((x.get("sap_pdf_path") for x in lines if x.get("sap_pdf_path")), "")
+        result.append(r)
+    return result
+
+
+@app.get("/api/rpa/status")
+def get_rpa_status(user: dict = Depends(require_module("rpa-monitor"))):
+    with db_read() as conn:
+        rows = _enrich_rpa_queue_rows(conn, limit=1000)
+        queued_ids = [
+            r["task_id"] for r in conn.execute(
+                "SELECT task_id FROM sap_rpa_queue WHERE status IN ('QUEUED', 'PENDING') ORDER BY id ASC"
+            ).fetchall()
+        ]
+    pos_map = {tid: idx + 1 for idx, tid in enumerate(queued_ids)}
+    summary = {"queued": 0, "running": 0, "wait_approval": 0, "approved_pdf": 0, "rejected": 0, "failed": 0}
+    for r in rows:
+        r["sap_pick_no"] = r.get("permit_pick_no") or r.get("sap_pick_no") or ""
+        r["queue_pos"] = pos_map.get(r["task_id"], 0)
+        r["has_debug_img"] = (DEBUG_DIR / f"{r['task_id']}.png").exists()
+        st = r.get("status") or ""
+        app_st = r.get("sap_approval_status") or r.get("approval_status") or ""
+        if st in ("QUEUED", "PENDING"):
+            summary["queued"] += 1
+        elif st == "RUNNING":
+            summary["running"] += 1
+        elif st == "FAILED":
+            summary["failed"] += 1
+        elif app_st == "批准" or r.get("sap_pdf_path"):
+            summary["approved_pdf"] += 1
+        elif app_st == "拒绝":
+            summary["rejected"] += 1
+        elif st in ("WAIT_APPROVAL", "SUCCESS"):
+            summary["wait_approval"] += 1
+    rt = get_rpa_runtime_status()
+    logs = get_rpa_logs(100)
+    robot_online = (time.time() - float(_REMOTE_ROBOT_STATE.get("last_heartbeat_ts") or 0)) < 20.0
+    robot_info = {
+        "online": robot_online,
+        "machine": _REMOTE_ROBOT_STATE.get("machine", ""),
+        "robot_url": _REMOTE_ROBOT_STATE.get("robot_url", "http://127.0.0.1:8010"),
+        "active_profile": _REMOTE_ROBOT_STATE.get("active_profile", ""),
+        "last_heartbeat": _REMOTE_ROBOT_STATE.get("last_heartbeat", ""),
+    }
+    if robot_online and not rt.get("running"):
+        if _REMOTE_ROBOT_STATE.get("running"):
+            rt = {
+                "running": True,
+                "current_stage": _REMOTE_ROBOT_STATE.get("current_stage", ""),
+                "current_target": _REMOTE_ROBOT_STATE.get("current_target", ""),
+                "current_step": _REMOTE_ROBOT_STATE.get("current_step", ""),
+                "step_index": _REMOTE_ROBOT_STATE.get("step_index", 0),
+                "step_total": _REMOTE_ROBOT_STATE.get("step_total", 0),
+                "last_run_at": _REMOTE_ROBOT_STATE.get("last_heartbeat", ""),
+                "last_result": _REMOTE_ROBOT_STATE.get("last_result", ""),
+            }
+        elif _REMOTE_ROBOT_STATE.get("last_result"):
+            rt["last_result"] = _REMOTE_ROBOT_STATE.get("last_result", "")
+        if _REMOTE_ROBOT_STATE.get("logs"):
+            logs = _REMOTE_ROBOT_STATE["logs"][-100:]
+    return {
+        "runtime": rt,
+        "robot": robot_info,
+        "summary": summary,
+        "logs": logs,
+        "items": rows,
+    }
+
+
+@app.get("/api/rpa/tasks/{task_id}/screenshot")
+def get_rpa_task_screenshot(task_id: str, user: dict = Depends(require_module("rpa-monitor"))):
+    safe_tid = _sanitize_task_id(task_id)
+    img_path = _safe_resolve_under(DEBUG_DIR, DEBUG_DIR / f"{safe_tid}.png")
+    if not img_path.exists():
+        raise HTTPException(status_code=404, detail="该任务暂无失败现场截图")
+    return FileResponse(str(img_path), media_type="image/png")
+
+
+@app.post("/api/rpa/tasks/retry-all-failed")
+def retry_all_failed_rpa_tasks(admin: dict = Depends(require_admin)):
+    ts = now_str()
+    retried = 0
+    with db_write() as conn:
+        rows = conn.execute(
+            "SELECT task_id, permit_no, batch_id, status, sap_pick_no FROM sap_rpa_queue WHERE status = 'FAILED' AND COALESCE(sap_pick_no, '') = ''"
+        ).fetchall()
+        for r in rows:
+            bid_r = (r["batch_id"] or "").strip()
+            blocked = conn.execute(
+                "SELECT 1 FROM issue_permit WHERE (permit_no = ? OR (? != '' AND rpa_batch_id = ?)) AND (status IN ('SUCCESS', 'RUNNING', 'CANCELLED') OR COALESCE(sap_pick_no, '') != '') LIMIT 1",
+                (r["permit_no"], bid_r, bid_r),
+            ).fetchone()
+            if blocked:
+                continue
+            conn.execute(
+                "UPDATE sap_rpa_queue SET status='QUEUED', step_msg='已重新排队等待执行', error_msg='', updated_at=? WHERE task_id=?",
+                (ts, r["task_id"]),
+            )
+            conn.execute(
+                "UPDATE issue_permit SET status='QUEUED', sap_approval_status='', sap_error_msg='', updated_at=? WHERE (permit_no=? OR (? != '' AND rpa_batch_id=?)) AND status NOT IN ('SUCCESS', 'RUNNING', 'CANCELLED') AND COALESCE(sap_pick_no, '') = ''",
+                (ts, r["permit_no"], bid_r, bid_r),
+            )
+            retried += 1
+    return {"ok": True, "count": retried}
+
+
+@app.post("/api/rpa/stop")
+def stop_rpa_now(admin: dict = Depends(require_admin)):
+    request_stop_rpa()
+    ts = now_str()
+    with _PDF_FETCH_LOCK:
+        for j in _PDF_FETCH_JOBS.values():
+            if j.get("status") in ("QUEUED", "RUNNING"):
+                j.update({"status": "FAILED", "message": "已手动停止", "error": "用户已手动中止当前 SAP 任务", "updated_at": ts})
+    return {"ok": True, "message": "已发送停止指令并取消待导出任务，当前步骤将立即中止"}
+
+
+@app.get("/api/rpa/profiles")
+def list_rpa_profiles(user: dict = Depends(require_module("rpa-monitor"))):
+    st = rpa_profiles.load_profiles_store()
+    return {"active_profile": st["active_profile"], "profiles": st["profiles"], "step_labels": rpa_profiles.STEP_LABELS}
+
+
+@app.get("/api/rpa/sap-systems")
+def list_rpa_sap_systems(user: dict = Depends(require_module("rpa-monitor"))):
+    """读取本机 SAP Logon 真实连接清单，供前端下拉选择，避免手写错系统名"""
+    from .services import sap_rpa_winauto as wa
+    try:
+        systems = wa.list_sap_logon_systems()
+    except Exception:
+        systems = []
+    return {"ok": True, "systems": systems, "default": default_sap_system()}
+
+
+class RpaProfileReq(BaseModel):
+    name: str
+    sap_system: str = ""
+    tcode: str = "ZMMD001"
+    desc: str = ""
+    activate: bool = True
+
+
+@app.post("/api/rpa/profiles")
+def save_rpa_profile(req: RpaProfileReq, admin: dict = Depends(require_admin)):
+    try:
+        sys_name = req.sap_system.strip() or default_sap_system() or "S/4生产系统"
+        st = rpa_profiles.upsert_profile(req.name, sys_name, req.tcode, req.desc, req.activate)
+        if req.activate:
+            cfg = load_config()
+            cfg["rpa_sap_system"] = sys_name
+            cfg["rpa_tcode"] = req.tcode.strip() or "ZMMD001"
+            save_config(cfg)
+        return {"ok": True, "active_profile": st["active_profile"], "profiles": st["profiles"]}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+class RpaActivateProfileReq(BaseModel):
+    name: str
+
+
+@app.post("/api/rpa/profiles/activate")
+def activate_rpa_profile(req: RpaActivateProfileReq, admin: dict = Depends(require_admin)):
+    try:
+        st = rpa_profiles.set_active_profile(req.name)
+        prof = st["profiles"][req.name]
+        cfg = load_config()
+        cfg["rpa_sap_system"] = prof.get("sap_system") or default_sap_system() or "S/4生产系统"
+        cfg["rpa_tcode"] = prof.get("tcode") or "ZMMD001"
+        save_config(cfg)
+        return {"ok": True, "active_profile": st["active_profile"], "profile": prof}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/rpa/profiles/{name}")
+def remove_rpa_profile(name: str, admin: dict = Depends(require_admin)):
+    try:
+        st = rpa_profiles.delete_profile(name)
+        return {"ok": True, "active_profile": st["active_profile"], "profiles": st["profiles"]}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/rpa/profiles/{name}/points/{step_key}")
+def clear_rpa_profile_point(name: str, step_key: str, admin: dict = Depends(require_admin)):
+    st = rpa_profiles.delete_point(step_key, name)
+    return {"ok": True, "profiles": st["profiles"]}
+
+
+# ==================== 独立 SAP 自动领料助手双向同步 API ====================
+def _verify_robot_key(x_robot_key: Optional[str] = Header(default=None)):
+    import hmac as _hmac
+    expected = _ensure_rpa_sync_key()
+    got = (x_robot_key or "").strip()
+    if not got or not _hmac.compare_digest(got, expected):
+        raise HTTPException(status_code=401, detail="SAP 助手同步密钥不匹配，请在主平台「备份与设置」核对同步密钥")
+    return True
+
+
+class RobotHeartbeatReq(BaseModel):
+    machine: str = ""
+    robot_url: str = "http://127.0.0.1:8010"
+    active_profile: str = ""
+    running: bool = False
+    current_stage: str = ""
+    current_target: str = ""
+    current_step: str = ""
+    step_index: int = 0
+    step_total: int = 0
+    last_result: str = ""
+    logs: list[dict] = []
+
+
+@app.post("/api/robot-sync/heartbeat")
+def robot_sync_heartbeat(req: RobotHeartbeatReq, _ok: bool = Depends(_verify_robot_key)):
+    ts = now_str()
+    _REMOTE_ROBOT_STATE.update({
+        "online": True,
+        "last_heartbeat": ts,
+        "last_heartbeat_ts": time.time(),
+        "machine": req.machine,
+        "robot_url": req.robot_url,
+        "active_profile": req.active_profile,
+        "running": req.running,
+        "current_stage": req.current_stage,
+        "current_target": req.current_target,
+        "current_step": req.current_step,
+        "step_index": req.step_index,
+        "step_total": req.step_total,
+        "last_result": req.last_result,
+        "logs": req.logs[-100:],
+    })
+    # 当主平台与独立助手均未在执行时，自动回收超时（>10分钟无进展且未生成SAP单号）的僵尸 RUNNING 任务
+    if not req.running and not get_rpa_runtime_status().get("running"):
+        try:
+            cutoff = (datetime.now() - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+            with db_write() as wconn:
+                stale = wconn.execute(
+                    "SELECT task_id, permit_no, batch_id FROM sap_rpa_queue WHERE status='RUNNING' AND (sap_pick_no IS NULL OR sap_pick_no='') AND updated_at != '' AND updated_at < ?",
+                    (cutoff,),
+                ).fetchall()
+                for sr in stale:
+                    msg = "上次执行异常中断（超10分钟无进展），已自动回收为失败，请点击重试"
+                    wconn.execute(
+                        "UPDATE sap_rpa_queue SET status='FAILED', step_msg=?, error_msg=?, updated_at=? WHERE task_id=?",
+                        ("异常中断，请重试", msg, ts, sr["task_id"]),
+                    )
+                    bid_val = (sr["batch_id"] or sr["permit_no"] or "")
+                    wconn.execute(
+                        "UPDATE issue_permit SET status='FAILED', sap_approval_status='失败', sap_error_msg=?, updated_at=? WHERE (permit_no=? OR rpa_batch_id=?) AND status='RUNNING'",
+                        (msg, ts, sr["permit_no"], bid_val),
+                    )
+        except Exception:
+            pass
+    with db_read() as conn:
+        q_cnt = conn.execute(
+            "SELECT COUNT(*) FROM sap_rpa_queue WHERE status IN ('QUEUED', 'PENDING') AND (task_type='CREATE_PICK' OR task_type IS NULL OR task_type='')"
+        ).fetchone()[0]
+        p_cnt = conn.execute(
+            "SELECT COUNT(DISTINCT sap_pick_no) FROM issue_permit WHERE sap_pick_no != '' AND (sap_pdf_path IS NULL OR sap_pdf_path = '') AND sap_approval_status IN ('待打印PDF', '已批准·PDF待补', '批准')"
+        ).fetchone()[0]
+    with _PDF_FETCH_LOCK:
+        # 若主平台与独立助手当前均处于空闲，自动回收卡死超过 12 秒的僵尸按需 RUNNING 任务，
+        # 防止重启助手/断连后某单号永久卡在 RUNNING 导致前端一直显示「SAP导出中...」而后台无反应
+        if not req.running and not get_rpa_runtime_status().get("running"):
+            now_hb = time.time()
+            for j in _PDF_FETCH_JOBS.values():
+                if j.get("status") == "RUNNING":
+                    upd_ts = float(j.get("updated_ts") or j.get("requested_ts") or 0)
+                    if now_hb - upd_ts > 12.0:
+                        j.update({
+                            "status": "FAILED",
+                            "message": "上次导出意外中断，请重新点击「SAP导出查看」",
+                            "error": "SAP 助手已空闲但该单未完成回传，已自动释放状态",
+                            "updated_at": ts,
+                            "updated_ts": now_hb,
+                        })
+        queued_jobs = [j for j in _PDF_FETCH_JOBS.values() if j.get("status") == "QUEUED"]
+        ondemand_cnt = len(queued_jobs)
+        ondemand_latest_ts = max((float(j.get("requested_ts") or 0) for j in queued_jobs), default=0.0)
+    cfg = load_config()
+    return {
+        "ok": True,
+        "server_time": ts,
+        "queued_create_count": q_cnt,
+        "pending_poll_count": p_cnt,
+        "ondemand_pdf_count": ondemand_cnt,
+        "ondemand_latest_ts": ondemand_latest_ts,
+        "rpa_enabled": bool(cfg.get("rpa_enabled", False)),
+        "rpa_poll_interval_min": int(cfg.get("rpa_poll_interval_min", 15)),
+        "rpa_tcode": cfg.get("rpa_tcode") or "ZMMD001",
+        "rpa_sap_system": cfg.get("rpa_sap_system") or default_sap_system(),
+    }
+
+
+@app.get("/api/robot-sync/overview")
+def robot_sync_overview(_ok: bool = Depends(_verify_robot_key)):
+    """供独立 SAP 助手拉取完整队列、统计与任务详情"""
+    with db_read() as conn:
+        rows = _enrich_rpa_queue_rows(conn, limit=1000)
+        queued_ids = [
+            r["task_id"] for r in conn.execute(
+                "SELECT task_id FROM sap_rpa_queue WHERE status IN ('QUEUED', 'PENDING') ORDER BY id ASC"
+            ).fetchall()
+        ]
+    pos_map = {tid: idx + 1 for idx, tid in enumerate(queued_ids)}
+    summary = {"queued": 0, "running": 0, "wait_approval": 0, "approved_pdf": 0, "rejected": 0, "failed": 0}
+    for r in rows:
+        r["sap_pick_no"] = r.get("permit_pick_no") or r.get("sap_pick_no") or ""
+        r["queue_pos"] = pos_map.get(r["task_id"], 0)
+        r["has_debug_img"] = (DEBUG_DIR / f"{r['task_id']}.png").exists()
+        st = r.get("status") or ""
+        app_st = r.get("sap_approval_status") or r.get("approval_status") or ""
+        if st in ("QUEUED", "PENDING"):
+            summary["queued"] += 1
+        elif st == "RUNNING":
+            summary["running"] += 1
+        elif st == "FAILED":
+            summary["failed"] += 1
+        elif app_st == "批准" or r.get("sap_pdf_path"):
+            summary["approved_pdf"] += 1
+        elif app_st == "拒绝":
+            summary["rejected"] += 1
+        elif st in ("WAIT_APPROVAL", "SUCCESS"):
+            summary["wait_approval"] += 1
+    return {"ok": True, "summary": summary, "items": rows}
+
+
+@app.get("/api/robot-sync/pending-create")
+def robot_sync_pending_create(_ok: bool = Depends(_verify_robot_key)):
+    """供独立 SAP 助手拉取待建单批次（含提料人解密后的 SAP 凭证与明细）"""
+    with db_read() as conn:
+        tasks = [dict(r) for r in conn.execute(
+            "SELECT * FROM sap_rpa_queue WHERE status IN ('QUEUED', 'PENDING') AND (task_type='CREATE_PICK' OR task_type IS NULL OR task_type='') ORDER BY id ASC"
+        ).fetchall()]
+        groups = []
+        seen = set()
+        for t in tasks:
+            bid = (t.get("batch_id") or "").strip()
+            if bid:
+                if bid in seen:
+                    continue
+                seen.add(bid)
+                groups.append({"task_id": t["task_id"], "batch_id": bid, "permit_no": t["permit_no"]})
+            else:
+                groups.append({"task_id": t["task_id"], "batch_id": "", "permit_no": t["permit_no"]})
+
+        payload = []
+        for g in groups:
+            if g["batch_id"]:
+                permits = [dict(r) for r in conn.execute(
+                    "SELECT * FROM issue_permit WHERE rpa_batch_id = ? AND status NOT IN ('CANCELLED', 'EXPIRED', 'SUCCESS', 'DRAFT') ORDER BY rowid ASC", (g["batch_id"],)
+                ).fetchall()]
+            else:
+                permits = []
+            if not permits:
+                permits = [dict(r) for r in conn.execute(
+                    "SELECT * FROM issue_permit WHERE permit_no = ? AND status NOT IN ('CANCELLED', 'EXPIRED', 'SUCCESS', 'DRAFT') ORDER BY rowid ASC", (g["permit_no"],)
+                ).fetchall()]
+            if not permits:
+                continue
+            pnos = [p["permit_no"] for p in permits]
+            u = conn.execute("SELECT * FROM sys_user WHERE id = ?", (permits[0]["applicant_id"],)).fetchone()
+            u = dict(u) if u else {}
+            payload.append({
+                "task_id": g["task_id"],
+                "flow_no": g["batch_id"] or g["permit_no"],
+                "permit_nos": pnos,
+                "permits": permits,
+                "applicant": {
+                    "real_name": u.get("real_name", ""),
+                    "dept": u.get("dept", ""),
+                    "sap_username": (u.get("sap_username") or "").strip(),
+                    "sap_password": decrypt_sap_password(u.get("sap_password_enc") or ""),
+                    "sap_dept_code": (u.get("sap_dept_code") or "").strip(),
+                    "sap_applicant_id": (u.get("sap_applicant_id") or "").strip(),
+                },
+            })
+    return {"ok": True, "batches": payload}
+
+
+@app.get("/api/robot-sync/pending-poll")
+def robot_sync_pending_poll(_ok: bool = Depends(_verify_robot_key)):
+    """供独立 SAP 助手拉取待轮询审批状态与 PDF 的领料单号及公共轮询 SAP 凭证"""
+    cfg = load_config()
+    with db_read() as conn:
+        rows = [dict(r) for r in conn.execute(
+            """
+            SELECT DISTINCT sap_pick_no, plant
+            FROM issue_permit
+            WHERE sap_pick_no != '' AND (sap_pdf_path IS NULL OR sap_pdf_path = '')
+              AND sap_approval_status NOT IN ('拒绝')
+            ORDER BY updated_at ASC
+            """
+        ).fetchall()]
+        # 本次只挑「Excel 快照已确认批准」的单去打印 PDF：
+        # 审批状态由每日 Excel 回写（approval_sync），助手进 SAP 只做打印，
+        # 不再需要逐单查询状态，大幅减少登录与 OCR 操作。
+        ready_map = {}
+        for r in conn.execute(
+            """
+            SELECT DISTINCT sap_pick_no, sap_approval_status FROM issue_permit
+            WHERE sap_pick_no != '' AND (sap_pdf_path IS NULL OR sap_pdf_path = '')
+              AND sap_approval_status IN ('待打印PDF', '已批准·PDF待补', '批准')
+            """
+        ).fetchall():
+            ready_map[r["sap_pick_no"]] = r["sap_approval_status"]
+        rows = [
+            {**r, "approved_by_excel": True, "excel_status": ready_map.get(r["sap_pick_no"], "")}
+            for r in rows if r["sap_pick_no"] in ready_map
+        ]
+        # 未单独配置公共轮询账号时，回落到任一管理员/工程师账号的 SAP 绑定
+        fallback_user, fallback_pwd = "", ""
+        if not (cfg.get("rpa_poll_sap_username") or "").strip():
+            adm = conn.execute(
+                "SELECT sap_username, sap_password_enc FROM sys_user "
+                "WHERE role IN ('ENGINEER_ADMIN','ADMIN') AND sap_username != '' AND sap_password_enc != '' LIMIT 1"
+            ).fetchone()
+            if adm:
+                fallback_user = (adm["sap_username"] or "").strip()
+                fallback_pwd = decrypt_sap_password(adm["sap_password_enc"] or "")
+    return {
+        "ok": True,
+        "poll_user": (cfg.get("rpa_poll_sap_username") or "").strip() or fallback_user,
+        "poll_password": decrypt_sap_password(cfg.get("rpa_poll_sap_password_enc") or "") or fallback_pwd,
+        "tcode": (cfg.get("rpa_tcode") or "ZMMD001").strip(),
+        "items": rows,
+    }
+
+
+class RobotReportProgressReq(BaseModel):
+    task_id: str = ""
+    permit_nos: list[str] = []
+    status: str = ""
+    step_msg: str = ""
+    sap_pick_no: str = ""
+    sap_approval_status: str = ""
+    error_msg: str = ""
+    debug_screenshot_b64: str = ""
+
+
+@app.post("/api/robot-sync/report-progress")
+def robot_sync_report_progress(req: RobotReportProgressReq, _ok: bool = Depends(_verify_robot_key)):
+    ts = now_str()
+    if req.debug_screenshot_b64 and req.task_id:
+        try:
+            import base64
+            safe_tid = _sanitize_task_id(req.task_id)
+            DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+            img_out = _safe_resolve_under(DEBUG_DIR, DEBUG_DIR / f"{safe_tid}.png")
+            img_out.write_bytes(base64.b64decode(req.debug_screenshot_b64))
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+    with db_write() as conn:
+        for pno in req.permit_nos:
+            fields, vals = ["updated_at=?"], [ts]
+            if req.sap_pick_no:
+                fields.extend(["sap_pick_no=?", "sap_doc_no=?"])
+                vals.extend([req.sap_pick_no, req.sap_pick_no])
+            if req.sap_approval_status:
+                fields.append("sap_approval_status=?")
+                vals.append(req.sap_approval_status)
+            if req.error_msg:
+                fields.append("sap_error_msg=?")
+                vals.append(req.error_msg[:500])
+            elif req.status in ("RUNNING", "WAIT_APPROVAL"):
+                fields.append("sap_error_msg=''")
+            if req.status == "RUNNING":
+                fields.append("status='RUNNING'")
+            elif req.status == "WAIT_APPROVAL":
+                fields.append("status='QUEUED'")
+            elif req.status == "FAILED":
+                # 助手回传失败时，放行单必须同步落为失败态，
+                # 否则会永远停留在 RUNNING，界面显示"执行中"且无法重试
+                fields.append("status='FAILED'")
+            elif req.status == "CANCELLED":
+                fields.append("status='CANCELLED'")
+            vals.append(pno)
+            conn.execute(f"UPDATE issue_permit SET {', '.join(fields)} WHERE permit_no=?", vals)
+        if req.task_id:
+            q_fields, q_vals = ["updated_at=?"], [ts]
+            if req.status:
+                q_fields.append("status=?")
+                q_vals.append(req.status)
+            if req.step_msg:
+                q_fields.append("step_msg=?")
+                q_vals.append(req.step_msg[:300])
+            if req.sap_pick_no:
+                q_fields.extend(["sap_pick_no=?", "sap_doc_no=?"])
+                q_vals.extend([req.sap_pick_no, req.sap_pick_no])
+            if req.sap_approval_status:
+                q_fields.append("approval_status=?")
+                q_vals.append(req.sap_approval_status)
+            if req.error_msg:
+                q_fields.append("error_msg=?")
+                q_vals.append(req.error_msg[:500])
+            if req.status == "FAILED":
+                q_fields.append("retry_count=retry_count+1")
+            if req.permit_nos:
+                ph = ",".join("?" for _ in req.permit_nos)
+                conn.execute(
+                    f"UPDATE sap_rpa_queue SET {', '.join(q_fields)} WHERE task_id=? OR permit_no IN ({ph})",
+                    q_vals + [req.task_id] + list(req.permit_nos),
+                )
+            else:
+                q_vals.append(req.task_id)
+                conn.execute(f"UPDATE sap_rpa_queue SET {', '.join(q_fields)} WHERE task_id=?", q_vals)
+    return {"ok": True}
+
+
+@app.post("/api/robot-sync/report-approval")
+async def robot_sync_report_approval(
+    sap_pick_no: str = Form(...),
+    approval_status: str = Form(...),
+    file: Optional[UploadFile] = File(default=None),
+    _ok: bool = Depends(_verify_robot_key),
+):
+    ts = now_str()
+    rel_pdf = ""
+    safe_pick = _sanitize_pick_no(sap_pick_no)
+    if file is not None:
+        raw_bytes = _validate_pdf_bytes(await file.read())
+        PDF_DIR.mkdir(parents=True, exist_ok=True)
+        out_f = _safe_resolve_under(PDF_DIR, PDF_DIR / f"{safe_pick}.pdf")
+        out_f.write_bytes(raw_bytes)
+        rel_pdf = f"pdfs/{safe_pick}.pdf"
+    with db_write() as conn:
+        if rel_pdf:
+            conn.execute(
+                "UPDATE issue_permit SET sap_approval_status=?, sap_pdf_path=?, sap_pdf_synced_at=?, sap_error_msg='', updated_at=? WHERE sap_pick_no=?",
+                (approval_status, rel_pdf, ts, ts, sap_pick_no),
+            )
+            conn.execute(
+                "UPDATE sap_rpa_queue SET status='SUCCESS', approval_status=?, pdf_path=?, step_msg='审批已批准，PDF 已回传 PMCS', finished_at=?, updated_at=? WHERE sap_pick_no=?",
+                (approval_status, rel_pdf, ts, ts, sap_pick_no),
+            )
+        else:
+            conn.execute(
+                "UPDATE issue_permit SET sap_approval_status=?, updated_at=? WHERE sap_pick_no=?",
+                (approval_status, ts, sap_pick_no),
+            )
+            conn.execute(
+                "UPDATE sap_rpa_queue SET approval_status=?, step_msg=?, updated_at=? WHERE sap_pick_no=?",
+                (approval_status, f"SAP 当前审批状态：{approval_status}", ts, sap_pick_no),
+            )
+    if rel_pdf:
+        with _PDF_FETCH_LOCK:
+            key = sap_pick_no.strip().upper()
+            if key in _PDF_FETCH_JOBS:
+                _PDF_FETCH_JOBS[key].update({"status": "READY", "message": "已从 SAP 导出并回传 PMCS", "error": "", "updated_at": ts})
+    return {"ok": True, "pdf_path": rel_pdf}
+
+
+@app.get("/api/robot-sync/pending-ondemand-pdf")
+def robot_sync_pending_ondemand_pdf(_ok: bool = Depends(_verify_robot_key)):
+    """供独立 SAP 助手拉取用户点击「SAP导出查看」触发的按需历史领料单 PDF 任务"""
+    cfg = load_config()
+    poll_u, poll_p = _get_poll_sap_credentials(cfg)
+    with _PDF_FETCH_LOCK:
+        items = [
+            {"sap_pick_no": j["pick_no"], "plant": j.get("plant") or "3300"}
+            for j in _PDF_FETCH_JOBS.values()
+            if j.get("status") == "QUEUED"
+        ]
+    return {
+        "ok": True,
+        "poll_user": poll_u,
+        "poll_password": poll_p,
+        "tcode": (cfg.get("rpa_tcode") or "ZMMD001").strip(),
+        "items": items,
+    }
+
+
+class RobotOndemandReportReq(BaseModel):
+    sap_pick_no: str
+    status: str = "RUNNING"
+    message: str = ""
+    error: str = ""
+
+
+@app.post("/api/robot-sync/report-ondemand-pdf")
+def robot_sync_report_ondemand_pdf(req: RobotOndemandReportReq, _ok: bool = Depends(_verify_robot_key)):
+    """独立 SAP 助手回传按需历史领料单导出进度/结果"""
+    key = (req.sap_pick_no or "").strip().upper()
+    ts = now_str()
+    with _PDF_FETCH_LOCK:
+        job = _PDF_FETCH_JOBS.get(key)
+        if not job:
+            job = {"pick_no": key, "plant": "3300", "requested_at": ts}
+            _PDF_FETCH_JOBS[key] = job
+        job.update({
+            "status": req.status or job.get("status") or "RUNNING",
+            "message": req.message or job.get("message") or "",
+            "error": req.error or "",
+            "updated_at": ts,
+            "updated_ts": time.time(),
+        })
+    return {"ok": True}
+
+
+@app.post("/api/robot-sync/cancel-ondemand-pdf")
+def robot_sync_cancel_ondemand_pdf(_ok: bool = Depends(_verify_robot_key)):
+    """紧急停止时立即清空所有排队/执行中的按需导出任务，彻底防止心跳死循环重拉 SAP"""
+    ts = now_str()
+    canceled = 0
+    with _PDF_FETCH_LOCK:
+        for j in _PDF_FETCH_JOBS.values():
+            if j.get("status") in ("QUEUED", "RUNNING"):
+                j.update({
+                    "status": "FAILED",
+                    "message": "已紧急停止",
+                    "error": "用户已紧急停止 SAP 助手任务",
+                    "updated_at": ts,
+                })
+                canceled += 1
+    return {"ok": True, "canceled": canceled}
+
+
+@app.post("/api/robot-sync/retry-task/{task_id}")
+def robot_sync_retry_task(task_id: str, _ok: bool = Depends(_verify_robot_key)):
+    ts = now_str()
+    with db_write() as conn:
+        if task_id == "__ALL_FAILED__":
+            rows = conn.execute(
+                "SELECT task_id, permit_no, batch_id, status, sap_pick_no FROM sap_rpa_queue WHERE status='FAILED' AND COALESCE(sap_pick_no, '') = ''"
+            ).fetchall()
+            retried = 0
+            for r in rows:
+                bid_r = (r["batch_id"] or "").strip()
+                blocked = conn.execute(
+                    "SELECT 1 FROM issue_permit WHERE (permit_no = ? OR (? != '' AND rpa_batch_id = ?)) AND (status IN ('SUCCESS', 'RUNNING', 'CANCELLED') OR COALESCE(sap_pick_no, '') != '') LIMIT 1",
+                    (r["permit_no"], bid_r, bid_r),
+                ).fetchone()
+                if blocked:
+                    continue
+                conn.execute("UPDATE sap_rpa_queue SET status='QUEUED', step_msg='已由独立助手重新排队', error_msg='', updated_at=? WHERE task_id=?", (ts, r["task_id"]))
+                conn.execute("UPDATE issue_permit SET status='QUEUED', sap_approval_status='', sap_error_msg='', updated_at=? WHERE (permit_no=? OR (? != '' AND rpa_batch_id=?)) AND status NOT IN ('SUCCESS', 'RUNNING', 'CANCELLED') AND COALESCE(sap_pick_no, '') = ''", (ts, r["permit_no"], bid_r, bid_r))
+                retried += 1
+            return {"ok": True, "count": retried}
+        row = conn.execute("SELECT task_id, permit_no, batch_id, status, sap_pick_no FROM sap_rpa_queue WHERE task_id=?", (task_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        bid = (row["batch_id"] or "").strip()
+        if bid:
+            brows = conn.execute("SELECT task_id, permit_no, status, sap_pick_no FROM sap_rpa_queue WHERE batch_id=?", (bid,)).fetchall()
+        else:
+            brows = [row]
+        _check_rpa_task_retryable(conn, brows, bid)
+        for r in brows:
+            conn.execute("UPDATE sap_rpa_queue SET status='QUEUED', step_msg='已由独立助手重新排队', error_msg='', updated_at=? WHERE task_id=?", (ts, r["task_id"]))
+            conn.execute("UPDATE issue_permit SET status='QUEUED', sap_approval_status='', sap_error_msg='', updated_at=? WHERE permit_no=? OR rpa_batch_id=?", (ts, r["permit_no"], bid or r["permit_no"]))
+    return {"ok": True, "count": len(brows)}
+
+
+@app.post("/api/rpa/trigger-create")
+def trigger_rpa_create(admin: dict = Depends(require_admin)):
+    """后台异步触发阶段一：执行队列中待创建的 SAP 领料单"""
+    if get_rpa_runtime_status().get("running"):
+        return {"ok": False, "message": "SAP RPA 引擎正在执行中，请稍候"}
+    threading.Thread(target=run_pending_create_queue_once, daemon=True).start()
+    return {"ok": True, "message": "已启动阶段一：自动注销切号登录 SAP 创建领料单并提交审批"}
+
+
+@app.post("/api/rpa/trigger-poll-pdf")
+def trigger_rpa_poll_pdf(admin: dict = Depends(require_admin)):
+    """后台异步触发阶段二：使用管理员/公共 SAP 账号批量轮询审批状态并拉取已批准 PDF"""
+    if get_rpa_runtime_status().get("running"):
+        return {"ok": False, "message": "SAP RPA 引擎正在执行中，请稍候"}
+    threading.Thread(target=run_poll_pdf_once, daemon=True).start()
+    return {"ok": True, "message": "已启动阶段二：批量核实 SAP 审批状态并拉取已批准领料单 PDF"}
+
+
+@app.post("/api/rpa/tasks/{task_id}/retry")
+def retry_rpa_task(task_id: str, admin: dict = Depends(require_admin)):
+    ts = now_str()
+    with db_write() as conn:
+        row = conn.execute("SELECT task_id, permit_no, batch_id, status, sap_pick_no FROM sap_rpa_queue WHERE task_id = ?", (task_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="RPA 任务不存在")
+        bid = (row["batch_id"] or "").strip()
+        if bid:
+            brows = conn.execute("SELECT task_id, permit_no, status, sap_pick_no FROM sap_rpa_queue WHERE batch_id=?", (bid,)).fetchall()
+        else:
+            brows = [row]
+        _check_rpa_task_retryable(conn, brows, bid)
+        for r in brows:
+            conn.execute("UPDATE sap_rpa_queue SET status='QUEUED', step_msg='已重新排队等待执行', error_msg='', updated_at=? WHERE task_id=?", (ts, r["task_id"]))
+            conn.execute("UPDATE issue_permit SET status='QUEUED', sap_approval_status='', sap_error_msg='', updated_at=? WHERE permit_no=? OR rpa_batch_id=?", (ts, r["permit_no"], bid or r["permit_no"]))
+    return {"ok": True, "count": len(brows)}
+
+
+class ConfirmIssuedReq(BaseModel):
+    sap_doc_no: str = ""
+
+
+@app.post("/api/permits/batch/{batch_id}/confirm-issued")
+def confirm_batch_permits_issued(
+    batch_id: str,
+    req: ConfirmIssuedReq,
+    user: dict = Depends(get_current_user),
+):
+    """整单确认过账核销（将同一流程单下所有未终态放行子单一次性核销并核减项目预留）"""
+    if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE"):
+        raise HTTPException(status_code=403, detail="仅物料管理员或仓管员可执行过账核销")
+    ts = now_str()
+    doc_no = (req.sap_doc_no or "").strip()
+    updated = 0
+    with db_write() as conn:
+        rows = conn.execute(
+            "SELECT * FROM issue_permit WHERE rpa_batch_id=? AND status NOT IN ('DRAFT', 'SUCCESS', 'CANCELLED', 'EXPIRED')",
+            (batch_id,),
+        ).fetchall()
+        if not rows:
+            raise HTTPException(status_code=400, detail="该流程单下无可核销的待执行明细（待手动执行草稿请先执行 SAP 领料）")
+        for p in rows:
+            final_doc = doc_no or (p["sap_pick_no"] or p["sap_doc_no"] or "MANUAL_OK")
+            conn.execute(
+                "UPDATE issue_permit SET status='SUCCESS', sap_doc_no=?, updated_at=? WHERE permit_no=?",
+                (final_doc, ts, p["permit_no"]),
+            )
+            conn.execute(
+                "UPDATE issue_audit_trail SET exec_status='SUCCESS', sap_doc_no=? WHERE permit_no IN (?, ?) AND sap_code=? AND storage_loc=? AND exec_status NOT IN ('SUCCESS', 'CANCELLED')",
+                (final_doc, p["permit_no"], batch_id, p["sap_code"], p["storage_loc"]),
+            )
+            conn.execute(
+                "UPDATE sap_rpa_queue SET status='SUCCESS', sap_doc_no=?, finished_at=?, updated_at=? WHERE permit_no=? OR batch_id=?",
+                (final_doc, ts, ts, p["permit_no"], batch_id),
+            )
+            resv = conn.execute(
+                "SELECT * FROM project_reservation WHERE project_code=? AND sap_code=? AND storage_loc=?",
+                (p["project_code"], p["sap_code"], p["storage_loc"]),
+            ).fetchone()
+            if resv and float(resv["remaining_qty"]) > 0:
+                deduct = min(float(resv["remaining_qty"]), float(p["req_qty"]))
+                new_cons = round(float(resv["consumed_qty"]) + deduct, 4)
+                new_rem = max(0.0, round(float(resv["target_qty"]) - new_cons, 4))
+                new_arr = max(0.0, round(float(resv["arrived_locked_qty"] or 0) - deduct, 4))
+                new_arr = min(new_arr, new_rem)
+                conn.execute(
+                    "UPDATE project_reservation SET consumed_qty=?, remaining_qty=?, arrived_locked_qty=?, updated_by=?, updated_at=? WHERE id=?",
+                    (new_cons, new_rem, new_arr, user["real_name"], ts, resv["id"]),
+                )
+                conn.execute(
+                    "INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (p["project_code"], p["sap_code"], p["storage_loc"], "领料核减", float(resv["remaining_qty"]), new_rem, f"流程单整单核销:{batch_id}/{p['permit_no']}", user["real_name"], ts),
+                )
+            updated += 1
+    return {"ok": True, "count": updated}
+
+
+@app.post("/api/permits/batch/{batch_id}/cancel")
+def cancel_batch_permits(
+    batch_id: str,
+    user: dict = Depends(get_current_user),
+):
+    """整单取消流程单（释放该流程单下所有未核销子单的冻结配额）"""
+    ts = now_str()
+    cancelled = 0
+    is_designer = str(user.get("role") or "").upper() == "DESIGNER"
+    with db_write() as conn:
+        if is_designer:
+            any_rows = conn.execute(
+                "SELECT applicant_id FROM issue_permit WHERE rpa_batch_id=?",
+                (batch_id,),
+            ).fetchall()
+            if any_rows and any(int(p["applicant_id"] or 0) != int(user["id"]) for p in any_rows):
+                raise HTTPException(status_code=403, detail="仅可查看或操作本人提交的领料单")
+        rows = conn.execute(
+            "SELECT * FROM issue_permit WHERE rpa_batch_id=? AND status NOT IN ('SUCCESS', 'CANCELLED', 'EXPIRED')",
+            (batch_id,),
+        ).fetchall()
+        if not rows:
+            raise HTTPException(status_code=400, detail="该流程单下无可取消的明细")
+        if user["role"] not in ("ENGINEER_ADMIN", "ADMIN") and any(int(p["applicant_id"] or 0) != int(user["id"]) for p in rows):
+            detail_msg = "仅可查看或操作本人提交的领料单" if is_designer else "仅管理员或申请人本人可取消该流程单"
+            raise HTTPException(status_code=403, detail=detail_msg)
+        if any((p["sap_pick_no"] or "").strip() for p in rows):
+            raise HTTPException(status_code=400, detail="该流程单已在 SAP 生成真实领料单号，禁止直接取消，请先在 SAP 侧删除/冲销后再处理")
+        running_q = conn.execute(
+            "SELECT 1 FROM sap_rpa_queue WHERE (batch_id=? OR permit_no=?) AND status='RUNNING' LIMIT 1",
+            (batch_id, batch_id),
+        ).fetchone()
+        if running_q or any((p["status"] or "") == "RUNNING" for p in rows):
+            raise HTTPException(status_code=400, detail="该流程单正在由 SAP 助手执行中，请先停止或等待本次执行结束后再取消")
+        for p in rows:
+            conn.execute(
+                "UPDATE issue_permit SET status='CANCELLED', updated_at=? WHERE permit_no=?",
+                (ts, p["permit_no"]),
+            )
+            conn.execute(
+                "UPDATE issue_audit_trail SET exec_status='CANCELLED' WHERE permit_no IN (?, ?) AND sap_code=? AND storage_loc=? AND exec_status NOT IN ('SUCCESS', 'CANCELLED')",
+                (p["permit_no"], batch_id, p["sap_code"], p["storage_loc"]),
+            )
+            conn.execute(
+                "UPDATE sap_rpa_queue SET status='CANCELLED', finished_at=?, updated_at=? WHERE permit_no=? OR batch_id=?",
+                (ts, ts, p["permit_no"], batch_id),
+            )
+            cancelled += 1
+    return {"ok": True, "count": cancelled}
+
+
+@app.post("/api/permits/{permit_no}/confirm-issued")
+def confirm_permit_issued(permit_no: str, req: ConfirmIssuedReq, user: dict = Depends(get_current_user)):
+    """Phase 1 手动确认过账/核销（仅管理员或仓管角色可执行；终态单据禁止核销）"""
+    if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE"):
+        raise HTTPException(status_code=403, detail="仅物料管理员或仓管员可执行过账核销")
+    ts = now_str()
+    with db_write() as conn:
+        p = conn.execute("SELECT * FROM issue_permit WHERE permit_no = ?", (permit_no,)).fetchone()
+        if not p:
+            raise HTTPException(status_code=404, detail="放行单不存在")
+        if p["status"] == "SUCCESS":
+            return {"ok": True, "message": "该单已核销"}
+        if p["status"] in ("DRAFT", "CANCELLED", "EXPIRED"):
+            raise HTTPException(status_code=400, detail="待手动执行草稿、已取消或已过期的单据无法核销")
+        doc_no = req.sap_doc_no.strip() or "MANUAL_OK"
+        bid = (p["rpa_batch_id"] or "").strip()
+        conn.execute(
+            "UPDATE issue_permit SET status='SUCCESS', sap_doc_no=?, updated_at=? WHERE permit_no=?",
+            (doc_no, ts, permit_no),
+        )
+        cur_a = conn.execute(
+            "UPDATE issue_audit_trail SET exec_status='SUCCESS', sap_doc_no=? WHERE permit_no=?",
+            (doc_no, permit_no),
+        )
+        if cur_a.rowcount == 0 and bid:
+            audit_row = conn.execute(
+                "SELECT id FROM issue_audit_trail WHERE permit_no=? AND sap_code=? AND storage_loc=? AND ABS(req_qty - ?) < 1e-6 AND exec_status NOT IN ('SUCCESS', 'CANCELLED', 'EXPIRED') ORDER BY id ASC LIMIT 1",
+                (bid, p["sap_code"], p["storage_loc"], float(p["req_qty"])),
+            ).fetchone()
+            if audit_row:
+                conn.execute(
+                    "UPDATE issue_audit_trail SET exec_status='SUCCESS', sap_doc_no=? WHERE id=?",
+                    (doc_no, audit_row["id"]),
+                )
+        conn.execute(
+            "UPDATE sap_rpa_queue SET status='SUCCESS', sap_doc_no=?, finished_at=?, updated_at=? WHERE permit_no=?",
+            (doc_no, ts, ts, permit_no),
+        )
+        if bid:
+            rem_cnt = conn.execute(
+                "SELECT COUNT(*) FROM issue_permit WHERE rpa_batch_id=? AND status NOT IN ('SUCCESS', 'CANCELLED', 'EXPIRED')",
+                (bid,),
+            ).fetchone()[0]
+            if rem_cnt == 0:
+                conn.execute(
+                    "UPDATE sap_rpa_queue SET status='SUCCESS', sap_doc_no=?, finished_at=?, updated_at=? WHERE (batch_id=? OR permit_no=?) AND status NOT IN ('SUCCESS', 'CANCELLED')",
+                    (doc_no, ts, ts, bid, bid),
+                )
+        # 若该领料归属受保护项目，实时核减该项目预留数
+        resv = conn.execute(
+            "SELECT * FROM project_reservation WHERE project_code=? AND sap_code=? AND storage_loc=?",
+            (p["project_code"], p["sap_code"], p["storage_loc"]),
+        ).fetchone()
+        if resv and float(resv["remaining_qty"]) > 0:
+            deduct = min(float(resv["remaining_qty"]), float(p["req_qty"]))
+            new_cons = round(float(resv["consumed_qty"]) + deduct, 4)
+            new_rem = max(0.0, round(float(resv["target_qty"]) - new_cons, 4))
+            new_arr = max(0.0, round(float(resv["arrived_locked_qty"] or 0) - deduct, 4))
+            new_arr = min(new_arr, new_rem)
+            conn.execute(
+                "UPDATE project_reservation SET consumed_qty=?, remaining_qty=?, arrived_locked_qty=?, updated_by=?, updated_at=? WHERE id=?",
+                (new_cons, new_rem, new_arr, user["real_name"], ts, resv["id"]),
+            )
+            conn.execute(
+                "INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (p["project_code"], p["sap_code"], p["storage_loc"], "领料核减", float(resv["remaining_qty"]), new_rem, f"放行单核销:{permit_no}", user["real_name"], ts),
+            )
+    return {"ok": True}
+
+
+@app.post("/api/permits/{permit_no}/cancel")
+def cancel_permit(permit_no: str, user: dict = Depends(get_current_user)):
+    ts = now_str()
+    with db_write() as conn:
+        p = conn.execute("SELECT * FROM issue_permit WHERE permit_no = ?", (permit_no,)).fetchone()
+        if not p:
+            raise HTTPException(status_code=404, detail="放行单不存在")
+        if user["role"] not in ("ENGINEER_ADMIN", "ADMIN") and int(p["applicant_id"] or 0) != int(user["id"]):
+            detail_msg = "仅可查看或操作本人提交的领料单" if str(user.get("role") or "").upper() == "DESIGNER" else "仅管理员或申请人本人可取消该放行单"
+            raise HTTPException(status_code=403, detail=detail_msg)
+        if p["status"] in ("SUCCESS", "CANCELLED", "EXPIRED"):
+            raise HTTPException(status_code=400, detail=f"当前状态({p['status']})为终态，无法取消")
+        bid = (p["rpa_batch_id"] or "").strip()
+        has_batch_pick = (
+            conn.execute(
+                "SELECT 1 FROM issue_permit WHERE rpa_batch_id=? AND COALESCE(sap_pick_no, '') != '' LIMIT 1",
+                (bid,),
+            ).fetchone()
+            if bid
+            else None
+        )
+        if (p["sap_pick_no"] or "").strip() or has_batch_pick:
+            raise HTTPException(status_code=400, detail="该单据或同批次已在 SAP 生成真实领料单号，禁止直接取消，请先在 SAP 侧处理")
+        running_q = conn.execute(
+            "SELECT 1 FROM sap_rpa_queue WHERE (permit_no=? OR (? != '' AND batch_id=?)) AND status='RUNNING' LIMIT 1",
+            (permit_no, bid, bid),
+        ).fetchone()
+        if running_q or p["status"] == "RUNNING":
+            raise HTTPException(status_code=400, detail="该单据正在由 SAP 助手执行中，暂不可取消")
+        conn.execute("UPDATE issue_permit SET status='CANCELLED', updated_at=? WHERE permit_no=?", (ts, permit_no))
+        cur_a = conn.execute("UPDATE issue_audit_trail SET exec_status='CANCELLED' WHERE permit_no=?", (permit_no,))
+        if cur_a.rowcount == 0 and bid:
+            audit_row = conn.execute(
+                "SELECT id FROM issue_audit_trail WHERE permit_no=? AND sap_code=? AND storage_loc=? AND ABS(req_qty - ?) < 1e-6 AND exec_status NOT IN ('SUCCESS', 'CANCELLED', 'EXPIRED') ORDER BY id ASC LIMIT 1",
+                (bid, p["sap_code"], p["storage_loc"], float(p["req_qty"])),
+            ).fetchone()
+            if audit_row:
+                conn.execute("UPDATE issue_audit_trail SET exec_status='CANCELLED' WHERE id=?", (audit_row["id"],))
+        conn.execute(
+            "UPDATE sap_rpa_queue SET status='CANCELLED', finished_at=?, updated_at=? WHERE permit_no=?",
+            (ts, ts, permit_no),
+        )
+        if bid:
+            rem_cnt = conn.execute(
+                "SELECT COUNT(*) FROM issue_permit WHERE rpa_batch_id=? AND status NOT IN ('SUCCESS', 'CANCELLED', 'EXPIRED')",
+                (bid,),
+            ).fetchone()[0]
+            if rem_cnt == 0:
+                has_succ = conn.execute(
+                    "SELECT 1 FROM issue_permit WHERE rpa_batch_id=? AND status='SUCCESS' LIMIT 1",
+                    (bid,),
+                ).fetchone()
+                final_q_status = "SUCCESS" if has_succ else "CANCELLED"
+                conn.execute(
+                    "UPDATE sap_rpa_queue SET status=?, finished_at=?, updated_at=? WHERE (batch_id=? OR permit_no=?) AND status NOT IN ('SUCCESS', 'CANCELLED')",
+                    (final_q_status, ts, ts, bid, bid),
+                )
+    return {"ok": True}
+
+
+# ==================== Borrow Requests (跨项目特批借调) ====================
+class BorrowApplyReq(BaseModel):
+    from_project: str
+    to_project: str
+    sap_code: str = ""
+    code: str = ""
+    storage_loc: str = "1001"
+    req_qty: float
+    reason: str = ""
+    replenish_po_no: str = ""
+
+
+@app.post("/api/borrows/apply")
+def apply_borrow(req: BorrowApplyReq, user: dict = Depends(get_current_user)):
+    role = str(user.get("role") or "").upper()
+    perms = get_role_permissions(role)
+    if not (role in ("ENGINEER_ADMIN", "ADMIN") or "borrows" in perms or ("picking" in perms and role != "WAREHOUSE")):
+        raise HTTPException(status_code=403, detail="当前角色无权发起跨项目借调申请")
+    _ensure_finite_qty(req.req_qty)
+    if req.req_qty <= 0:
+        raise HTTPException(status_code=400, detail="借调数量必须大于 0")
+    from_p = req.from_project.strip()
+    to_p = req.to_project.strip()
+    if not from_p or not to_p:
+        raise HTTPException(status_code=400, detail="借出项目和借入项目不能为空")
+    if from_p.upper() == to_p.upper():
+        raise HTTPException(status_code=400, detail="借出项目与借入项目不能相同")
+    sl = (req.storage_loc or "").strip()
+    if not sl or sl.upper() == "ALL":
+        raise HTTPException(status_code=400, detail="跨项目借调必须指定具体库位（不能选择全部库位 ALL）")
+    raw_code = (req.sap_code or req.code or "").strip()
+    if not raw_code:
+        raise HTTPException(status_code=400, detail="物料编码不能为空")
+    ts = now_str()
+    with db_write() as conn:
+        m = conn.execute(
+            "SELECT sap_code, design_code, material_name FROM mdm_material_map WHERE sap_code = ? OR design_code = ? OR mdm_code = ? LIMIT 1",
+            (raw_code, raw_code, raw_code),
+        ).fetchone()
+        resolved_sap = m["sap_code"] if m else raw_code
+        from_resv = conn.execute(
+            "SELECT remaining_qty FROM project_reservation WHERE UPPER(project_code) = UPPER(?) AND sap_code = ? AND storage_loc = ? AND remaining_qty > 0",
+            (from_p, resolved_sap, sl),
+        ).fetchone()
+        if not from_resv or float(from_resv["remaining_qty"] or 0) <= 0:
+            raise HTTPException(status_code=400, detail=f"借出项目 {from_p} 在库位 {sl} 没有该物料的有效剩余预留，无法发起借调")
+        conn.execute(
+            """
+            INSERT INTO borrow_request (
+                from_project, to_project, sap_code, design_code, material_name, storage_loc,
+                req_qty, applicant_id, applicant_name, reason, replenish_po_no, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
+            """,
+            (
+                from_p, to_p, resolved_sap,
+                m["design_code"] if m else "", m["material_name"] if m else "",
+                sl, req.req_qty, user["id"], user["real_name"], req.reason, req.replenish_po_no, ts, ts,
+            ),
+        )
+    return {"ok": True, "sap_code": resolved_sap}
+
+
+@app.get("/api/borrows")
+def list_borrows(status: str = "", user: dict = Depends(require_module("borrows"))):
+    with db_read() as conn:
+        sql = "SELECT * FROM borrow_request WHERE 1=1"
+        params = []
+        if status and status != "ALL":
+            sql += " AND status = ?"
+            params.append(status)
+        sql += " ORDER BY id DESC LIMIT 5000"
+        rows = conn.execute(sql, params).fetchall()
+    return {"items": [dict(r) for r in rows]}
+
+
+class BorrowReviewReq(BaseModel):
+    action: str  # APPROVE / REJECT
+    approve_note: str = ""
+    replenish_po_no: str = ""
+
+
+@app.post("/api/borrows/{bid}/review")
+def review_borrow(bid: int, req: BorrowReviewReq, admin: dict = Depends(require_admin)):
+    ts = now_str()
+    with db_write() as conn:
+        b = conn.execute("SELECT * FROM borrow_request WHERE id = ?", (bid,)).fetchone()
+        if not b or b["status"] != "PENDING":
+            raise HTTPException(status_code=400, detail="借调单不存在或已处理")
+        action = (req.action or "").strip().upper()
+        if action not in ("APPROVE", "REJECT"):
+            raise HTTPException(status_code=400, detail="非法审批动作，仅支持 APPROVE 或 REJECT")
+        if action == "REJECT":
+            conn.execute(
+                "UPDATE borrow_request SET status='REJECTED', approver_name=?, approve_note=?, updated_at=? WHERE id=?",
+                (admin["real_name"], req.approve_note, ts, bid),
+            )
+            return {"ok": True, "status": "REJECTED"}
+
+        # APPROVE: 原子划转 —— 从 from_project 扣减预留及到货归属，并同步划拨写入 to_project（防第三项目抢占）
+        resv = conn.execute(
+            "SELECT * FROM project_reservation WHERE UPPER(project_code)=UPPER(?) AND sap_code=? AND storage_loc=?",
+            (b["from_project"], b["sap_code"], b["storage_loc"]),
+        ).fetchone()
+        if not resv or float(resv["remaining_qty"] or 0) <= 0:
+            raise HTTPException(status_code=400, detail=f"借出方项目 {b['from_project']} 当前已无可划转的剩余预留")
+
+        before_q = float(resv["remaining_qty"])
+        req_q = float(b["req_qty"] or 0)
+        if before_q + 1e-6 < req_q:
+            raise HTTPException(status_code=400, detail=f"借出方项目 {b['from_project']} 当前剩余预留仅 {before_q}，不足申请借调数量 {req_q}，请驳回或调整预留后重试")
+        transfer = round(req_q, 4)
+        from_arr = float(resv["arrived_locked_qty"] or 0)
+        arr_transfer = round(min(from_arr, transfer), 4)
+
+        new_from_target = max(0.0, round(float(resv["target_qty"]) - transfer, 4))
+        new_from_rem = max(0.0, round(before_q - transfer, 4))
+        new_from_arr = max(0.0, round(from_arr - arr_transfer, 4))
+        conn.execute(
+            "UPDATE project_reservation SET target_qty=?, remaining_qty=?, arrived_locked_qty=?, updated_by=?, updated_at=? WHERE id=?",
+            (new_from_target, new_from_rem, new_from_arr, admin["real_name"], ts, resv["id"]),
+        )
+        conn.execute(
+            "INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (b["from_project"], b["sap_code"], b["storage_loc"], "特批借出", before_q, new_from_rem, f"借调给{b['to_project']}({req.approve_note})", admin["real_name"], ts),
+        )
+
+        # 同步划拨给借入方 to_project（连同到货归属一并划转，审批通过即刻可领）
+        to_resv = conn.execute(
+            "SELECT * FROM project_reservation WHERE UPPER(project_code)=UPPER(?) AND sap_code=? AND storage_loc=?",
+            (b["to_project"], b["sap_code"], b["storage_loc"]),
+        ).fetchone()
+        if to_resv:
+            to_before = float(to_resv["remaining_qty"] or 0)
+            to_new_rem = round(to_before + transfer, 4)
+            to_new_target = round(float(to_resv["target_qty"] or 0) + transfer, 4)
+            to_new_arr = round(float(to_resv["arrived_locked_qty"] or 0) + arr_transfer, 4)
+            conn.execute(
+                "UPDATE project_reservation SET target_qty=?, remaining_qty=?, arrived_locked_qty=?, updated_by=?, updated_at=? WHERE id=?",
+                (to_new_target, to_new_rem, to_new_arr, admin["real_name"], ts, to_resv["id"]),
+            )
+        else:
+            to_before = 0.0
+            to_new_rem = transfer
+            conn.execute(
+                """INSERT INTO project_reservation
+                   (project_code, sap_code, storage_loc, target_qty, consumed_qty, remaining_qty, arrived_locked_qty, lock_source, priority, remark, updated_by, updated_at)
+                   VALUES (?, ?, ?, ?, 0, ?, ?, 'MANUAL', 1, ?, ?, ?)""",
+                (b["to_project"], b["sap_code"], b["storage_loc"], transfer, transfer, arr_transfer, f"从{b['from_project']}特批借入", admin["real_name"], ts),
+            )
+        conn.execute(
+            "INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (b["to_project"], b["sap_code"], b["storage_loc"], "特批借入", to_before, to_new_rem, f"从{b['from_project']}借入({req.approve_note})", admin["real_name"], ts),
+        )
+        conn.execute(
+            "UPDATE borrow_request SET status='APPROVED', approver_name=?, approve_note=?, replenish_po_no=COALESCE(NULLIF(?,''), replenish_po_no), updated_at=? WHERE id=?",
+            (admin["real_name"], req.approve_note, req.replenish_po_no, ts, bid),
+        )
+    return {"ok": True, "status": "APPROVED"}
+
+
+# ==================== Picking & Audit & Variance ====================
+@app.get("/api/picking/unposted")
+def list_unposted_picking(storage_loc: str = "ALL", q: str = "", user: dict = Depends(require_module("unposted"))):
+    with db_read() as conn:
+        sql = """
+            SELECT p.*, COALESCE(m.design_code, '') AS design_code, COALESCE(m.material_name, p.material_desc) AS master_name
+            FROM sap_picking_records p
+            LEFT JOIN mdm_material_map m ON p.sap_code = m.sap_code
+            WHERE p.is_unposted_active = 1
+        """
+        params = []
+        if storage_loc and storage_loc != "ALL":
+            sql += " AND p.storage_loc = ?"
+            params.append(storage_loc)
+        if q.strip():
+            like = f"%{q.strip()}%"
+            sql += " AND (p.sap_code LIKE ? OR m.design_code LIKE ? OR p.pick_no LIKE ? OR p.applicant_name LIKE ? OR p.material_desc LIKE ? OR p.order_no LIKE ?)"
+            params.extend([like, like, like, like, like, like])
+        sql += " ORDER BY p.create_date DESC"
+        rows = conn.execute(sql, params).fetchall()
+    pdf_set = _existing_pdf_set()
+    items = []
+    for r in rows:
+        d = dict(r)
+        d["has_pdf"] = (d.get("pick_no") or "").strip().upper() in pdf_set
+        st_v = (d.get("approval_status") or "").strip()
+        pf_v = (d.get("posted_flag") or "").strip().upper()
+        d["can_export_pdf"] = bool(st_v == "批准" or st_v.upper() == "APPROVED" or pf_v == "X")
+        items.append(d)
+    return {"items": items}
+
+
+@app.get("/api/sap-picking/records")
+def list_sap_picking_records(
+    posted_filter: str = "ALL",
+    storage_loc: str = "ALL",
+    approval_status: str = "ALL",
+    q: str = "",
+    limit: int = 1500,
+    page: int = 1,
+    page_size: int = 0,
+    sort_by: str = "",
+    sort_dir: str = "desc",
+    col_filters: str = "",
+    user: dict = Depends(require_module("sap-picking")),
+):
+    """查询全量 SAP 领料详情（支持服务端分页、全库排序与列筛选，无截断上限）"""
+    cf = _parse_col_filters(col_filters)
+    dir_sql = "ASC" if (sort_dir or "").lower() == "asc" else "DESC"
+    q_clean = (q or "").strip()
+
+    where_sql = "WHERE 1=1"
+    params: list = []
+    needs_mat_join = False
+    pf = (posted_filter or "ALL").upper()
+    if pf == "POSTED":
+        where_sql += " AND p.posted_flag = 'X'"
+    elif pf == "UNPOSTED":
+        where_sql += " AND p.is_unposted_active = 1"
+    elif pf == "NOT_POSTED_ALL":
+        where_sql += " AND (p.posted_flag IS NULL OR p.posted_flag != 'X')"
+
+    if storage_loc and storage_loc != "ALL":
+        where_sql += " AND p.storage_loc = ?"
+        params.append(storage_loc)
+    if approval_status and approval_status != "ALL":
+        where_sql += " AND p.approval_status = ?"
+        params.append(approval_status)
+    if q_clean:
+        like = f"%{q_clean}%"
+        needs_mat_join = True
+        where_sql += " AND (p.sap_code LIKE ? OR m.design_code LIKE ? OR m.material_name LIKE ? OR p.pick_no LIKE ? OR p.order_no LIKE ? OR p.order_desc LIKE ? OR p.applicant_name LIKE ? OR p.material_desc LIKE ?)"
+        params.extend([like] * 8)
+
+    for col_k, vals in cf.items():
+        if len(vals) == 0:
+            where_sql += " AND 1=0"
+            continue
+        if col_k == "storage_loc":
+            norm = ["" if v == "(空白)" else v for v in vals]
+            ph = ",".join("?" * len(norm))
+            where_sql += f" AND COALESCE(p.storage_loc, '') IN ({ph})"
+            params.extend(norm)
+        elif col_k == "approval_status":
+            norm = ["" if v == "(空白)" else v for v in vals]
+            ph = ",".join("?" * len(norm))
+            where_sql += f" AND COALESCE(p.approval_status, '') IN ({ph})"
+            params.extend(norm)
+        elif col_k == "applicant_name":
+            norm = ["" if v == "(空白)" else v for v in vals]
+            ph = ",".join("?" * len(norm))
+            where_sql += f" AND COALESCE(p.applicant_name, '') IN ({ph})"
+            params.extend(norm)
+        elif col_k == "create_date":
+            norm = ["" if v == "(空白)" else v for v in vals]
+            ph = ",".join("?" * len(norm))
+            where_sql += f" AND COALESCE(p.create_date, '') IN ({ph})"
+            params.extend(norm)
+        elif col_k == "pick_no":
+            norm = ["" if v == "(空白)" else v for v in vals]
+            ph = ",".join("?" * len(norm))
+            where_sql += f" AND COALESCE(p.pick_no, '') IN ({ph})"
+            params.extend(norm)
+        elif col_k == "design_code":
+            needs_mat_join = True
+            norm = ["" if v == "(空白)" else v for v in vals]
+            ph = ",".join("?" * len(norm))
+            where_sql += f" AND COALESCE(m.design_code, '') IN ({ph})"
+            params.extend(norm)
+        elif col_k == "posted_flag":
+            parts = []
+            if "已过账" in vals:
+                parts.append("p.posted_flag = 'X'")
+            if "卡单" in vals:
+                parts.append("(COALESCE(p.posted_flag, '') != 'X' AND p.is_unposted_active = 1)")
+            if "未过账" in vals:
+                parts.append("(COALESCE(p.posted_flag, '') != 'X' AND p.is_unposted_active = 0)")
+            if parts:
+                where_sql += " AND (" + " OR ".join(parts) + ")"
+            else:
+                where_sql += " AND 1=0"
+
+    sort_map = {
+        "pick_no": f"p.pick_no {dir_sql}, p.id {dir_sql}",
+        "design_code": f"COALESCE(m.design_code, p.sap_code) {dir_sql}, p.id DESC",
+        "master_name": f"COALESCE(m.material_name, p.material_desc) {dir_sql}, p.id DESC",
+        "storage_loc": f"p.storage_loc {dir_sql}, p.id DESC",
+        "pick_qty": f"p.pick_qty {dir_sql}, p.id DESC",
+        "posted_flag": f"CASE WHEN p.posted_flag='X' THEN 2 WHEN p.is_unposted_active=1 THEN 1 ELSE 0 END {dir_sql}, p.id DESC",
+        "approval_status": f"p.approval_status {dir_sql}, p.id DESC",
+        "applicant_name": f"p.applicant_name {dir_sql}, p.id DESC",
+        "create_date": f"p.create_date {dir_sql}, p.id {dir_sql}",
+    }
+    order_sql = sort_map.get(sort_by, "p.create_date DESC, p.id DESC")
+
+    use_paging = page_size > 0
+    eff_page = max(1, page)
+    eff_ps = min(max(10, page_size), 500) if use_paging else min(max(50, limit), 50000)
+    facets: dict = {}
+
+    with db_read() as conn:
+        if storage_loc and storage_loc != "ALL":
+            total_all = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE storage_loc = ?", (storage_loc,)).fetchone()["c"]
+            posted_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE storage_loc = ? AND posted_flag = 'X'", (storage_loc,)).fetchone()["c"]
+            unposted_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE storage_loc = ? AND is_unposted_active = 1", (storage_loc,)).fetchone()["c"]
+        else:
+            total_all = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records").fetchone()["c"]
+            posted_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE posted_flag = 'X'").fetchone()["c"]
+            unposted_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE is_unposted_active = 1").fetchone()["c"]
+
+        if needs_mat_join:
+            matched_cnt = conn.execute(
+                f"SELECT COUNT(*) AS c FROM sap_picking_records p LEFT JOIN mdm_material_map m ON p.sap_code = m.sap_code {where_sql}",
+                params,
+            ).fetchone()["c"]
+        else:
+            matched_cnt = conn.execute(
+                f"SELECT COUNT(*) AS c FROM sap_picking_records p {where_sql}",
+                params,
+            ).fetchone()["c"]
+
+        base_select = f"""
+            SELECT p.*, COALESCE(m.design_code, '') AS design_code, COALESCE(m.material_name, p.material_desc) AS master_name
+            FROM sap_picking_records p
+            LEFT JOIN mdm_material_map m ON p.sap_code = m.sap_code
+            {where_sql}
+            ORDER BY {order_sql}
+        """
+        if use_paging:
+            total_pages = max(1, (matched_cnt + eff_ps - 1) // eff_ps)
+            if eff_page > total_pages:
+                eff_page = total_pages
+            offset = (eff_page - 1) * eff_ps
+            rows = conn.execute(base_select + " LIMIT ? OFFSET ?", params + [eff_ps, offset]).fetchall()
+            loc_scope_where = "WHERE 1=1"
+            loc_scope_params: list = []
+            if storage_loc and storage_loc != "ALL":
+                loc_scope_where += " AND storage_loc = ?"
+                loc_scope_params.append(storage_loc)
+            facets = {
+                "storage_loc": [
+                    [r["v"], int(r["c"])]
+                    for r in conn.execute(
+                        "SELECT COALESCE(NULLIF(storage_loc, ''), '(空白)') AS v, COUNT(*) AS c FROM sap_picking_records GROUP BY v ORDER BY c DESC, v ASC"
+                    ).fetchall()
+                ],
+                "posted_flag": [
+                    [r["v"], int(r["c"])]
+                    for r in conn.execute(
+                        f"SELECT CASE WHEN posted_flag='X' THEN '已过账' WHEN is_unposted_active=1 THEN '卡单' ELSE '未过账' END AS v, COUNT(*) AS c FROM sap_picking_records {loc_scope_where} GROUP BY v ORDER BY c DESC",
+                        loc_scope_params,
+                    ).fetchall()
+                ],
+                "approval_status": [
+                    [r["v"], int(r["c"])]
+                    for r in conn.execute(
+                        f"SELECT COALESCE(NULLIF(approval_status, ''), '(空白)') AS v, COUNT(*) AS c FROM sap_picking_records {loc_scope_where} GROUP BY v ORDER BY c DESC, v ASC",
+                        loc_scope_params,
+                    ).fetchall()
+                ],
+                "applicant_name": [
+                    [r["v"], int(r["c"])]
+                    for r in conn.execute(
+                        f"SELECT COALESCE(NULLIF(applicant_name, ''), '(空白)') AS v, COUNT(*) AS c FROM sap_picking_records {loc_scope_where} GROUP BY v ORDER BY c DESC, v ASC LIMIT 150",
+                        loc_scope_params,
+                    ).fetchall()
+                ],
+                "create_date": [
+                    [r["v"], int(r["c"])]
+                    for r in conn.execute(
+                        f"SELECT COALESCE(NULLIF(create_date, ''), '(空白)') AS v, COUNT(*) AS c FROM sap_picking_records {loc_scope_where} GROUP BY v ORDER BY v DESC LIMIT 150",
+                        loc_scope_params,
+                    ).fetchall()
+                ],
+            }
+        else:
+            rows = conn.execute(base_select + " LIMIT ?", params + [eff_ps]).fetchall()
+
+    pdf_set = _existing_pdf_set()
+    items = []
+    for r in rows:
+        d = dict(r)
+        d["has_pdf"] = (d.get("pick_no") or "").strip().upper() in pdf_set
+        st_v = (d.get("approval_status") or "").strip()
+        pf_v = (d.get("posted_flag") or "").strip().upper()
+        d["can_export_pdf"] = bool(st_v == "批准" or st_v.upper() == "APPROVED" or pf_v == "X")
+        items.append(d)
+    resp = {
+        "stats": {
+            "total_all": total_all,
+            "posted_cnt": posted_cnt,
+            "unposted_cnt": unposted_cnt,
+            "matched_cnt": matched_cnt,
+        },
+        "total": matched_cnt,
+        "items": items,
+    }
+    if use_paging:
+        resp["page"] = eff_page
+        resp["page_size"] = eff_ps
+        resp["facets"] = facets
+    return resp
+
+
+@app.get("/api/audit/trails")
+def list_audit_trails(
+    project_code: str = "",
+    q: str = "",
+    limit: int = 2000,
+    page: int = 1,
+    page_size: int = 0,
+    sort_by: str = "",
+    sort_dir: str = "desc",
+    col_filters: str = "",
+    user: dict = Depends(require_module("audit")),
+):
+    cf = _parse_col_filters(col_filters)
+    dir_sql = "ASC" if (sort_dir or "").lower() == "asc" else "DESC"
+    where_sql = "WHERE 1=1"
+    params: list = []
+    if project_code and project_code != "ALL":
+        where_sql += " AND project_code = ?"
+        params.append(project_code)
+    if q.strip():
+        like = f"%{q.strip()}%"
+        where_sql += " AND (permit_no LIKE ? OR sap_code LIKE ? OR design_code LIKE ? OR material_name LIKE ? OR project_code LIKE ? OR applicant_name LIKE ? OR sap_doc_no LIKE ?)"
+        params.extend([like] * 7)
+    for col_k, vals in cf.items():
+        if len(vals) == 0:
+            where_sql += " AND 1=0"
+            continue
+        if col_k in ("project_code", "applicant_name", "storage_loc", "exec_status", "permit_no", "design_code"):
+            norm = ["" if v == "(空白)" else v for v in vals]
+            ph = ",".join("?" * len(norm))
+            where_sql += f" AND COALESCE({col_k}, '') IN ({ph})"
+            params.extend(norm)
+        elif col_k == "had_unposted_warning":
+            has_yes = "有卡单" in vals
+            has_no = "正常" in vals
+            if has_yes and not has_no:
+                where_sql += " AND COALESCE(had_unposted_warning, 0) != 0"
+            elif has_no and not has_yes:
+                where_sql += " AND COALESCE(had_unposted_warning, 0) = 0"
+            elif not has_yes and not has_no:
+                where_sql += " AND 1=0"
+
+    sort_map = {
+        "permit_no": f"permit_no {dir_sql}, id DESC",
+        "project_code": f"project_code {dir_sql}, id DESC",
+        "applicant_name": f"applicant_name {dir_sql}, id DESC",
+        "design_code": f"design_code {dir_sql}, id DESC",
+        "material_name": f"material_name {dir_sql}, id DESC",
+        "req_qty": f"req_qty {dir_sql}, id DESC",
+        "snap_sap_qty": f"snap_sap_qty {dir_sql}, id DESC",
+        "had_unposted_warning": f"COALESCE(had_unposted_warning, 0) {dir_sql}, id DESC",
+        "exec_status": f"exec_status {dir_sql}, id DESC",
+        "sap_doc_no": f"sap_doc_no {dir_sql}, id DESC",
+    }
+    order_sql = sort_map.get(sort_by, "id DESC")
+    use_paging = page_size > 0
+    eff_page = max(1, page)
+    eff_ps = min(max(10, page_size), 500) if use_paging else min(max(10, limit), 20000)
+
+    with db_read() as conn:
+        total = conn.execute(f"SELECT COUNT(*) AS c FROM issue_audit_trail {where_sql}", params).fetchone()["c"]
+        if use_paging:
+            total_pages = max(1, (total + eff_ps - 1) // eff_ps)
+            if eff_page > total_pages:
+                eff_page = total_pages
+            offset = (eff_page - 1) * eff_ps
+            rows = conn.execute(
+                f"SELECT * FROM issue_audit_trail {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                params + [eff_ps, offset],
+            ).fetchall()
+            facets = {
+                "project_code": [[r["v"], int(r["c"])] for r in conn.execute("SELECT COALESCE(NULLIF(project_code,''), '(空白)') AS v, COUNT(*) AS c FROM issue_audit_trail GROUP BY v ORDER BY c DESC").fetchall()],
+                "applicant_name": [[r["v"], int(r["c"])] for r in conn.execute("SELECT COALESCE(NULLIF(applicant_name,''), '(空白)') AS v, COUNT(*) AS c FROM issue_audit_trail GROUP BY v ORDER BY c DESC LIMIT 100").fetchall()],
+                "exec_status": [[r["v"], int(r["c"])] for r in conn.execute("SELECT COALESCE(NULLIF(exec_status,''), '(空白)') AS v, COUNT(*) AS c FROM issue_audit_trail GROUP BY v ORDER BY c DESC").fetchall()],
+                "had_unposted_warning": [[r["v"], int(r["c"])] for r in conn.execute("SELECT CASE WHEN COALESCE(had_unposted_warning, 0) != 0 THEN '有卡单' ELSE '正常' END AS v, COUNT(*) AS c FROM issue_audit_trail GROUP BY v ORDER BY c DESC").fetchall()],
+            }
+            return {"items": [dict(r) for r in rows], "total": total, "page": eff_page, "page_size": eff_ps, "facets": facets}
+        rows = conn.execute(
+            f"SELECT * FROM issue_audit_trail {where_sql} ORDER BY {order_sql} LIMIT ?",
+            params + [eff_ps],
+        ).fetchall()
+    return {"items": [dict(r) for r in rows], "total": total}
+
+
+@app.get("/api/alerts/variance")
+def list_variance_alerts(user: dict = Depends(require_module("audit"))):
+    with db_read() as conn:
+        rows = conn.execute(
+            """
+            SELECT v.*, COALESCE(m.design_code,'') AS design_code, COALESCE(m.material_name,'') AS material_name
+            FROM stock_variance_alert v
+            LEFT JOIN mdm_material_map m ON v.sap_code = m.sap_code
+            ORDER BY v.id DESC LIMIT 5000
+            """
+        ).fetchall()
+    return {"items": [dict(r) for r in rows]}
+
+
+class ResolveAlertReq(BaseModel):
+    handled_note: str = "已核查"
+
+
+@app.post("/api/alerts/variance/{aid}/resolve")
+def resolve_variance_alert(aid: int, req: ResolveAlertReq, admin: dict = Depends(require_admin)):
+    with db_write() as conn:
+        cur = conn.execute("UPDATE stock_variance_alert SET alert_status='RESOLVED', handled_note=? WHERE id=?", (req.handled_note, aid))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="库存异常预警记录不存在")
+    return {"ok": True}
+
+
+# ==================== Data Sync & Backup ====================
+@app.post("/api/data/scan-inbox")
+def trigger_scan_inbox(force: bool = False, admin: dict = Depends(require_admin)):
+    perform_hot_backup("pre_sync")
+    results = scan_inbox_once(force=force)
+    return {"ok": True, "results": results}
+
+
+class ScanSourceReq(BaseModel):
+    source_type: str = "material_summary"  # material_summary | purchase_list
+    force: bool = True
+
+
+def _inspect_watch_dir(raw_dir: str, fallback: str) -> dict:
+    """只读检查指定监控目录是否存在及其中的最新 Excel 文件（不创建目录）"""
+    val = (raw_dir or "").strip() or fallback
+    d = Path(val)
+    if not d.is_absolute():
+        d = BASE_DIR / d
+    info = {
+        "raw": val,
+        "resolved": str(d),
+        "exists": False,
+        "excel_count": 0,
+        "latest_file": "",
+    }
+    try:
+        if d.exists() and d.is_dir():
+            info["exists"] = True
+            excels = sorted(
+                [f for f in d.iterdir() if f.is_file() and f.suffix.lower() in (".xlsx", ".xls") and not f.name.startswith("~$")],
+                key=lambda f: f.stat().st_mtime,
+                reverse=True,
+            )
+            info["excel_count"] = len(excels)
+            if excels:
+                info["latest_file"] = excels[0].name
+    except Exception:
+        pass
+    return info
+
+
+@app.get("/api/data/browse-dirs")
+def browse_server_dirs(path: str = "", admin: dict = Depends(require_admin)):
+    """供管理员在前端浏览内网服务器本机盘符、文件夹及共享目录，便于指定监控文件夹"""
+    raw = (path or "").strip().strip('"').strip("'")
+    if not raw:
+        drives = []
+        if os.name == "nt":
+            import string
+            for letter in string.ascii_uppercase:
+                root = f"{letter}:\\"
+                try:
+                    if os.path.exists(root):
+                        drives.append({"name": f"本地磁盘 ({letter}:)", "path": root})
+                except Exception:
+                    pass
+        else:
+            drives.append({"name": "/", "path": "/"})
+        shortcuts = [
+            {"name": "系统默认：物料汇总收件箱", "path": str((BASE_DIR / "data" / "inbox" / "material_summary").resolve())},
+            {"name": "系统默认：采购清单收件箱", "path": str((BASE_DIR / "data" / "inbox" / "purchase_list").resolve())},
+            {"name": "项目根目录", "path": str(BASE_DIR.resolve())},
+        ]
+        return {
+            "ok": True,
+            "is_root": True,
+            "current": "",
+            "parent": "",
+            "dirs": drives,
+            "shortcuts": shortcuts,
+            "excel_files": [],
+            "excel_count": 0,
+        }
+
+    p = Path(raw)
+    if not p.is_absolute():
+        p = BASE_DIR / p
+    try:
+        if not p.exists() or not p.is_dir():
+            raise HTTPException(status_code=400, detail=f"目录不存在或无法访问：{p}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"无法访问目录 {p}：{e}")
+
+    dirs = []
+    excels = []
+    try:
+        for entry in p.iterdir():
+            try:
+                if entry.is_dir():
+                    if entry.name.startswith("$") or entry.name in ("System Volume Information",):
+                        continue
+                    dirs.append({"name": entry.name, "path": str(entry)})
+                elif entry.is_file() and entry.suffix.lower() in (".xlsx", ".xls") and not entry.name.startswith("~$"):
+                    st = entry.stat()
+                    excels.append({
+                        "name": entry.name,
+                        "mtime": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                        "ts": st.st_mtime,
+                    })
+            except Exception:
+                continue
+    except PermissionError:
+        raise HTTPException(status_code=403, detail=f"没有权限读取目录：{p}")
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"读取目录失败：{e}")
+
+    dirs.sort(key=lambda x: x["name"].lower())
+    excels.sort(key=lambda x: x["ts"], reverse=True)
+    parent_p = p.parent
+    parent_str = "" if str(parent_p) == str(p) else str(parent_p)
+    return {
+        "ok": True,
+        "is_root": False,
+        "current": str(p),
+        "parent": parent_str,
+        "dirs": dirs[:250],
+        "shortcuts": [],
+        "excel_files": [{"name": x["name"], "mtime": x["mtime"]} for x in excels[:20]],
+        "excel_count": len(excels),
+    }
+
+
+@app.post("/api/data/scan-source")
+def trigger_scan_source(req: ScanSourceReq, admin: dict = Depends(require_admin)):
+    if req.source_type not in ("material_summary", "purchase_list"):
+        raise HTTPException(status_code=400, detail="source_type 仅支持 material_summary 或 purchase_list")
+    perform_hot_backup("pre_sync")
+    results = scan_source_dir(req.source_type, force=req.force)
+    if req.source_type == "material_summary":
+        try:
+            from .services.approval_sync import sync_approval_from_picking_records
+            sync_res = sync_approval_from_picking_records()
+            results.append({"source": "approval_sync", "result": sync_res})
+        except Exception as e:
+            results.append({"source": "approval_sync", "error": str(e)})
+    return {"ok": True, "source_type": req.source_type, "results": results}
+
+
+@app.post("/api/data/upload")
+async def upload_excel_data(
+    file: UploadFile = File(...),
+    source_type: str = Query(default="auto"),
+    admin: dict = Depends(require_admin),
+):
+    cfg = load_config()
+    if source_type == "material_summary":
+        target_dir = resolve_watch_dir(cfg.get("material_summary_dir", ""), "data/inbox/material_summary")
+    elif source_type == "purchase_list":
+        target_dir = resolve_watch_dir(cfg.get("purchase_list_dir", ""), "data/inbox/purchase_list")
+    else:
+        target_dir = resolve_watch_dir(cfg.get("inbox_dir", ""), "data/inbox")
+    raw_name = _validate_upload_filename(file.filename)
+    if not raw_name or Path(raw_name).suffix.lower() not in (".xlsx", ".xlsm", ".xls"):
+        raise HTTPException(status_code=400, detail="仅允许上传合法的 Excel 文件（.xlsx/.xlsm/.xls）")
+    target = _safe_resolve_under(target_dir, target_dir / raw_name)
+    content = await file.read()
+    target.write_bytes(content)
+    perform_hot_backup("pre_upload")
+    try:
+        if source_type == "material_summary":
+            res = import_material_summary_workbook(target, force=True)
+        elif source_type == "purchase_list":
+            res = import_purchase_list_workbook(target, force=True)
+        else:
+            res = detect_and_import_excel(target, force=True)
+    except HTTPException:
+        raise
+    except (zipfile.BadZipFile, OSError, ValueError, KeyError, Exception):
+        try:
+            if target.exists():
+                target.unlink()
+        except Exception:
+            pass
+        raise HTTPException(status_code=400, detail=_EXCEL_PARSE_ERROR_MSG)
+    return {"ok": True, "source_type": source_type, "result": res}
+
+
+@app.get("/api/data/logs")
+def ingest_logs(user: dict = Depends(require_module("sync"))):
+    with db_read() as conn:
+        rows = conn.execute("SELECT * FROM file_ingest_log ORDER BY id DESC LIMIT 500").fetchall()
+    return {"items": [dict(r) for r in rows]}
+
+
+@app.post("/api/backup/run")
+def run_backup(admin: dict = Depends(require_admin)):
+    return {"ok": True, "backup": perform_hot_backup("manual")}
+
+
+@app.get("/api/backup/list")
+def get_backups(admin: dict = Depends(require_admin)):
+    cfg = load_config()
+    cfg["has_rpa_poll_pwd"] = bool(cfg.get("rpa_poll_sap_password_enc"))
+    safe_cfg = {k: v for k, v in cfg.items() if k != "rpa_poll_sap_password_enc"}
+    return {"items": list_backups(), "config": safe_cfg}
+
+
+@app.get("/api/config")
+def get_app_config(user: dict = Depends(get_current_user)):
+    cfg = load_config()
+    is_admin = user.get("role") in ("ENGINEER_ADMIN", "ADMIN")
+    if is_admin:
+        cfg["rpa_sync_key"] = _ensure_rpa_sync_key()
+        cfg["has_rpa_poll_pwd"] = bool(cfg.get("rpa_poll_sap_password_enc"))
+        safe_cfg = {k: v for k, v in cfg.items() if k != "rpa_poll_sap_password_enc"}
+        return {"config": safe_cfg}
+    public_keys = (
+        "default_storage_loc", "default_plant", "default_movement_type",
+        "rpa_enabled", "rpa_tcode", "rpa_poll_interval_min",
+        "sync_enabled", "sync_schedule_mode", "sync_window_start", "sync_window_end",
+        "sync_daily_times", "sync_interval_minutes", "permit_expire_hours",
+    )
+    safe_cfg = {k: cfg.get(k) for k in public_keys if k in cfg}
+    return {"config": safe_cfg}
+
+
+class UpdateConfigReq(BaseModel):
+    secondary_backup_dir: Optional[str] = None
+    default_storage_loc: Optional[str] = None
+    folder_scan_interval_sec: Optional[int] = None
+    backup_keep_days: Optional[int] = None
+    material_summary_dir: Optional[str] = None
+    purchase_list_dir: Optional[str] = None
+    sync_enabled: Optional[bool] = None
+    auto_lock_po_arrival: Optional[bool] = None
+    sync_interval_minutes: Optional[int] = None
+    sync_schedule_mode: Optional[str] = None
+    sync_window_start: Optional[str] = None
+    sync_window_end: Optional[str] = None
+    sync_daily_times: Optional[list[str]] = None
+    default_plant: Optional[str] = None
+    plants: Optional[list[str]] = None
+    picking_projects: Optional[list[str]] = None
+    picking_orders: Optional[list[dict]] = None
+    rpa_enabled: Optional[bool] = None
+    rpa_guided_teach: Optional[bool] = None
+    rpa_tcode: Optional[str] = None
+    rpa_sap_system: Optional[str] = None
+    rpa_poll_interval_min: Optional[int] = None
+    rpa_poll_sap_username: Optional[str] = None
+    rpa_poll_sap_password: Optional[str] = None
+
+
+@app.put("/api/config")
+def update_app_config(req: UpdateConfigReq, admin: dict = Depends(require_admin)):
+    cfg = load_config()
+    if req.secondary_backup_dir is not None:
+        cfg["secondary_backup_dir"] = req.secondary_backup_dir.strip()
+    if req.default_storage_loc is not None:
+        cfg["default_storage_loc"] = req.default_storage_loc.strip()
+    if req.folder_scan_interval_sec is not None:
+        if int(req.folder_scan_interval_sec) < 10:
+            raise HTTPException(status_code=400, detail="folder_scan_interval_sec 不能小于 10 秒")
+        cfg["folder_scan_interval_sec"] = int(req.folder_scan_interval_sec)
+    if req.backup_keep_days is not None:
+        if int(req.backup_keep_days) < 3:
+            raise HTTPException(status_code=400, detail="backup_keep_days 不能小于 3 天")
+        cfg["backup_keep_days"] = int(req.backup_keep_days)
+    if req.material_summary_dir is not None:
+        cfg["material_summary_dir"] = req.material_summary_dir.strip().strip('"').strip("'") or "data/inbox/material_summary"
+    if req.purchase_list_dir is not None:
+        cfg["purchase_list_dir"] = req.purchase_list_dir.strip().strip('"').strip("'") or "data/inbox/purchase_list"
+    if req.sync_enabled is not None:
+        cfg["sync_enabled"] = bool(req.sync_enabled)
+    if req.auto_lock_po_arrival is not None:
+        cfg["auto_lock_po_arrival"] = bool(req.auto_lock_po_arrival)
+    if req.sync_interval_minutes is not None:
+        mins = int(req.sync_interval_minutes)
+        if mins < 1:
+            raise HTTPException(status_code=400, detail="sync_interval_minutes 不能小于 1 分钟")
+        cfg["sync_interval_minutes"] = mins
+        cfg["folder_scan_interval_sec"] = mins * 60
+    if req.sync_schedule_mode is not None:
+        mode_val = req.sync_schedule_mode.strip()
+        if mode_val not in ("daily_times", "window_interval", "daily_window"):
+            raise HTTPException(status_code=400, detail="sync_schedule_mode 仅支持 daily_times 或 window_interval")
+        cfg["sync_schedule_mode"] = mode_val
+    if req.sync_window_start is not None:
+        ws = req.sync_window_start.strip()
+        if not _HHMM_RE.fullmatch(ws):
+            raise HTTPException(status_code=400, detail="sync_window_start 必须为 HH:MM 格式")
+        cfg["sync_window_start"] = ws
+    if req.sync_window_end is not None:
+        we = req.sync_window_end.strip()
+        if not _HHMM_RE.fullmatch(we):
+            raise HTTPException(status_code=400, detail="sync_window_end 必须为 HH:MM 格式")
+        cfg["sync_window_end"] = we
+    if req.sync_daily_times is not None:
+        cleaned_times = []
+        for t in req.sync_daily_times:
+            tv = (t or "").strip()
+            if not _HHMM_RE.fullmatch(tv):
+                raise HTTPException(status_code=400, detail=f"sync_daily_times 存在非法时间格式：{t}")
+            cleaned_times.append(tv)
+        cfg["sync_daily_times"] = cleaned_times
+    if req.default_plant is not None:
+        cfg["default_plant"] = req.default_plant.strip() or "3300"
+    if req.plants is not None:
+        plants_clean = list(dict.fromkeys(x.strip() for x in req.plants if x and x.strip()))
+        for pl in plants_clean:
+            if len(pl) > 32:
+                raise HTTPException(status_code=400, detail=f"工厂编码长度不能超过 32 个字符：{pl[:20]}...")
+        new_plants = plants_clean or ["3300"]
+        old_plants = [str(x).strip() for x in (cfg.get("plants") or []) if str(x).strip()]
+        removed_plants = [pl for pl in old_plants if pl not in new_plants]
+        if removed_plants:
+            with db_read() as conn:
+                for rp in removed_plants:
+                    used_cnt = conn.execute(
+                        "SELECT COUNT(*) AS c FROM issue_permit WHERE plant = ? AND status NOT IN ('SUCCESS', 'CANCELLED', 'EXPIRED', 'FAILED')",
+                        (rp,),
+                    ).fetchone()["c"]
+                    if int(used_cnt or 0) > 0:
+                        raise HTTPException(status_code=400, detail=f"工厂 {rp} 仍有 {used_cnt} 条未终态领料单引用，无法移除")
+        cfg["plants"] = new_plants
+        if cfg.get("default_plant") not in cfg["plants"]:
+            cfg["default_plant"] = cfg["plants"][0]
+    if req.picking_projects is not None:
+        projs_clean = list(dict.fromkeys(x.strip() for x in req.picking_projects if x and x.strip()))
+        for pj in projs_clean:
+            if len(pj) > 32:
+                raise HTTPException(status_code=400, detail=f"项目编码长度不能超过 32 个字符：{pj[:20]}...")
+        old_projs = [str(x).strip() for x in (cfg.get("picking_projects") or []) if str(x).strip()]
+        removed_projs = [pj for pj in old_projs if pj not in projs_clean]
+        if removed_projs:
+            with db_read() as conn:
+                for rp in removed_projs:
+                    resv_cnt = conn.execute(
+                        "SELECT COUNT(*) AS c FROM project_reservation WHERE project_code = ? AND remaining_qty > 0",
+                        (rp,),
+                    ).fetchone()["c"]
+                    if int(resv_cnt or 0) > 0:
+                        raise HTTPException(status_code=400, detail=f"项目 {rp} 在项目预留池中仍有 {resv_cnt} 条有效预留，无法移除")
+                    permit_cnt = conn.execute(
+                        "SELECT COUNT(*) AS c FROM issue_permit WHERE project_code = ? AND status NOT IN ('SUCCESS', 'CANCELLED', 'EXPIRED', 'FAILED')",
+                        (rp,),
+                    ).fetchone()["c"]
+                    if int(permit_cnt or 0) > 0:
+                        raise HTTPException(status_code=400, detail=f"项目 {rp} 仍有 {permit_cnt} 条未终态领料单引用，无法移除")
+        cfg["picking_projects"] = projs_clean
+    if req.picking_orders is not None:
+        cfg["picking_orders"] = [
+            {
+                "order_no": clean_str(x.get("order_no")),
+                "desc": clean_str(x.get("desc")),
+                "project_code": clean_str(x.get("project_code")),
+            }
+            for x in req.picking_orders
+            if clean_str(x.get("order_no"))
+        ]
+    if req.rpa_enabled is not None:
+        cfg["rpa_enabled"] = bool(req.rpa_enabled)
+    if req.rpa_guided_teach is not None:
+        cfg["rpa_guided_teach"] = bool(req.rpa_guided_teach)
+    if req.rpa_tcode is not None:
+        cfg["rpa_tcode"] = req.rpa_tcode.strip() or "ZMMD001"
+    if req.rpa_sap_system is not None:
+        cfg["rpa_sap_system"] = req.rpa_sap_system.strip() or default_sap_system()
+    if req.rpa_poll_interval_min is not None:
+        if int(req.rpa_poll_interval_min) < 2:
+            raise HTTPException(status_code=400, detail="rpa_poll_interval_min 不能小于 2 分钟")
+        cfg["rpa_poll_interval_min"] = int(req.rpa_poll_interval_min)
+    if req.rpa_poll_sap_username is not None:
+        cfg["rpa_poll_sap_username"] = req.rpa_poll_sap_username.strip()
+    if req.rpa_poll_sap_password:
+        cfg["rpa_poll_sap_password_enc"] = encrypt_sap_password(req.rpa_poll_sap_password)
+    cfg["has_rpa_poll_pwd"] = bool(cfg.get("rpa_poll_sap_password_enc"))
+    save_config(cfg)
+    dir_check = {}
+    if req.material_summary_dir is not None:
+        dir_check["material_summary_dir"] = _inspect_watch_dir(cfg.get("material_summary_dir", ""), "data/inbox/material_summary")
+    if req.purchase_list_dir is not None:
+        dir_check["purchase_list_dir"] = _inspect_watch_dir(cfg.get("purchase_list_dir", ""), "data/inbox/purchase_list")
+    safe_cfg = {k: v for k, v in cfg.items() if k != "rpa_poll_sap_password_enc"}
+    return {"ok": True, "config": safe_cfg, "dir_check": dir_check}
+
+
+@app.get("/api/backup/export-excel")
+def download_full_excel(user: dict = Depends(require_module("backup"))):
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out = BASE_DIR / "data" / "backups" / f"PMCS_全量台账_{ts}.xlsx"
+    fname = out.name
+    export_full_ledger_excel(out)
+    try:
+        data = out.read_bytes()
+    finally:
+        try:
+            out.unlink(missing_ok=True)
+        except Exception:
+            pass
+    from urllib.parse import quote
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}"},
+    )

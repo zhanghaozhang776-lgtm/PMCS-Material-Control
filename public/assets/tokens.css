@@ -1,0 +1,331 @@
+/* =====================================================================
+   PMCS Design Tokens — Modern Apple HIG + MD3 Light & Dark Theme
+   ===================================================================== */
+
+@font-face {
+  font-family: "PMCS Sans";
+  src: url("/assets/fonts/PlusJakartaSans-Regular.ttf") format("truetype");
+  font-weight: 400 500;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+2000-206F;
+}
+
+@font-face {
+  font-family: "PMCS Sans";
+  src: url("/assets/fonts/PlusJakartaSans-Bold.ttf") format("truetype");
+  font-weight: 600 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+2000-206F;
+}
+
+:root {
+  color-scheme: light;
+
+  /* Primitives */
+  --color-white: #ffffff;
+  --color-black: #0a0a0a;
+  --color-slate-200: #ebeff5;
+
+  --color-neutral-50: #f8fafc;
+  --color-neutral-100: #f1f5f9;
+  --color-neutral-200: #e2e8f0;
+  --color-neutral-300: #cbd5e1;
+  --color-neutral-400: #94a3b8;
+  --color-neutral-500: #64748b;
+  --color-neutral-600: #475569;
+  --color-neutral-700: #334155;
+  --color-neutral-800: #1e293b;
+  --color-neutral-900: #0f172a;
+  --color-neutral-925: #121212;
+  --color-neutral-950: #0a0a0a;
+
+  --color-blue-50: #eff6ff;
+  --color-blue-100: #dbeafe;
+  --color-blue-200: #bedbff;
+  --color-blue-300: #93c5fd;
+  --color-blue-400: #3392ff;
+  --color-blue-500: #2b7fff;
+  --color-blue-600: #155dfc;
+  --color-blue-700: #1d4ed8;
+  --color-blue-800: #1447e6;
+  --color-blue-900: #1e3a8a;
+  --color-blue-950: #172554;
+
+  /* Accent Scale */
+  --color-accent-50: var(--color-blue-50);
+  --color-accent-100: var(--color-blue-100);
+  --color-accent-200: var(--color-blue-200);
+  --color-accent-300: var(--color-blue-300);
+  --color-accent-400: var(--color-blue-400);
+  --color-accent-500: var(--color-blue-500);
+  --color-accent-600: var(--color-blue-600);
+  --color-accent-700: var(--color-blue-700);
+  --color-accent-800: var(--color-blue-800);
+  --color-accent-900: var(--color-blue-900);
+  --color-accent-950: var(--color-blue-950);
+
+  /* Semantic Surfaces (Inverted Brightness: Cool Gray Canvas + Pure White Cards) */
+  --color-background-full: #f4f6f9;
+  --color-background-primary-default: #ffffff;
+  --color-background-primary-hover: #f8fafc;
+  --color-background-primary-active: #f1f5f9;
+  --color-background-secondary-default: #f8fafc;
+  --color-background-secondary-hover: #f1f5f9;
+  --color-background-tertiary-default: #eef2f6;
+  --color-background-inner-default: #ffffff;
+  --color-stat-card-icon-background: #f8fafc;
+  --color-surface-elevated: #ffffff;
+  --color-surface-subtle: #f8fafc;
+
+  /* Semantic Text */
+  --color-text-primary: #0f172a;
+  --color-text-secondary: #64748b;
+  --color-text-tertiary: #94a3b8;
+  --color-text-placeholder: #94a3b8;
+  --color-text-error-primary: #b42318;
+  --color-text-success-primary: #027a48;
+  --color-text-warning-primary: #b54708;
+
+  /* Semantic Borders */
+  --color-border-card: rgba(15, 23, 42, 0.06);
+  --color-border-button-default: #e2e8f0;
+  --color-border-button-hover: #cbd5e1;
+  --color-border-button-white: #ffffff;
+  --color-border-checkbox-default: var(--color-neutral-300);
+  --color-border-checkbox-hover: var(--color-neutral-400);
+  --color-separator-border: rgba(15, 23, 42, 0.07);
+  --color-separator-soft: rgba(15, 23, 42, 0.05);
+  --color-border-focus-ring: var(--color-accent-500);
+
+  /* Notification Status Discs */
+  --color-notification-information-background: #eff8ff;
+  --color-notification-information-foreground: #175cd3;
+  --color-notification-success-background: #ecfdf3;
+  --color-notification-success-foreground: #027a48;
+  --color-notification-error-background: #fef3f2;
+  --color-notification-error-foreground: #b42318;
+  --color-notification-warning-background: #fffaeb;
+  --color-notification-warning-foreground: #b54708;
+
+  /* Switch & Control Indicator Tokens */
+  --color-control-indicator-background: #ffffff;
+  --color-control-indicator-background-subtle: #f8fafc;
+  --color-switch-off-chip-start: #ffffff;
+  --color-switch-off-chip-end: #f1f5f9;
+  --color-switch-on-chip-start: color-mix(in oklab, var(--color-accent-500) 63%, var(--color-accent-600));
+  --color-switch-on-chip-end: color-mix(in oklab, var(--color-accent-600) 16%, var(--color-accent-700));
+  --color-dropdown-item-hover-background: var(--color-neutral-100);
+
+  /* Semantic Icons */
+  --color-foreground-icon-primary: #0f172a;
+  --color-foreground-icon-secondary: #64748b;
+  --color-foreground-icon-tertiary: #94a3b8;
+
+  /* Buttons */
+  --gradient-button-primary-default: linear-gradient(180deg, #2b7fff 0%, #155dfc 100%);
+  --gradient-button-primary-hover: linear-gradient(180deg, #3392ff 0%, #2b7fff 100%);
+  --gradient-button-primary-active: linear-gradient(180deg, #155dfc 0%, #1447e6 100%);
+  --gradient-button-danger-default: linear-gradient(180deg, #ef4444 0%, #dc2626 100%);
+  --gradient-button-danger-hover: linear-gradient(180deg, #f87171 0%, #ef4444 100%);
+  --gradient-button-danger-active: linear-gradient(180deg, #dc2626 0%, #b91c1c 100%);
+  --color-button-ghost-background: #eff6ff;
+  --color-button-ghost-foreground: #1d4ed8;
+
+  /* Status Chips (Light — Desaturated WCAG AA Pastel Surface + Deep Ink) */
+  --color-status-lime-bg: #ecfdf3;     --color-status-lime-fg: #027a48;
+  --color-status-yellow-bg: #fffaeb;   --color-status-yellow-fg: #b54708;
+  --color-status-rose-bg: #fef3f2;     --color-status-rose-fg: #b42318;
+  --color-status-cyan-bg: #ecfeff;     --color-status-cyan-fg: #0e7490;
+  --color-status-sky-bg: #f0f9ff;      --color-status-sky-fg: #026aa2;
+  --color-status-orange-bg: #fff7ed;   --color-status-orange-fg: #c2410c;
+  --color-status-blue-bg: #eff8ff;     --color-status-blue-fg: #175cd3;
+  --color-status-purple-bg: #f4f3ff;   --color-status-purple-fg: #5925dc;
+  --color-status-neutral-bg: #f1f5f9;  --color-status-neutral-fg: #475569;
+  --color-status-gray-bg: #f8fafc;     --color-status-gray-fg: #334155;
+  --color-status-soft-bg: #f8fafc;     --color-status-soft-fg: #475569;
+
+  /* Legacy Chip Token Aliases */
+  --chip-lime-bg: var(--color-status-lime-bg);       --chip-lime-fg: var(--color-status-lime-fg);
+  --chip-yellow-bg: var(--color-status-yellow-bg);   --chip-yellow-fg: var(--color-status-yellow-fg);
+  --chip-rose-bg: var(--color-status-rose-bg);       --chip-rose-fg: var(--color-status-rose-fg);
+  --chip-cyan-bg: var(--color-status-cyan-bg);       --chip-cyan-fg: var(--color-status-cyan-fg);
+  --chip-sky-bg: var(--color-status-sky-bg);         --chip-sky-fg: var(--color-status-sky-fg);
+  --chip-orange-bg: var(--color-status-orange-bg);   --chip-orange-fg: var(--color-status-orange-fg);
+  --chip-blue-bg: var(--color-status-blue-bg);       --chip-blue-fg: var(--color-status-blue-fg);
+  --chip-purple-bg: var(--color-status-purple-bg);   --chip-purple-fg: var(--color-status-purple-fg);
+  --chip-neutral-bg: var(--color-status-neutral-bg); --chip-neutral-fg: var(--color-status-neutral-fg);
+  --chip-gray-bg: var(--color-status-gray-bg);       --chip-gray-fg: var(--color-status-gray-fg);
+  --chip-soft-bg: var(--color-status-soft-bg);       --chip-soft-fg: var(--color-status-soft-fg);
+
+  /* Radii */
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-2lg: 10px;
+  --radius-xl: 12px;
+  --radius-2xl: 16px;
+  --radius-3xl: 20px;
+
+  /* Shadows (Soft Ambient Elevation — Zero Heavy Black Outlines) */
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.03);
+  --shadow-dropdown: 0 4px 12px rgba(15, 23, 42, 0.08), 0 12px 28px rgba(15, 23, 42, 0.06);
+  --shadow-sidebar: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 20px rgba(15, 23, 42, 0.04);
+  --shadow-nav-selected: 0 1px 2px rgba(21, 93, 252, 0.25), inset 0 1px 0 0 rgb(255 255 255 / 0.22);
+  --shadow-checkbox-selected: inset 0 2px 0 0 rgb(255 255 255 / 0.25), inset 0 0 0 1px var(--color-accent-500);
+  --shadow-modal: 0 24px 64px -16px rgba(15, 23, 42, 0.22), 0 4px 16px -4px rgba(15, 23, 42, 0.10);
+
+  /* Typography */
+  --font-sans: "PMCS Sans", "SF Pro Text", "Inter", "Segoe UI", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "PMCS Sans", "SF Pro Text", "Inter", "Segoe UI", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+
+  /* Motion & Backdrops */
+  --ease-bui-modal: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-bui-spring: cubic-bezier(0.34, 1.2, 0.64, 1);
+  --ease-bui-decel: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-bui-theme: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-bui-press: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-out: var(--ease-bui-modal);
+  --ease-spring: var(--ease-bui-spring);
+  --ease-decel: var(--ease-bui-decel);
+  --bui-backdrop-modal: rgba(15, 23, 42, 0.55);
+  --bui-backdrop-drawer: rgba(15, 23, 42, 0.32);
+  --bui-backdrop-cmdk: rgba(15, 23, 42, 0.22);
+
+  /* Single Authoritative Compatibility Aliases (--a-*) for SVG charts & views */
+  --a-bg: var(--color-background-full);
+  --a-bg-2: var(--color-background-secondary-default);
+  --a-sb: var(--color-background-primary-default);
+  --a-card: var(--color-background-primary-default);
+  --a-surface: var(--color-background-primary-default);
+  --a-hover: var(--color-background-secondary-hover);
+  --a-line: var(--color-separator-border);
+  --a-line-soft: var(--color-separator-soft);
+  --a-text: var(--color-text-primary);
+  --a-text-1: var(--color-text-primary);
+  --a-text-2: var(--color-text-secondary);
+  --a-text-3: var(--color-text-tertiary);
+  --a-blue: var(--color-accent-600);
+  --a-blue-hover: var(--color-accent-500);
+  --a-blue-chart: var(--color-accent-500);
+  --a-blue-soft: var(--color-accent-100);
+  --a-blue-softer: var(--color-accent-50);
+  --a-lime: #10b981;
+  --a-lime-soft: var(--color-status-lime-bg);
+  --a-lime-text: var(--color-status-lime-fg);
+  --a-purple: #8b5cf6;
+  --a-pink: #f43f5e;
+  --a-pink-soft: var(--color-status-rose-bg);
+  --a-pink-text: var(--color-status-rose-fg);
+  --a-red: var(--color-text-error-primary);
+  --a-green: var(--color-text-success-primary);
+  --a-amber: var(--color-text-warning-primary);
+  --a-av-neutral: var(--color-neutral-200);
+  --a-shadow: var(--shadow-card);
+  --a-pop: var(--shadow-modal);
+  --a-font: var(--font-sans);
+}
+
+:root.dark,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Semantic Surfaces (Dark) */
+  --color-background-full: #121212;
+  --color-background-primary-default: #1c1c1e;
+  --color-background-primary-hover: rgba(64, 64, 64, 0.5);
+  --color-background-primary-active: #262626;
+  --color-background-secondary-default: #171717;
+  --color-background-secondary-hover: #262626;
+  --color-background-tertiary-default: #262626;
+  --color-background-inner-default: rgba(38, 38, 38, 0.6);
+  --color-stat-card-icon-background: #262626;
+  --color-surface-elevated: #222224;
+  --color-surface-subtle: #171717;
+
+  /* Semantic Text (Dark) */
+  --color-text-primary: #fafafa;
+  --color-text-secondary: #a3a3a3;
+  --color-text-tertiary: #737373;
+  --color-text-placeholder: #737373;
+  --color-text-error-primary: #f87171;
+  --color-text-success-primary: #4ade80;
+  --color-text-warning-primary: #fbbf24;
+
+  /* Semantic Borders (Dark) */
+  --color-border-card: rgba(255, 255, 255, 0.07);
+  --color-border-button-default: #38383a;
+  --color-border-button-hover: #636366;
+  --color-border-button-white: #27272a;
+  --color-border-checkbox-default: var(--color-neutral-700);
+  --color-border-checkbox-hover: var(--color-neutral-500);
+  --color-separator-border: rgba(255, 255, 255, 0.08);
+  --color-separator-soft: rgba(255, 255, 255, 0.05);
+  --color-border-focus-ring: var(--color-accent-500);
+
+  /* Notification Status Discs (Dark) */
+  --color-notification-information-background: rgba(30, 58, 138, 0.55);
+  --color-notification-information-foreground: #93c5fd;
+  --color-notification-success-background: rgba(20, 83, 45, 0.55);
+  --color-notification-success-foreground: #4ade80;
+  --color-notification-error-background: rgba(127, 29, 29, 0.55);
+  --color-notification-error-foreground: #f87171;
+  --color-notification-warning-background: rgba(120, 53, 15, 0.55);
+  --color-notification-warning-foreground: #fbbf24;
+
+  /* Switch & Control Indicator Tokens (Dark) */
+  --color-control-indicator-background: #ffffff;
+  --color-control-indicator-background-subtle: #f7f7f7;
+  --color-switch-off-chip-start: var(--color-background-tertiary-default);
+  --color-switch-off-chip-end: var(--color-background-tertiary-default);
+  --color-dropdown-item-hover-background: color-mix(in srgb, var(--color-neutral-700) 60%, transparent);
+
+  /* Semantic Icons (Dark) */
+  --color-foreground-icon-primary: #fafafa;
+  --color-foreground-icon-secondary: #a3a3a3;
+  --color-foreground-icon-tertiary: #525252;
+
+  /* Ghost Button (Dark) */
+  --color-button-ghost-background: #1e3a8a;
+  --color-button-ghost-foreground: #93c5fd;
+
+  /* Status Chips (Dark) */
+  --color-status-lime-bg: rgba(20, 83, 45, 0.55);    --color-status-lime-fg: #6ee7b7;
+  --color-status-yellow-bg: rgba(120, 53, 15, 0.55); --color-status-yellow-fg: #fcd34d;
+  --color-status-rose-bg: rgba(127, 29, 29, 0.55);   --color-status-rose-fg: #fca5a5;
+  --color-status-orange-bg: rgba(124, 45, 18, 0.55); --color-status-orange-fg: #fdba74;
+  --color-status-cyan-bg: rgba(8, 51, 68, 0.6);      --color-status-cyan-fg: #67e8f9;
+  --color-status-sky-bg: rgba(12, 74, 110, 0.55);    --color-status-sky-fg: #7dd3fc;
+  --color-status-blue-bg: rgba(23, 37, 84, 0.6);     --color-status-blue-fg: #93c5fd;
+  --color-status-purple-bg: rgba(59, 7, 100, 0.55);  --color-status-purple-fg: #c4b5fd;
+  --color-status-neutral-bg: #262626;                --color-status-neutral-fg: #a3a3a3;
+  --color-status-gray-bg: #171717;                   --color-status-gray-fg: #fafafa;
+  --color-status-soft-bg: #1f1f1f;                   --color-status-soft-fg: #a3a3a3;
+
+  /* Shadows (Dark) */
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24), 0 4px 12px rgba(0, 0, 0, 0.16);
+  --shadow-dropdown: 0 4px 12px rgba(0, 0, 0, 0.36), 0 12px 28px rgba(0, 0, 0, 0.28);
+  --shadow-sidebar: 0 2px 12px rgba(0, 0, 0, 0.32);
+  --shadow-modal: 0 24px 64px -12px rgb(0 0 0 / 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);
+
+  /* Compatibility Aliases (Dark overrides where semantics shift) */
+  --a-blue: var(--color-accent-500);
+  --a-blue-hover: var(--color-accent-400);
+  --a-blue-soft: rgba(30, 58, 138, 0.55);
+  --a-blue-softer: rgba(23, 37, 84, 0.45);
+  --a-av-neutral: #333338;
+}
+
+/* ==================== Typography Utility Ramp (Integer Scale: 11/12/13/14/16/22/28px) ==================== */
+.t-display-4 { font-size: 28px; line-height: 36px; font-weight: 700; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+.t-title-1   { font-size: 22px; line-height: 30px; font-weight: 600; letter-spacing: -0.02em; }
+.t-title-2   { font-size: 16px; line-height: 24px; font-weight: 600; letter-spacing: -0.015em; }
+.t-title-3   { font-size: 16px; line-height: 22px; font-weight: 600; letter-spacing: -0.01em; }
+.t-headline  { font-size: 16px; line-height: 22px; font-weight: 600; }
+.t-body      { font-size: 14px; line-height: 20px; font-weight: 400; }
+.t-body-2    { font-size: 13px; line-height: 18px; font-weight: 400; }
+.t-caption-1 { font-size: 12px; line-height: 16px; font-weight: 500; letter-spacing: 0.15px; }
+.t-caption-2 { font-size: 11px; line-height: 15px; font-weight: 500; letter-spacing: 0.2px; }
+.tabular-nums { font-variant-numeric: tabular-nums; }

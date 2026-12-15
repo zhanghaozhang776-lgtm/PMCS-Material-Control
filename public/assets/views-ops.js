@@ -1,0 +1,3580 @@
+(() => {
+  const PMCS = (window.PMCS = window.PMCS || {});
+  const {
+    state,
+    ICONS,
+    LOC_NAMES,
+    $,
+    esc,
+    fmt,
+    api,
+    toast,
+    isAdmin,
+    hasPerm,
+    saveUserLoc,
+    getViewPref,
+    setViewPref,
+    setCrumbs,
+    withButtonLock,
+  } = PMCS;
+
+  const {
+    Chip,
+    Meter,
+    HelpTip,
+    CellStack,
+    CellTrunc,
+    openRowActionMenu,
+    mountSearchField,
+    mountDataTable,
+    mountTabs,
+    openModal,
+    closeModal,
+    openConfirmModal,
+    openPromptModal,
+    openDrawer,
+    closeDrawer,
+    attachMaterialSuggest,
+    closeAllFloatingPops,
+    renderSapPickPdfButtons,
+    bindSapPickPdfButtons,
+    bindFileDropzone,
+  } = PMCS.ui;
+
+  function cleanSpec(s) {
+    return String(s || "-").replace(/\\+/g, " / ").replace(/\s*\/\s*\/\s*/g, " / ").trim() || "-";
+  }
+
+  function isReducedMotion() {
+    if (PMCS.motion && typeof PMCS.motion.prefersReducedMotion === "function") {
+      return PMCS.motion.prefersReducedMotion();
+    }
+    return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }
+
+  function animateCountUp(el, target, fromVal) {
+    if (!el) return;
+    const num = Number(target || 0);
+    if (isReducedMotion()) {
+      el.dataset.prevVal = String(num);
+      el.textContent = fmt(num);
+      return;
+    }
+    if (PMCS.motion && typeof PMCS.motion.countUp === "function") {
+      PMCS.motion.countUp(el, num, { duration: 320, formatter: fmt, fromVal });
+    } else {
+      el.textContent = fmt(num);
+    }
+  }
+
+  function enhanceCheckboxes(root) {
+    if (!root) return;
+    if (PMCS.ui && typeof PMCS.ui.enhanceCheckboxes === "function") {
+      PMCS.ui.enhanceCheckboxes(root);
+    }
+  }
+
+  function toggleCollapsePanel(panel, show, { duration = 300, onDone } = {}) {
+    if (!panel) return;
+    const seq = (panel._buiPanelSeq = (panel._buiPanelSeq || 0) + 1);
+    const wantOpen =
+      show === undefined ? panel.classList.contains("hidden") || panel.dataset.panelOpen === "0" : !!show;
+    panel.dataset.panelOpen = wantOpen ? "1" : "0";
+
+    if (wantOpen) {
+      const wasHidden = panel.classList.contains("hidden");
+      if (wasHidden) {
+        panel.classList.remove("hidden");
+        if (PMCS.motion && typeof PMCS.motion.collapseToggle === "function" && !isReducedMotion()) {
+          panel.style.height = "0px";
+          panel.style.opacity = "0";
+          panel.style.overflow = "hidden";
+        }
+      }
+      if (PMCS.motion && typeof PMCS.motion.cancelExit === "function") {
+        PMCS.motion.cancelExit(panel);
+      }
+      if (PMCS.motion && typeof PMCS.motion.collapseToggle === "function") {
+        PMCS.motion.collapseToggle(panel, true, {
+          duration,
+          onDone: () => {
+            if (panel._buiPanelSeq === seq && typeof onDone === "function") onDone();
+          },
+        });
+      } else {
+        panel.style.height = "";
+        panel.style.opacity = "";
+        panel.style.overflow = "";
+        if (typeof onDone === "function") onDone();
+      }
+    } else {
+      if (panel.classList.contains("hidden")) {
+        if (typeof onDone === "function") onDone();
+        return;
+      }
+      const finishClose = () => {
+        if (panel._buiPanelSeq === seq && panel.dataset.panelOpen === "0") {
+          panel.classList.add("hidden");
+          panel.style.height = "";
+          panel.style.opacity = "";
+          panel.style.overflow = "";
+          if (typeof onDone === "function") onDone();
+        }
+      };
+      if (PMCS.motion && typeof PMCS.motion.collapseToggle === "function") {
+        PMCS.motion.collapseToggle(panel, false, {
+          duration: Math.min(duration, 260),
+          onDone: finishClose,
+        });
+      } else {
+        finishClose();
+      }
+    }
+  }
+
+  const CONCRETE_LOCS = ["1001", "1004", "1010"];
+
+  function getConcreteLoc(loc) {
+    if (CONCRETE_LOCS.includes(loc)) return loc;
+    const def = state.sapDefaults && state.sapDefaults.default_storage_loc;
+    if (CONCRETE_LOCS.includes(def)) return def;
+    return "1001";
+  }
+
+  function getProjectChoices() {
+    const set = new Set([
+      ...(state.sapDefaults?.picking_projects || []),
+      ...(state.projects || []),
+      ...(state.reservedProjects || []),
+    ]);
+    const list = Array.from(set).filter((x) => x && x !== "ALL");
+    return list.length ? list : ["HB", "FB", "FB-运动台"];
+  }
+
+  function normalizeMaterialForFlow(raw) {
+    if (!raw) return null;
+    const mat = raw.material || raw;
+    const sapCode = String(raw.sap_code || mat.sap_code || "").trim();
+    const designCode = String(mat.design_code || raw.design_code || sapCode).trim();
+    const materialName = String(mat.material_name || raw.material_name || "").trim();
+    const unpostedCnt = Array.isArray(raw.unposted_picking)
+      ? raw.unposted_picking.length
+      : Number(raw.unposted_cnt || 0);
+    return {
+      sap_code: sapCode,
+      design_code: designCode,
+      code: designCode || sapCode,
+      material_name: materialName,
+      unit: mat.unit || raw.unit || "",
+      sap_qty: Number(raw.sap_qty ?? 0),
+      locked_qty: Number(raw.locked_qty ?? 0),
+      unposted_qty: Number(raw.unposted_qty ?? 0),
+      available_physical: Number(raw.available_physical ?? Math.max(0, Number(raw.sap_qty ?? 0) - Number(raw.locked_qty ?? 0) - Number(raw.unposted_qty ?? 0))),
+      open_po_qty: Number(raw.open_po_qty ?? raw.open_po_total ?? 0),
+      other_reserved: Number(raw.other_reserved ?? 0),
+      own_reserved: Number(raw.own_reserved ?? 0),
+      own_allocated_stock: Number(raw.own_allocated_stock ?? 0),
+      free_pool: Number(raw.free_pool ?? 0),
+      max_for_project: Number(raw.max_for_project ?? 0),
+      unposted_cnt: unpostedCnt,
+      unposted_records: Array.isArray(raw.unposted_picking) ? raw.unposted_picking : [],
+    };
+  }
+
+  // ==================== 1. Material Detail Drawer ====================
+  async function openMaterialDetailDrawer(sapCode, initialTab = "overview", optsOrCb = {}) {
+    if (!sapCode) return;
+    const opts = typeof optsOrCb === "function" ? { onDone: optsOrCb } : optsOrCb || {};
+    const loc = opts.storageLoc || state.storageLoc || "1001";
+    const proj = opts.projectCode || state.pickProject || getProjectChoices()[0] || "HB";
+
+    const drawer = openDrawer({
+      title: "物料台账与配额详情",
+      subtitle: `SAP 编码：${sapCode} · 库位：${LOC_NAMES[loc] || loc}`,
+      size: "md",
+      body: `<div class="bui-skeleton" style="height:120px;margin-bottom:12px;"></div><div class="bui-skeleton" style="height:220px;"></div>`,
+      footer: `<div id="mat-drawer-foot" style="display:flex;gap:8px;width:100%;justify-content:flex-end;"></div>`,
+    });
+    if (!drawer) return;
+
+    try {
+      const d = await api(
+        `/api/materials/${encodeURIComponent(sapCode)}/detail?storage_loc=${encodeURIComponent(loc)}&project_code=${encodeURIComponent(proj)}`
+      );
+      if (!drawer.bodyEl || !drawer.bodyEl.isConnected) return;
+
+      const mat = d.material || {};
+      const designCode = mat.design_code || d.sap_code;
+      const resv = d.reservations || [];
+      const pos = d.open_pos || [];
+      const unp = d.unposted_picking || [];
+
+      const titleEl = drawer.el.querySelector(".bui-drawer-title");
+      const subEl = drawer.el.querySelector(".bui-drawer-sub");
+      const displayName = mat.material_name || designCode || sapCode;
+      if (titleEl) {
+        titleEl.innerHTML = `<span class="md-title-row"><span class="md-title-text" title="${esc(displayName)}">${esc(displayName)}</span>${mat.part_type ? Chip(mat.part_type, "neutral", "caption") : ""}</span>`;
+      }
+      if (subEl) {
+        subEl.classList.add("mono");
+        subEl.textContent = `物料编码 ${designCode} · SAP ${d.sap_code}`;
+      }
+
+      drawer.bodyEl.innerHTML = `
+        <div id="mat-drawer-tabs"></div>
+        <div id="mat-drawer-panel"></div>`;
+
+      const rawSpec = cleanSpec(mat.spec || mat.brand_model || "");
+      const matNameTrim = String(mat.material_name || "").trim();
+      let displaySpec = rawSpec;
+      if (matNameTrim && displaySpec && displaySpec !== "-") {
+        if (displaySpec === matNameTrim) {
+          displaySpec = "-";
+        } else if (displaySpec.startsWith(matNameTrim)) {
+          const stripped = displaySpec.slice(matNameTrim.length).replace(/^[\s\/\\\-_·:：,，]+/, "").trim();
+          displaySpec = stripped || "-";
+        }
+      }
+      const locBinLabel = `${LOC_NAMES[d.storage_loc] || d.storage_loc || "-"}${d.bin_loc ? ` / ${d.bin_loc}` : ""}`;
+
+      const panelEl = $("#mat-drawer-panel");
+      const renderTab = (tabId) => {
+        if (!panelEl) return;
+        if (tabId === "overview") {
+          const totalPool = Math.max(1, Number(d.sap_qty || 0));
+          const freePct = Math.round((Math.max(0, Number(d.free_pool || 0)) / totalPool) * 100);
+          const unpCnt = unp.length;
+          const showUnpBar = Boolean(d.has_unposted_warning || unpCnt > 0);
+          const availPhys = Number(d.available_physical ?? Math.max(0, Number(d.sap_qty || 0) - Number(d.locked_qty || 0) - Number(d.unposted_qty || 0)));
+          const ownAlloc = Number(d.own_allocated_stock ?? Math.max(0, Number(d.max_for_project || 0) - Number(d.free_pool || 0)));
+          const ownResv = Number(d.own_reserved || 0);
+          const ownShort = Math.max(0, ownResv - ownAlloc);
+          const formulaDesc = `净可用现货 ${fmt(availPhys)}（= SAP ${fmt(d.sap_qty)} - 冻结 ${fmt(d.locked_qty)} - 未过账 ${fmt(d.unposted_qty)}） → ${esc(proj)} 预留实分 ${fmt(ownAlloc)}${ownShort > 0 ? `（预留 ${fmt(ownResv)}，缺口 ${fmt(ownShort)}）` : ""} + 公共池 ${fmt(d.free_pool)} = 最大可领 ${fmt(d.max_for_project)}`;
+          panelEl.innerHTML = `
+            <div class="md-sec-head">
+              <span>配额与库存（单位：${esc(mat.unit || "-")}）</span>
+              <span class="md-sync-at">同步于 ${esc(d.synced_at || "-")}</span>
+            </div>
+            <div class="quota-bar" style="margin-top:0;">
+              <div class="q-box"><span>SAP 现货库存</span><b data-q-val="${Number(d.sap_qty || 0)}">${fmt(d.sap_qty)}</b></div>
+              <div class="q-box"><span>排队审批冻结</span><b data-q-val="${Number(d.locked_qty || 0)}">${fmt(d.locked_qty)}</b></div>
+              <div class="q-box"><span>未过账占用</span><b data-q-val="${Number(d.unposted_qty || 0)}" class="${d.unposted_qty > 0 ? "num-red" : ""}">${fmt(d.unposted_qty)}</b></div>
+              <div class="q-box"><span>他项目预留</span><b data-q-val="${Number(d.other_reserved || 0)}">${fmt(d.other_reserved)}</b></div>
+              <div class="q-box"><span>公共池可用</span><b data-q-val="${Number(d.free_pool || 0)}" class="${Number(d.free_pool || 0) > 0 ? "num-ok" : "num-zero"}">${fmt(d.free_pool)}</b></div>
+              <div class="q-box highlight"><span>${esc(proj)} 最大可领</span><b data-q-val="${Number(d.max_for_project || 0)}">${fmt(d.max_for_project)}</b></div>
+            </div>
+            <div class="muted tabular-nums" style="font-size:11.5px;line-height:1.55;margin:8px 0 6px;padding:6px 10px;border-radius:6px;background:var(--color-background-secondary-default);">${formulaDesc}</div>
+            <div class="md-pool-bar">
+              ${Meter(freePct, d.max_for_project > 0 ? "success" : "warning", "公共池占比")}
+            </div>
+            ${
+              showUnpBar
+                ? `<div class="md-unposted-bar">
+                     <span class="md-unposted-bar-msg">${ICONS.alert}<span>存在 ${unpCnt || 1} 笔 SAP 未过账卡单（共占 ${fmt(d.unposted_qty)}），直接提单可能报错</span></span>
+                     <button type="button" class="md-unposted-goto" id="md-goto-unposted">查看卡单 →</button>
+                   </div>`
+                : ""
+            }
+            <div class="dr-kv-grid">
+              <div class="dr-kv full"><small>规格型号</small><span>${esc(displaySpec)}</span></div>
+              <div class="dr-kv"><small>品牌</small><span>${esc(mat.brand || "-")}</span></div>
+              <div class="dr-kv"><small>存储库位 / 仓位</small><span>${esc(locBinLabel)}</span></div>
+              <div class="dr-kv"><small>本项目(${esc(proj)})预留</small><b class="tabular-nums">${fmt(ownResv)}${ownResv > 0 && ownAlloc < ownResv ? ` <span class="muted" style="font-weight:400;font-size:11.5px;">(实分 ${fmt(ownAlloc)})</span>` : ""}</b></div>
+              <div class="dr-kv"><small>采购在途总量</small><b class="tabular-nums">${fmt(d.open_po_total)}</b></div>
+            </div>`;
+          panelEl.querySelectorAll("[data-q-val]").forEach((el) => {
+            const val = Number(el.dataset.qVal || 0);
+            if (val > 0) animateCountUp(el, val, 0);
+          });
+          const gotoBtn = $("#md-goto-unposted");
+          if (gotoBtn) {
+            gotoBtn.onclick = () => {
+              const tabBtn = $("#mat-drawer-tabs")?.querySelector('[data-tab-id="unposted"]');
+              if (tabBtn) tabBtn.click();
+            };
+          }
+        } else if (tabId === "reservations") {
+          panelEl.innerHTML = resv.length
+            ? `<div class="tbl-shell"><div class="tbl-in"><table class="tbl bui-table">
+                <thead><tr><th>项目</th><th>P</th><th>剩余预留</th><th>已分配现货</th><th>到货锁</th></tr></thead>
+                <tbody>
+                  ${resv
+                    .map(
+                      (r) => `
+                    <tr>
+                      <td>${Chip(r.project_code, r.project_code === proj ? "blue" : "neutral", "caption")}</td>
+                      <td class="num">P${r.priority || 1}</td>
+                      <td class="num">${fmt(r.remaining_qty)}</td>
+                      <td class="num num-ok">${fmt(r.allocated_stock)}</td>
+                      <td class="num">${fmt(r.arrived_locked_qty)}</td>
+                    </tr>`
+                    )
+                    .join("")}
+                </tbody>
+              </table></div></div>`
+            : `<div class="muted" style="padding:28px;text-align:center;">该物料在当前库位暂无活跃项目预留</div>`;
+        } else if (tabId === "open_pos") {
+          panelEl.innerHTML = pos.length
+            ? `<div class="tbl-shell"><div class="tbl-in"><table class="tbl bui-table">
+                <thead><tr><th>OA / 合同号</th><th>项目</th><th>未入库数</th><th>合同交期</th><th>状态 / 供应商</th></tr></thead>
+                <tbody>
+                  ${pos
+                    .map(
+                      (p) => `
+                    <tr>
+                      <td>
+                        <span class="code-mat">${esc(p.oa_no || p.contract_no || "-")}</span>
+                        ${p.contract_no && p.oa_no ? `<div class="code-des">${esc(p.contract_no)}</div>` : ""}
+                      </td>
+                      <td>${Chip(p.project_code || "-", "neutral", "caption")}</td>
+                      <td class="num">${fmt(p.open_qty)}</td>
+                      <td class="muted tabular-nums">${esc(p.contract_delivery || "-")}</td>
+                      <td>
+                        <div>${esc(Array.from(new Set([p.af_status, p.po_status].map((s) => (s || "").trim()).filter(Boolean))).join(" · ") || "-")}</div>
+                        ${p.supplier ? `<div class="muted" style="font-size:11.5px;">${esc(p.supplier)}</div>` : ""}
+                      </td>
+                    </tr>`
+                    )
+                    .join("")}
+                </tbody>
+              </table></div></div>`
+            : `<div class="muted" style="padding:28px;text-align:center;">当前无在途采购订单</div>`;
+        } else if (tabId === "unposted") {
+          panelEl.innerHTML = unp.length
+            ? `<div class="tbl-shell"><div class="tbl-in"><table class="tbl bui-table">
+                <thead><tr><th>SAP 领料单</th><th>申请人</th><th>审批</th><th>数量</th><th>日期</th></tr></thead>
+                <tbody>
+                  ${unp
+                    .map(
+                      (u) => `
+                    <tr>
+                      <td>
+                        <div class="code-sap">${esc(u.pick_no || "-")}</div>
+                        ${u.order_no || u.order_desc ? `<div class="muted" style="font-size:11px;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc([u.order_no, u.order_desc].filter(Boolean).join(" · "))}">${esc([u.order_no, u.order_desc].filter(Boolean).join(" · "))}</div>` : ""}
+                      </td>
+                      <td>${esc(u.applicant_name || "-")}</td>
+                      <td>${Chip(u.approval_status || "待审批", String(u.approval_status || "").includes("批准") ? "lime" : "yellow", "caption")}</td>
+                      <td class="num num-red">${fmt(u.pick_qty)}</td>
+                      <td class="muted tabular-nums">${esc(u.create_date || "-")}</td>
+                    </tr>`
+                    )
+                    .join("")}
+                </tbody>
+              </table></div></div>`
+            : `<div class="muted" style="padding:28px;text-align:center;">当前库位无未过账卡单记录</div>`;
+        }
+      };
+
+      mountTabs($("#mat-drawer-tabs"), {
+        variant: "underline",
+        activeId: ["overview", "reservations", "open_pos", "unposted"].includes(initialTab) ? initialTab : "overview",
+        panelEl,
+        tabs: [
+          { id: "overview", label: "概览与配额" },
+          { id: "reservations", label: "项目预留", badge: resv.length },
+          { id: "open_pos", label: "采购在途", badge: pos.length },
+          { id: "unposted", label: "未过账卡单", badge: unp.length },
+        ],
+        onChange: renderTab,
+      });
+      renderTab(["overview", "reservations", "open_pos", "unposted"].includes(initialTab) ? initialTab : "overview");
+
+      const foot = $("#mat-drawer-foot");
+      if (foot) {
+        const canPick = hasPerm("picking");
+        const canBorrow = Number(d.other_reserved || 0) > 0 && (hasPerm("borrows") || (hasPerm("picking") && state.user?.role !== "WAREHOUSE"));
+        foot.innerHTML = `
+          ${canBorrow ? `<button type="button" class="btn" id="md-borrow-btn">发起跨项目借调</button>` : ""}
+          ${canPick ? `<button type="button" class="btn btn-primary" id="md-pick-btn">发起该物料领料</button>` : ""}`;
+
+        if ($("#md-borrow-btn")) {
+          $("#md-borrow-btn").onclick = () => {
+            closeDrawer();
+            openBorrowModal(
+              {
+                sap_code: d.sap_code,
+                design_code: designCode,
+                material_name: mat.material_name || "",
+                to_project: proj,
+                storage_loc: getConcreteLoc(loc),
+              },
+              opts.onDone
+            );
+          };
+        }
+        if ($("#md-pick-btn")) {
+          $("#md-pick-btn").onclick = () => {
+            closeDrawer();
+            openPickingFlowModal(opts.onDone, { initialMaterial: d, projectCode: proj });
+          };
+        }
+      }
+    } catch (err) {
+      if (drawer.bodyEl) {
+        drawer.bodyEl.innerHTML = `<div class="alert-banner"><h4>加载物料详情失败</h4><p>${esc(err.message)}</p></div>`;
+      }
+    }
+  }
+
+  // ==================== 2. Unified Picking Flow Modal ====================
+  async function openPickingFlowModal(onDone, opts = {}) {
+    const projects = getProjectChoices();
+    const defProj =
+      opts.projectCode && opts.projectCode !== "ALL"
+        ? opts.projectCode
+        : state.pickProject && state.pickProject !== "ALL"
+        ? state.pickProject
+        : projects[0] || "HB";
+    const defLoc = getConcreteLoc(state.storageLoc);
+    const plants = state.sapDefaults?.plants?.length ? state.sapDefaults.plants : ["3300"];
+    const defPlant = state.sapDefaults?.default_plant || plants[0] || "3300";
+    const mvTypes = state.sapDefaults?.editable_movement_types?.length
+      ? state.sapDefaults.editable_movement_types
+      : ["261", "201", "221", "311"];
+    const defMv = state.sapDefaults?.default_movement_type || "261";
+    const allowMv = state.sapDefaults?.allow_edit_movement_type !== false;
+    const presetOrders = (state.sapDefaults?.picking_orders || []).filter((o) => o && o.order_no);
+    const recentOrders = (state.sapDefaults?.recent_orders || []).filter((o) => o && o.order_no);
+    const orderSuggestions = [];
+    const _seenOrd = new Set();
+    [...presetOrders, ...recentOrders].forEach((o) => {
+      const k = String(o.order_no).trim();
+      if (k && !_seenOrd.has(k)) {
+        _seenOrd.add(k);
+        orderSuggestions.push(o);
+      }
+    });
+    const getOrdersForProject = (proj) => {
+      const p = String(proj || "").trim().toUpperCase();
+      const matched = orderSuggestions.filter((o) => String(o.project_code || "").trim().toUpperCase() === p);
+      const others = orderSuggestions.filter((o) => String(o.project_code || "").trim().toUpperCase() !== p);
+      return { matched, ordered: [...matched, ...others] };
+    };
+    const initOrdInfo = getOrdersForProject(defProj);
+    const defOrder = (initOrdInfo.matched[0] || orderSuggestions[0])?.order_no || "";
+    const todayStr = new Date().toISOString().slice(0, 10);
+
+    const flowLines = [];
+    if (opts.initialMaterial) {
+      const norm = normalizeMaterialForFlow(opts.initialMaterial);
+      if (norm && norm.sap_code) {
+        flowLines.push({
+          ...norm,
+          req_qty: norm.max_for_project > 0 ? Math.min(1, norm.max_for_project) : 1,
+          batch_no: "",
+          remark: "",
+        });
+      }
+    }
+
+    const bodyHtml = `
+      <div class="sap-grid">
+        <label class="field">
+          <span>领用项目 <b>*</b></span>
+          <select id="nf-proj">
+            ${projects.map((p) => `<option value="${esc(p)}" ${p === defProj ? "selected" : ""}>${esc(p)}</option>`).join("")}
+          </select>
+        </label>
+        <label class="field">
+          <span>存储地点 <b>*</b></span>
+          <select id="nf-loc">
+            ${CONCRETE_LOCS.map((l) => `<option value="${l}" ${l === defLoc ? "selected" : ""}>${esc(LOC_NAMES[l] || l)}</option>`).join("")}
+          </select>
+        </label>
+        <label class="field">
+          <span>工厂 <b>*</b></span>
+          <select id="nf-plant">
+            ${plants.map((p) => `<option value="${esc(p)}" ${p === defPlant ? "selected" : ""}>${esc(p)}</option>`).join("")}
+          </select>
+        </label>
+        <label class="field">
+          <span>移动类型 <b>*</b></span>
+          <select id="nf-mv" ${allowMv ? "" : "disabled"}>
+            ${mvTypes.map((m) => `<option value="${esc(m)}" ${m === defMv ? "selected" : ""}>${esc(m)}</option>`).join("")}
+          </select>
+        </label>
+        <label class="field">
+          <span>生产/内部订单号 <b>*</b></span>
+          <input type="text" id="nf-order" list="nf-order-dl" value="${esc(defOrder)}" placeholder="输入或选择订单号">
+          <datalist id="nf-order-dl">
+            ${initOrdInfo.ordered
+              .slice(0, 30)
+              .map((o) => `<option value="${esc(o.order_no)}">${esc([o.project_code, o.desc || o.order_desc].filter(Boolean).join(" · "))}</option>`)
+              .join("")}
+          </datalist>
+        </label>
+        <label class="field">
+          <span>特殊库存标识</span>
+          <select id="nf-sp">
+            <option value="">标准库存（默认空）</option>
+            <option value="B">B - 客户寄售库存</option>
+            <option value="E">E - 销售订单库存</option>
+            <option value="Q">Q - 项目 WBS 库存</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="sap-grid hidden" id="nf-sp-extra">
+        <label class="field hidden" id="nf-f-cust"><span>客户代码 <b>*</b></span><input type="text" id="nf-cust" placeholder="特殊库存 B 必填"></label>
+        <label class="field hidden" id="nf-f-so"><span>销售订单号 <b>*</b></span><input type="text" id="nf-so" placeholder="特殊库存 E 必填"></label>
+        <label class="field hidden" id="nf-f-so-item"><span>行项目 <b>*</b></span><input type="text" id="nf-so-item" placeholder="如 10"></label>
+        <label class="field hidden" id="nf-f-wbs"><span>WBS 元素 <b>*</b></span><input type="text" id="nf-wbs" placeholder="特殊库存 Q 必填"></label>
+      </div>
+
+      <div style="display:grid;grid-template-columns:160px 1fr;gap:12px;margin-bottom:12px;">
+        <label class="field" style="margin:0;"><span>需求日期</span><input type="date" id="nf-req-date" value="${todayStr}"></label>
+        <label class="field" style="margin:0;"><span>单头备注</span><input type="text" id="nf-head-remark" placeholder="选填：领料用途、机台编号等"></label>
+      </div>
+
+      <div class="cfg-box" style="margin-bottom:12px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <input type="text" id="nf-mat-q" style="flex:1;min-width:220px;" placeholder="输入物料编码 / 名称 / 规格快速联想添加（点击即可查看现货物料）…">
+          <button type="button" class="btn btn-sm" id="nf-excel-btn">${ICONS.upload}<span>Excel 模板导入</span></button>
+          <a class="btn btn-sm btn-ghost" id="nf-tpl-dl" href="/api/permits/import-template?token=${encodeURIComponent(state.token)}" data-tip="下载标准领料批量导入 Excel 模板">${ICONS.download}<span>下载模板</span></a>
+        </div>
+
+        <div id="nf-excel-panel" class="${opts.autoTriggerUpload ? "" : "hidden"}" style="margin-top:10px;border-top:1px solid var(--color-separator-border);padding-top:10px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:12px;">
+            <span class="muted">先下载标准模板填写物料编码与数量，再拖拽至下方批量导入</span>
+            <a class="cell-link" style="display:inline-flex;align-items:center;gap:4px;font-weight:600;flex:none;" href="/api/permits/import-template?token=${encodeURIComponent(state.token)}">${ICONS.download}<span>下载领料模板</span></a>
+          </div>
+          <div class="bui-dropzone" id="nf-dropzone" style="min-height:116px;padding:14px;">
+            <input type="file" accept=".xlsx,.xls" class="hidden">
+            ${ICONS.upload}
+            <h4>点击或拖拽上传《领料批量导入模板.xlsx》</h4>
+            <p>系统将按当前单头项目/库位校验物料映射与可用配额，解析后自动填入下方明细表</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="tbl-shell" style="margin-bottom:12px;">
+        <div class="tbl-in" style="max-height:240px;overflow-y:auto;">
+          <table class="batch-mini-tbl">
+            <thead>
+              <tr>
+                <th>物料编码 / 名称</th>
+                <th>库存与可领配额</th>
+                <th>卡单</th>
+                <th style="width:92px;">批次</th>
+                <th style="width:94px;">领料数量 *</th>
+                <th style="width:120px;">行备注</th>
+                <th style="width:52px;text-align:right;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="nf-lines-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="nf-unposted-box" class="alert-banner hidden"></div>`;
+
+    const m = openModal({
+      title: "新建领料流程单",
+      subtitle: "单行与多行合并提单均生成唯一流程单号，实时校验项目预留与未过账卡单",
+      size: "wide",
+      body: bodyHtml,
+      footer: `
+        <span id="nf-summary" class="muted" style="margin-right:auto;font-size:12.5px;">共 0 项物料</span>
+        <button type="button" class="btn" id="nf-cancel">取消</button>
+        <button type="button" class="btn" id="nf-save-draft" data-tip="先创建领料流程单并锁定配额，暂不执行 SAP，后续可随时在列表中手动触发">仅创建（暂不执行 SAP）</button>
+        <button type="button" class="btn btn-primary" id="nf-submit">提交并执行 SAP</button>`,
+    });
+    if (!m) return;
+
+    function syncSpecialFields() {
+      const sp = $("#nf-sp").value;
+      const box = $("#nf-sp-extra");
+      box.classList.toggle("hidden", !sp);
+      $("#nf-f-cust").classList.toggle("hidden", sp !== "B");
+      $("#nf-f-so").classList.toggle("hidden", sp !== "E");
+      $("#nf-f-so-item").classList.toggle("hidden", sp !== "E");
+      $("#nf-f-wbs").classList.toggle("hidden", sp !== "Q");
+    }
+
+    function renderFlowLines() {
+      const tbody = $("#nf-lines-body");
+      const sumEl = $("#nf-summary");
+      const unpBox = $("#nf-unposted-box");
+      if (!tbody) return;
+
+      if (!flowLines.length) {
+        tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:24px;" class="muted">请通过上方搜索框联想添加，或使用 Excel 模板导入领料物料</td></tr>`;
+      } else {
+        const cumQtyBySap = {};
+        flowLines.forEach((l) => {
+          const k = l.sap_code || "";
+          cumQtyBySap[k] = (cumQtyBySap[k] || 0) + Number(l.req_qty || 0);
+        });
+        tbody.innerHTML = flowLines
+          .map((line, idx) => {
+            const cumQty = cumQtyBySap[line.sap_code || ""] || 0;
+            const exceed = cumQty > Number(line.max_for_project || 0) + 1e-6;
+            const isDupSap = cumQty > Number(line.req_qty || 0) + 1e-6;
+            const canBorrow = Number(line.max_for_project || 0) <= 0 && Number(line.other_reserved || 0) > 0 && (hasPerm("borrows") || (hasPerm("picking") && state.user?.role !== "WAREHOUSE"));
+            return `
+              <tr data-nf-idx="${idx}">
+                <td>
+                  <div class="code-mat">${esc(line.design_code || line.sap_code)}</div>
+                  <div class="muted" style="font-size:11.5px;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(line.material_name)}">${esc(line.material_name || line.sap_code)}</div>
+                </td>
+                <td>
+                  <div style="font-size:12px;" class="tabular-nums">
+                    SAP库 <b>${fmt(line.sap_qty)}</b> · 可领 <b class="${exceed ? "num-red" : "num-ok"}">${fmt(line.max_for_project)}</b>${exceed && isDupSap ? ` <span class="num-red" style="font-size:11px;">(同料号累计 ${fmt(cumQty)} 超上限)</span>` : ""}
+                  </div>
+                  ${
+                    Number(line.unposted_qty || 0) > 0 || Number(line.locked_qty || 0) > 0
+                      ? `<div class="muted tabular-nums" style="font-size:11px;">${[
+                          Number(line.unposted_qty || 0) > 0 ? `未过账占 ${fmt(line.unposted_qty)}` : "",
+                          Number(line.locked_qty || 0) > 0 ? `冻结 ${fmt(line.locked_qty)}` : "",
+                          `净现货 ${fmt(line.available_physical ?? Math.max(0, Number(line.sap_qty || 0) - Number(line.locked_qty || 0) - Number(line.unposted_qty || 0)))}`,
+                        ].filter(Boolean).join(" · ")}</div>`
+                      : ""
+                  }
+                  ${
+                    canBorrow
+                      ? `<button type="button" class="btn btn-xs" data-nf-borrow="${idx}" style="margin-top:3px;">从他项目借调 (他占 ${fmt(line.other_reserved)})</button>`
+                      : line.other_reserved > 0
+                      ? `<div class="muted" style="font-size:11px;">他项预留 ${fmt(line.other_reserved)}</div>`
+                      : ""
+                  }
+                </td>
+                <td>
+                  ${line.unposted_cnt > 0 ? Chip(`${line.unposted_cnt} 笔卡单`, "rose", "caption") : Chip("无", "gray", "caption")}
+                </td>
+                <td><input type="text" data-nf-batch="${idx}" value="${esc(line.batch_no || "")}" placeholder="选填"></td>
+                <td><input type="number" step="any" min="0.0001" data-nf-qty="${idx}" value="${esc(line.req_qty)}" style="${exceed ? "border-color:var(--color-text-error-primary);" : ""}"></td>
+                <td><input type="text" data-nf-rem="${idx}" value="${esc(line.remark || "")}" placeholder="行备注"></td>
+                <td style="text-align:right;"><button type="button" class="btn btn-xs" data-nf-del="${idx}">移除</button></td>
+              </tr>`;
+          })
+          .join("");
+      }
+
+      const totalQty = flowLines.reduce((s, l) => s + Number(l.req_qty || 0), 0);
+      if (sumEl) sumEl.textContent = `共 ${flowLines.length} 项物料 · 合计数量 ${fmt(totalQty)}`;
+
+      const unpostedLines = flowLines.filter((l) => Number(l.unposted_cnt || 0) > 0);
+      if (unpBox) {
+        if (unpostedLines.length) {
+          const prevAck = $("#nf-unposted-ack") ? $("#nf-unposted-ack").checked : false;
+          unpBox.classList.remove("hidden");
+          unpBox.innerHTML = `
+            <h4>${ICONS.alert} 检测到 ${unpostedLines.length} 项物料存在 SAP 未过账卡单（无 X 标识）</h4>
+            <p>直接提交同料号可能导致 SAP 建单失败或报错，请确认已核对以下物料的在途卡单：${unpostedLines.map((l) => `<b>${esc(l.design_code || l.sap_code)}</b>(${l.unposted_cnt}单)`).join("、")}</p>
+            <label class="alert-ack">
+              <input type="checkbox" id="nf-unposted-ack" ${prevAck ? "checked" : ""}>
+              <span>我已核对上述 SAP 未过账卡单，确认仍需继续提交领料单</span>
+            </label>`;
+          enhanceCheckboxes(unpBox);
+        } else {
+          unpBox.classList.add("hidden");
+          unpBox.innerHTML = "";
+        }
+      }
+
+      tbody.querySelectorAll("[data-nf-qty]").forEach((inp) => {
+        inp.oninput = () => {
+          const i = Number(inp.dataset.nfQty);
+          if (flowLines[i]) flowLines[i].req_qty = Number(inp.value || 0);
+          const tot = flowLines.reduce((s, l) => s + Number(l.req_qty || 0), 0);
+          if (sumEl) sumEl.textContent = `共 ${flowLines.length} 项物料 · 合计数量 ${fmt(tot)}`;
+          const cumMap = {};
+          flowLines.forEach((l) => {
+            const k = l.sap_code || "";
+            cumMap[k] = (cumMap[k] || 0) + Number(l.req_qty || 0);
+          });
+          tbody.querySelectorAll("[data-nf-qty]").forEach((qInp) => {
+            const j = Number(qInp.dataset.nfQty);
+            const fl = flowLines[j];
+            if (!fl) return;
+            const ex = (cumMap[fl.sap_code || ""] || 0) > Number(fl.max_for_project || 0) + 1e-6;
+            qInp.style.borderColor = ex ? "var(--color-text-error-primary)" : "";
+          });
+        };
+      });
+      tbody.querySelectorAll("[data-nf-batch]").forEach((inp) => {
+        inp.oninput = () => {
+          const i = Number(inp.dataset.nfBatch);
+          if (flowLines[i]) flowLines[i].batch_no = inp.value;
+        };
+      });
+      tbody.querySelectorAll("[data-nf-rem]").forEach((inp) => {
+        inp.oninput = () => {
+          const i = Number(inp.dataset.nfRem);
+          if (flowLines[i]) flowLines[i].remark = inp.value;
+        };
+      });
+      tbody.querySelectorAll("[data-nf-del]").forEach((btn) => {
+        btn.onclick = () => {
+          const i = Number(btn.dataset.nfDel);
+          flowLines.splice(i, 1);
+          renderFlowLines();
+        };
+      });
+      tbody.querySelectorAll("[data-nf-borrow]").forEach((btn) => {
+        btn.onclick = () => {
+          const line = flowLines[Number(btn.dataset.nfBorrow)];
+          if (!line) return;
+          const loc = $("#nf-loc").value;
+          const proj = $("#nf-proj").value;
+          openBorrowModal(
+            {
+              sap_code: line.sap_code,
+              design_code: line.design_code,
+              material_name: line.material_name,
+              to_project: proj,
+              storage_loc: loc,
+            },
+            () => refreshFlowLinesQuota()
+          );
+        };
+      });
+    }
+
+    async function refreshFlowLinesQuota() {
+      if (!flowLines.length) {
+        renderFlowLines();
+        return;
+      }
+      const loc = $("#nf-loc")?.value || defLoc;
+      const proj = $("#nf-proj")?.value || defProj;
+      await Promise.all(
+        flowLines.map(async (line) => {
+          try {
+            const d = await api(
+              `/api/materials/${encodeURIComponent(line.sap_code)}/detail?storage_loc=${encodeURIComponent(loc)}&project_code=${encodeURIComponent(proj)}`
+            );
+            line.sap_qty = Number(d.sap_qty ?? 0);
+            line.locked_qty = Number(d.locked_qty ?? 0);
+            line.unposted_qty = Number(d.unposted_qty ?? 0);
+            line.available_physical = Number(d.available_physical ?? Math.max(0, Number(d.sap_qty ?? 0) - Number(d.locked_qty ?? 0) - Number(d.unposted_qty ?? 0)));
+            line.other_reserved = Number(d.other_reserved ?? 0);
+            line.own_reserved = Number(d.own_reserved ?? 0);
+            line.own_allocated_stock = Number(d.own_allocated_stock ?? 0);
+            line.free_pool = Number(d.free_pool ?? 0);
+            line.max_for_project = Number(d.max_for_project ?? 0);
+            line.unposted_records = d.unposted_picking || [];
+            line.unposted_cnt = line.unposted_records.length;
+          } catch (_) {}
+        })
+      );
+      renderFlowLines();
+    }
+
+    function addMaterialLine(raw) {
+      const norm = normalizeMaterialForFlow(raw);
+      if (!norm || !norm.sap_code) return;
+      const exist = flowLines.find((l) => l.sap_code === norm.sap_code);
+      if (exist) {
+        exist.req_qty = Number(exist.req_qty || 0) + 1;
+        renderFlowLines();
+        toast(`物料 ${norm.design_code} 数量已 +1`);
+        return;
+      }
+      flowLines.push({
+        ...norm,
+        req_qty: norm.max_for_project > 0 ? Math.min(1, norm.max_for_project) : 1,
+        batch_no: "",
+        remark: "",
+      });
+      refreshFlowLinesQuota();
+    }
+
+    attachMaterialSuggest($("#nf-mat-q"), {
+      preferPlacement: "bottom",
+      showOnEmptyFocus: true,
+      getLoc: () => $("#nf-loc")?.value || defLoc,
+      getProj: () => $("#nf-proj")?.value || defProj,
+      onSelect: (item) => {
+        addMaterialLine(item);
+        if ($("#nf-mat-q")) $("#nf-mat-q").value = "";
+      },
+    });
+
+    const excelPanel = $("#nf-excel-panel");
+    if (excelPanel) excelPanel.dataset.panelOpen = opts.autoTriggerUpload ? "1" : "0";
+
+    $("#nf-excel-btn").onclick = () => {
+      closeAllFloatingPops();
+      const panel = $("#nf-excel-panel");
+      if (!panel) return;
+      const willOpen = panel.classList.contains("hidden") || panel.dataset.panelOpen === "0";
+      toggleCollapsePanel(panel, willOpen, { duration: 300 });
+    };
+
+    bindFileDropzone($("#nf-dropzone"), async (file) => {
+      const fd = new FormData();
+      fd.append("file", file);
+      const proj = $("#nf-proj").value;
+      const loc = $("#nf-loc").value;
+      const plant = $("#nf-plant").value;
+      const mv = $("#nf-mv").value;
+      const orderNo = $("#nf-order").value.trim();
+      try {
+        const res = await api(
+          `/api/permits/batch-preview-excel?project_code=${encodeURIComponent(proj)}&default_order_no=${encodeURIComponent(orderNo)}&default_storage_loc=${encodeURIComponent(loc)}&default_plant=${encodeURIComponent(plant)}&default_movement_type=${encodeURIComponent(mv)}`,
+          { method: "POST", body: fd }
+        );
+        const rows = res.items || [];
+        if (!rows.length) {
+          toast("Excel 中未解析出有效物料行", "warn");
+          return;
+        }
+        let added = 0;
+        let skipped = 0;
+        const errs = [];
+        rows.forEach((r) => {
+          const rowErrs = Array.isArray(r.field_errors) ? [...r.field_errors] : [];
+          const sapCode = String(r.sap_code || "").trim();
+          const qty = Number(r.req_qty);
+          if (!sapCode && !rowErrs.length) rowErrs.push("缺少有效物料编码");
+          if (r.mapping_found === false && !rowErrs.some((m) => m.includes("映射"))) {
+            rowErrs.push("未找到 SAP 主数据映射");
+          }
+          if ((!Number.isFinite(qty) || qty <= 0) && !rowErrs.some((m) => m.includes("数量"))) {
+            rowErrs.push("领料数量必须为大于 0 的有效数值");
+          }
+          if (rowErrs.length || !sapCode || r.mapping_found === false || !Number.isFinite(qty) || qty <= 0) {
+            skipped++;
+            errs.push(`第${r.row_no}行: ${rowErrs.join("；") || "数据校验未通过"}`);
+            return;
+          }
+          flowLines.push({
+            sap_code: sapCode,
+            design_code: r.design_code || r.code || sapCode,
+            material_name: r.material_name || "",
+            sap_qty: Number(r.sap_qty || 0),
+            max_for_project: Number(r.max_for_project || 0),
+            other_reserved: 0,
+            unposted_cnt: Number(r.unposted_cnt || 0),
+            req_qty: qty,
+            batch_no: r.batch_no || "",
+            remark: r.remark || "",
+          });
+          added++;
+        });
+        if (added > 0) {
+          toggleCollapsePanel($("#nf-excel-panel"), false, { duration: 260 });
+          await refreshFlowLinesQuota();
+        }
+        if (added === 0) {
+          toast(`导入失败：共 ${skipped} 行存在阻塞性错误未导入（${errs[0] || "请检查模板数据"}）`, "error");
+        } else if (skipped > 0) {
+          toast(`已导入 ${added} 行合法明细，已跳过 ${skipped} 行异常数据（${errs[0]}）`, "warn");
+        } else {
+          toast(`成功导入 ${added} 条领料明细`, "ok");
+        }
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    function syncOrderOptionsForProject(proj, { autoSwitchOrder = false } = {}) {
+      const dl = $("#nf-order-dl");
+      const ordInp = $("#nf-order");
+      const info = getOrdersForProject(proj);
+      if (dl) {
+        dl.innerHTML = info.ordered
+          .slice(0, 30)
+          .map((o) => `<option value="${esc(o.order_no)}">${esc([o.project_code, o.desc || o.order_desc].filter(Boolean).join(" · "))}</option>`)
+          .join("");
+      }
+      if (autoSwitchOrder && ordInp) {
+        const curVal = ordInp.value.trim();
+        const curPreset = orderSuggestions.find((o) => String(o.order_no).trim() === curVal);
+        const curBelongsOther = curPreset && curPreset.project_code && String(curPreset.project_code).trim().toUpperCase() !== String(proj || "").trim().toUpperCase();
+        if (!curVal || curBelongsOther) {
+          ordInp.value = info.matched[0]?.order_no || "";
+        }
+      }
+    }
+
+    function syncProjectFromOrder() {
+      const ordVal = ($("#nf-order")?.value || "").trim();
+      if (!ordVal) return;
+      const hit = presetOrders.find((o) => String(o.order_no).trim() === ordVal) || orderSuggestions.find((o) => String(o.order_no).trim() === ordVal);
+      const targetProj = (hit?.project_code || "").trim();
+      const projSel = $("#nf-proj");
+      if (!targetProj || !projSel) return;
+      if (projSel.value.trim() !== targetProj) {
+        const hasOpt = Array.from(projSel.options).some((opt) => opt.value === targetProj);
+        if (!hasOpt) {
+          const opt = document.createElement("option");
+          opt.value = targetProj;
+          opt.textContent = targetProj;
+          projSel.appendChild(opt);
+        }
+        projSel.value = targetProj;
+        syncOrderOptionsForProject(targetProj, { autoSwitchOrder: false });
+        refreshFlowLinesQuota();
+      }
+    }
+
+    $("#nf-sp").onchange = syncSpecialFields;
+    $("#nf-proj").onchange = () => {
+      syncOrderOptionsForProject($("#nf-proj").value.trim(), { autoSwitchOrder: true });
+      refreshFlowLinesQuota();
+    };
+    $("#nf-order").onchange = syncProjectFromOrder;
+    $("#nf-order").oninput = syncProjectFromOrder;
+    $("#nf-loc").onchange = refreshFlowLinesQuota;
+    $("#nf-cancel").onclick = closeModal;
+
+    async function doSubmitFlow(autoDispatchSap) {
+      if (!flowLines.length) {
+        toast("请至少添加一条领料明细", "error");
+        return;
+      }
+      const proj = $("#nf-proj").value.trim();
+      const loc = getConcreteLoc($("#nf-loc").value.trim());
+      const plant = $("#nf-plant").value.trim() || defPlant;
+      const mv = $("#nf-mv").value.trim() || "261";
+      const orderNo = $("#nf-order").value.trim();
+      const sp = $("#nf-sp").value.trim();
+      const reqDate = $("#nf-req-date").value.trim() || todayStr;
+      const headRemark = $("#nf-head-remark").value.trim();
+      const cust = $("#nf-cust").value.trim();
+      const so = $("#nf-so").value.trim();
+      const soItem = $("#nf-so-item").value.trim();
+      const wbs = $("#nf-wbs").value.trim();
+
+      if (!orderNo) {
+        toast("请填写生产/内部订单号*", "error");
+        $("#nf-order").focus();
+        return;
+      }
+      if (sp === "B" && !cust) {
+        toast("特殊库存 B 必须填写客户代码", "error");
+        return;
+      }
+      if (sp === "E" && (!so || !soItem)) {
+        toast("特殊库存 E 必须填写销售订单号和行项目", "error");
+        return;
+      }
+      if (sp === "Q" && !wbs) {
+        toast("特殊库存 Q 必须填写 WBS 元素", "error");
+        return;
+      }
+      for (let i = 0; i < flowLines.length; i++) {
+        if (!(Number(flowLines[i].req_qty) > 0)) {
+          toast(`第 ${i + 1} 行领料数量必须大于 0`, "error");
+          return;
+        }
+      }
+
+      const ackEl = $("#nf-unposted-ack");
+      const ackChecked = ackEl ? ackEl.checked : false;
+      const hasAnyUnposted = flowLines.some((l) => Number(l.unposted_cnt || 0) > 0);
+      if (hasAnyUnposted && !ackChecked) {
+        toast("存在 SAP 未过账卡单，请勾选下方确认复选框后再提交", "warn");
+        return;
+      }
+
+      const submitBtn = $("#nf-submit");
+      const draftBtn = $("#nf-save-draft");
+      if (submitBtn) submitBtn.disabled = true;
+      if (draftBtn) draftBtn.disabled = true;
+      if (autoDispatchSap && submitBtn) submitBtn.textContent = "提交中…";
+      if (!autoDispatchSap && draftBtn) draftBtn.textContent = "保存中…";
+      try {
+        const itemsPayload = flowLines.map((l) => ({
+          project_code: proj,
+          code: l.design_code || l.sap_code,
+          storage_loc: loc,
+          req_qty: Number(l.req_qty),
+          movement_type: mv,
+          special_stock: sp,
+          order_no: orderNo,
+          plant,
+          batch_no: l.batch_no || "",
+          customer_code: cust,
+          req_date: reqDate,
+          sales_order: so,
+          sales_order_item: soItem,
+          wbs_element: wbs,
+          remark: l.remark || headRemark || "",
+          unposted_warning_ack: ackChecked,
+          auto_dispatch_sap: autoDispatchSap,
+        }));
+
+        const res = await api("/api/permits/batch-apply", {
+          method: "POST",
+          body: { items: itemsPayload, unposted_warning_ack: ackChecked, auto_dispatch_sap: autoDispatchSap },
+        });
+        if (autoDispatchSap) {
+          toast(`已生成领料流程单 ${res.flow_no}（共 ${res.count} 项物料）并推入 SAP 队列`, "ok");
+        } else {
+          toast(`已创建领料流程单 ${res.flow_no}（共 ${res.count} 项，暂未执行 SAP），可随时点击「执行 SAP」`, "ok");
+        }
+        closeModal();
+        if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+        if (typeof onDone === "function") await onDone();
+      } catch (err) {
+        if (err.status === 409 && err.payload && err.payload.warnings) {
+          err.payload.warnings.forEach((w) => {
+            const target = flowLines.find((l) => l.sap_code === w.sap_code);
+            if (target) target.unposted_cnt = Math.max(1, (w.records || []).length);
+          });
+          renderFlowLines();
+          toast(err.message || "存在 SAP 未过账卡单，请勾选确认后提交", "warn");
+        } else {
+          toast(err.message, "error");
+        }
+      } finally {
+        if (submitBtn && submitBtn.isConnected) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = "提交并执行 SAP";
+        }
+        if (draftBtn && draftBtn.isConnected) {
+          draftBtn.disabled = false;
+          draftBtn.textContent = "仅创建（暂不执行 SAP）";
+        }
+      }
+    }
+    $("#nf-submit").onclick = () => doSubmitFlow(true);
+    if ($("#nf-save-draft")) $("#nf-save-draft").onclick = () => doSubmitFlow(false);
+
+    syncSpecialFields();
+    if (flowLines.length) {
+      refreshFlowLinesQuota();
+    } else {
+      renderFlowLines();
+    }
+  }
+
+  // ==================== 3. Inventory View ====================
+  async function viewInventory() {
+    setCrumbs("物料库存详情", "日常业务");
+    const main = $("#main");
+    if (!main) return;
+
+    // 始终拉取「项目预留调控」里实际设置了预留的项目清单，避免下拉框里出现无预留项目
+    if (hasPerm("dashboard") && (!Array.isArray(state.reservedProjects) || !state.reservedProjects.length)) {
+      try {
+        const meta = await api(`/api/dashboard/summary?storage_loc=${encodeURIComponent(state.storageLoc)}`);
+        if (Array.isArray(meta.reserved_projects)) state.reservedProjects = meta.reserved_projects;
+      } catch (_) {}
+    }
+
+    const pref = getViewPref("view_inventory", {});
+    const reservedProjects = Array.from(new Set((state.reservedProjects || []).filter((x) => x && x !== "ALL")));
+    const wantProj = pref.project_code || "ALL";
+    let curProj = wantProj !== "ALL" && reservedProjects.includes(wantProj) ? wantProj : "ALL";
+    let curQ = state.pickQuery || pref.q || "";
+    let onlyStock = state.pickOnlyStock ? true : (pref.only_in_stock !== undefined ? !!pref.only_in_stock : false);
+    let onlyTransit = !!pref.only_in_transit;
+    let onlyResv = !!pref.only_reserved;
+    let onlyUnp = state.pickOnlyUnposted ? true : (pref.only_unposted !== undefined ? !!pref.only_unposted : false);
+    let partType = pref.part_type || "ALL";
+
+    main.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title"><span class="page-title-row">物料库存详情 ${HelpTip("项目筛选仅列出「项目预留调控」中已配置预留的项目，选中后只展示该项目预留物料；点击物料编码查看完整档案")}</span></h1>
+          <p class="page-sub">${Chip(LOC_NAMES[state.storageLoc] || state.storageLoc, "blue", "subtle")}</p>
+        </div>
+        <div class="page-actions">
+          ${hasPerm("picking") ? `<button type="button" class="btn btn-primary" id="inv-new-pick">${ICONS.plus}<span>新建领料单</span></button>` : ""}
+          <button type="button" class="btn" id="inv-ref">${ICONS.refresh}<span>刷新</span></button>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <div id="inv-sf-slot"></div>
+        <select id="inv-proj" style="min-width:150px;" title="仅列出在「项目预留调控」中已设置预留的项目">
+          <option value="ALL" ${curProj === "ALL" ? "selected" : ""}>全部物料</option>
+          ${reservedProjects.map((p) => `<option value="${esc(p)}" ${p === curProj ? "selected" : ""}>预留项目：${esc(p)}</option>`).join("")}
+        </select>
+        <select id="inv-part" style="min-width:128px;">
+          <option value="ALL">全部类型</option>
+          <option value="标准件" ${partType === "标准件" ? "selected" : ""}>标准件</option>
+          <option value="外购件" ${partType === "外购件" ? "selected" : ""}>外购件</option>
+          <option value="外协件" ${partType === "外协件" ? "selected" : ""}>外协件</option>
+          <option value="加工件" ${partType === "加工件" ? "selected" : ""}>加工件</option>
+        </select>
+        <label class="check"><input type="checkbox" id="inv-stock" ${onlyStock ? "checked" : ""}><span>仅看有库存</span></label>
+        <label class="check"><input type="checkbox" id="inv-transit" ${onlyTransit ? "checked" : ""}><span>有在途</span></label>
+        <label class="check"><input type="checkbox" id="inv-resv" ${onlyResv ? "checked" : ""}><span>有预留</span></label>
+        <label class="check"><input type="checkbox" id="inv-unp" ${onlyUnp ? "checked" : ""}><span>有卡单</span></label>
+        <button type="button" class="btn btn-sm btn-tonal" id="inv-go">查询</button>
+        <button type="button" class="btn btn-sm" id="inv-reset">重置</button>
+      </div>
+
+      <div id="inv-dt"></div>`;
+
+    enhanceCheckboxes(main);
+
+    const sf = mountSearchField($("#inv-sf-slot"), {
+      placeholder: "搜索物料编码 / SAP码 / 名称 / 型号…",
+      value: curQ,
+      width: "260px",
+      onChange: (v) => {
+        curQ = v.trim();
+        state.pickQuery = curQ;
+        setViewPref("view_inventory", { q: curQ });
+      },
+      onSubmit: () => loadData({ resetPage: true }),
+    });
+
+    let dt = null;
+    let curItems = [];
+    let invReqSeq = 0;
+    const knownPartTypes = new Set(["标准件", "外购件", "外协件", "加工件"]);
+    if (partType && partType !== "ALL") knownPartTypes.add(partType);
+
+    dt = mountDataTable($("#inv-dt"), {
+      stateKey: "inventory",
+      serverSide: true,
+      hideSearch: true,
+      pageSize: 50,
+      pageSizeOptions: [30, 50, 100, 200, 500],
+      totalLabel: "匹配物料 SKU",
+      rowKey: (r, i) => `${r.sap_code}_${i}`,
+      columns: [
+        {
+          key: "design_code",
+          label: "物料编码",
+          render: (r) =>
+            CellStack(
+              `<button type="button" class="cell-link" data-inv-drawer="${esc(r.sap_code)}" data-tab="overview">${esc(r.design_code || r.sap_code || "-")}</button>`,
+              esc(r.sap_code || "-"),
+              { maxWidth: "148px", mono: true, subMono: true, title: `${r.design_code || ""} / ${r.sap_code || ""}` }
+            ),
+        },
+        {
+          key: "material_name",
+          label: "物料名称",
+          render: (r) => {
+            const rawSpec = r.brand_model || r.spec;
+            const sub = [rawSpec ? cleanSpec(rawSpec) : "", r.brand].filter(Boolean).join(" · ");
+            return CellStack(esc(r.material_name || "-"), esc(sub || "-"), {
+              maxWidth: "178px",
+              title: [r.material_name, sub].filter(Boolean).join(" | "),
+            });
+          },
+        },
+        {
+          key: "part_type",
+          label: "类型",
+          thClass: "hide-laptop",
+          tdClass: "hide-laptop",
+          filterVal: (r) => r.part_type || "(空白)",
+          render: (r) => (r.part_type ? Chip(r.part_type, "neutral", "caption") : `<span class="muted">-</span>`),
+        },
+        {
+          key: "sap_qty",
+          label: "SAP库存",
+          thClass: "col-num",
+          tdClass: "num",
+          filterable: false,
+          sortVal: (r) => Number(r.sap_qty || 0),
+          render: (r) => {
+            const sapQ = Number(r.sap_qty || 0);
+            const lkQ = Number(r.locked_qty || 0);
+            const unpQ = Number(r.unposted_qty || 0);
+            const avail = Number(r.available_physical ?? Math.max(0, sapQ - lkQ - unpQ));
+            const tipAttr = (lkQ > 0 || unpQ > 0)
+              ? ` data-tip="${esc(`SAP账面 ${fmt(sapQ)} - 排队冻结 ${fmt(lkQ)} - 未过账卡单 ${fmt(unpQ)} = 净可用现货 ${fmt(avail)}`)}"`
+              : "";
+            return sapQ === 0
+              ? `<span class="num num-zero"${tipAttr}>0</span>`
+              : `<span${tipAttr}><span class="num">${fmt(sapQ)}</span> <small class="muted">${esc(r.unit || "")}</small></span>`;
+          },
+        },
+        {
+          key: "open_po_qty",
+          label: "采购在途",
+          thClass: "col-num",
+          tdClass: "num",
+          filterable: false,
+          sortable: true,
+          sortVal: (r) => Number(r.open_po_qty || 0),
+          render: (r) =>
+            Number(r.open_po_qty) > 0
+              ? `<button type="button" class="link-num" data-inv-drawer="${esc(r.sap_code)}" data-tab="open_pos">${fmt(r.open_po_qty)}</button>`
+              : `<span class="num num-zero">0</span>`,
+        },
+        {
+          key: "other_reserved",
+          label: "他项预留",
+          thClass: "col-num",
+          tdClass: "num",
+          filterable: false,
+          sortable: true,
+          sortVal: (r) => Number(r.other_reserved || 0),
+          render: (r) => (Number(r.other_reserved) > 0 ? Chip(fmt(r.other_reserved), "yellow", "caption") : `<span class="num num-zero">0</span>`),
+        },
+        {
+          key: "own_reserved",
+          label: "本项目预留",
+          thClass: "col-num",
+          tdClass: "num",
+          filterable: false,
+          sortable: true,
+          sortVal: (r) => Number(r.own_reserved || 0),
+          render: (r) => {
+            const ownR = Number(r.own_reserved || 0);
+            if (ownR <= 0) return `<span class="num num-zero">0</span>`;
+            const ownAlloc = Number(r.own_allocated_stock || 0);
+            const tip = ownAlloc < ownR
+              ? `项目预留 ${fmt(ownR)}，扣除卡单/冻结后当前仅分配到现货 ${fmt(ownAlloc)}（现货缺口 ${fmt(ownR - ownAlloc)}）`
+              : `项目预留 ${fmt(ownR)}，当前现货充足（已全额分配 ${fmt(ownAlloc)}）`;
+            return `<span data-tip="${esc(tip)}">${Chip(fmt(ownR), "blue", "caption")}</span>`;
+          },
+        },
+        {
+          key: "free_pool",
+          label: "公共池可用",
+          thClass: "col-num",
+          tdClass: "num",
+          filterable: false,
+          sortable: true,
+          sortVal: (r) => Number(r.free_pool || 0),
+          render: (r) => {
+            const fp = Number(r.free_pool || 0);
+            const sapQ = Number(r.sap_qty || 0);
+            const lkQ = Number(r.locked_qty || 0);
+            const unpQ = Number(r.unposted_qty || 0);
+            const totR = Number(r.total_reserved || 0);
+            const avail = Number(r.available_physical ?? Math.max(0, sapQ - lkQ - unpQ));
+            const tip = `公共池可用 = max(0, 净现货 ${fmt(avail)} - 预留汇总 ${fmt(totR)}) = ${fmt(fp)}（净现货 = SAP库存 ${fmt(sapQ)} - 冻结 ${fmt(lkQ)} - 卡单 ${fmt(unpQ)}）`;
+            return `<span class="num ${fp > 0 ? "num-ok" : "num-zero"}" data-tip="${esc(tip)}">${fmt(fp)}</span>`;
+          },
+        },
+        {
+          key: "max_for_project",
+          label: "本项目可领",
+          thClass: "col-num",
+          tdClass: "num",
+          filterable: false,
+          sortable: true,
+          sortVal: (r) => Number(r.max_for_project || 0),
+          render: (r) => {
+            const maxP = Number(r.max_for_project || 0);
+            const fp = Number(r.free_pool || 0);
+            const ownR = Number(r.own_reserved || 0);
+            const ownAlloc = Number(r.own_allocated_stock || 0);
+            const sapQ = Number(r.sap_qty || 0);
+            const lkQ = Number(r.locked_qty || 0);
+            const unpQ = Number(r.unposted_qty || 0);
+            const avail = Number(r.available_physical ?? Math.max(0, sapQ - lkQ - unpQ));
+            const isProj = curProj !== "ALL";
+            if (!isProj) {
+              const tip = `未选具体项目，当前按公共池可用量 (${fmt(fp)}) 计算；选择「预留项目」后可查看该项目含预留的最大可领量`;
+              return `<span class="num ${maxP > 0 ? "num-ok" : "num-zero"}" data-tip="${esc(tip)}">${fmt(maxP)}</span>`;
+            }
+            let sub = "";
+            if (ownR > 0 && ownAlloc < ownR) {
+              sub = `<span style="color:var(--color-text-warning-primary, #b45309);">实分 ${fmt(ownAlloc)}/${fmt(ownR)}</span>`;
+            } else if (ownAlloc > 0 && fp > 0) {
+              sub = `预${fmt(ownAlloc)}+公${fmt(fp)}`;
+            } else if (ownAlloc > 0) {
+              sub = `含预留 ${fmt(ownAlloc)}`;
+            }
+            const tip = `${curProj} 最大可领 ${fmt(maxP)} = 本项目预留实分 ${fmt(ownAlloc)}（预留 ${fmt(ownR)}，净现货 ${fmt(avail)} = SAP ${fmt(sapQ)} - 冻结 ${fmt(lkQ)} - 卡单 ${fmt(unpQ)}） + 公共池 ${fmt(fp)}`;
+            return `<div data-tip="${esc(tip)}">${CellStack(
+              `<span class="num ${maxP > 0 ? "num-ok" : "num-zero"}">${fmt(maxP)}</span>`,
+              sub,
+              { maxWidth: "92px" }
+            )}</div>`;
+          },
+        },
+        {
+          key: "unposted_cnt",
+          label: "未过账卡单",
+          sortVal: (r) => Number(r.unposted_cnt || 0),
+          filterVal: (r) => (Number(r.unposted_cnt) > 0 ? "有卡单" : "无"),
+          render: (r) =>
+            Number(r.unposted_cnt) > 0
+              ? `<button type="button" class="chip chip-caption chip-rose chip-click" data-inv-drawer="${esc(r.sap_code)}" data-tab="unposted">${r.unposted_cnt}单(${fmt(r.unposted_qty)})</button>`
+              : `<span class="num-zero">无</span>`,
+        },
+        {
+          key: "_ops",
+          label: "操作",
+          thClass: "ops",
+          tdClass: "ops",
+          filterable: false,
+          render: (r) => `
+            <div class="row-ops">
+              ${hasPerm("picking") ? `<button type="button" class="btn btn-xs btn-tonal" data-inv-pick="${esc(r.sap_code)}">领料</button>` : ""}
+              <button type="button" class="btn-icon-sm" data-inv-drawer="${esc(r.sap_code)}" data-tab="overview" data-tip="查看物料详情">${ICONS.eye}</button>
+            </div>`,
+        },
+      ],
+      rows: [],
+      totalRows: 0,
+      onQueryChange: (qState) => loadData({ queryState: qState, preserveState: true }),
+      onAfterRender: (bodyEl) => {
+        const effProj = curProj !== "ALL" ? curProj : (state.pickProject || getProjectChoices()[0] || "HB");
+        bodyEl.querySelectorAll("[data-inv-drawer]").forEach((btn) => {
+          btn.onclick = () =>
+            openMaterialDetailDrawer(btn.dataset.invDrawer, btn.dataset.tab || "overview", {
+              projectCode: effProj,
+              storageLoc: state.storageLoc,
+              onDone: () => loadData({ preserveState: true }),
+            });
+        });
+        bodyEl.querySelectorAll("[data-inv-pick]").forEach((btn) => {
+          btn.onclick = () => {
+            const row = curItems.find((x) => x.sap_code === btn.dataset.invPick);
+            if (row) openPickingFlowModal(() => loadData({ preserveState: true }), { initialMaterial: row, projectCode: effProj });
+          };
+        });
+      },
+    });
+
+    async function loadData(opts = {}) {
+      curQ = (sf ? sf.getValue() : curQ).trim();
+      curProj = $("#inv-proj").value || "ALL";
+      partType = $("#inv-part").value || "ALL";
+      onlyStock = $("#inv-stock").checked;
+      onlyTransit = $("#inv-transit").checked;
+      onlyResv = $("#inv-resv").checked;
+      onlyUnp = $("#inv-unp").checked;
+
+      state.pickQuery = curQ;
+      if (curProj !== "ALL") state.pickProject = curProj;
+      state.pickOnlyStock = onlyStock;
+      state.pickOnlyUnposted = onlyUnp;
+      setViewPref("view_inventory", {
+        q: curQ,
+        project_code: curProj,
+        part_type: partType,
+        only_in_stock: onlyStock,
+        only_in_transit: onlyTransit,
+        only_reserved: onlyResv,
+        only_unposted: onlyUnp,
+      });
+
+      if (opts.clearFilters && dt) dt.clearColFilters({ silent: true });
+      if (opts.resetPage && dt) dt.setPage(1);
+      const qst = opts.queryState || (dt ? dt.getState() : { page: 1, pageSize: 50, sortKey: "", sortDir: "desc", colFilters: {} });
+      const reqId = ++invReqSeq;
+
+      const isProjScoped = curProj !== "ALL";
+      const qs = new URLSearchParams({
+        q: curQ,
+        storage_loc: state.storageLoc,
+        project_code: isProjScoped ? curProj : "",
+        only_in_stock: String(onlyStock),
+        only_in_transit: String(onlyTransit),
+        only_reserved: String(onlyResv),
+        only_project_reserved: String(isProjScoped),
+        only_unposted: String(onlyUnp),
+        part_type: partType,
+        page: String(opts.resetPage ? 1 : qst.page || 1),
+        page_size: String(qst.pageSize || 50),
+        sort_by: qst.sortKey || "",
+        sort_dir: qst.sortDir || "desc",
+      });
+      if (qst.colFilters && Object.keys(qst.colFilters).length > 0) {
+        qs.set("col_filters", JSON.stringify(qst.colFilters));
+      }
+      let res;
+      try {
+        res = await api(`/api/materials/search?${qs.toString()}`);
+      } catch (err) {
+        toast(err.message || "查询物料库存失败", "error");
+        return;
+      }
+      if (reqId !== invReqSeq) return;
+      const items = res.items || [];
+      curItems = items;
+
+      const ptSel = $("#inv-part");
+      if (ptSel) {
+        (res.part_types || []).forEach((t) => { if (t) knownPartTypes.add(t); });
+        items.forEach((x) => { if (x.part_type) knownPartTypes.add(x.part_type); });
+        const allPts = Array.from(knownPartTypes);
+        ptSel.innerHTML = `<option value="ALL">全部类型</option>` + allPts.map((t) => `<option value="${esc(t)}" ${t === partType ? "selected" : ""}>${esc(t)}</option>`).join("");
+      }
+
+      dt.setRows(items, {
+        total: res.total ?? items.length,
+        page: res.page ?? (opts.resetPage ? 1 : qst.page || 1),
+        facets: res.facets || undefined,
+        preserveState: !!opts.preserveState,
+      });
+    }
+
+    $("#inv-go").onclick = () => loadData({ resetPage: true });
+    $("#inv-ref").onclick = () => loadData({ preserveState: true });
+    $("#inv-proj").onchange = () => loadData({ clearFilters: true, resetPage: true });
+    $("#inv-part").onchange = () => loadData({ clearFilters: true, resetPage: true });
+    ["#inv-stock", "#inv-transit", "#inv-resv", "#inv-unp"].forEach((id) => {
+      if ($(id)) $(id).onchange = () => loadData({ clearFilters: true, resetPage: true });
+    });
+    $("#inv-reset").onclick = () => {
+      $("#inv-proj").value = "ALL";
+      $("#inv-part").value = "ALL";
+      $("#inv-stock").checked = false;
+      $("#inv-transit").checked = false;
+      $("#inv-resv").checked = false;
+      $("#inv-unp").checked = false;
+      if (sf) sf.setValue("");
+      curQ = "";
+      loadData({ clearFilters: true, resetPage: true });
+    };
+    if ($("#inv-new-pick")) {
+      $("#inv-new-pick").onclick = () =>
+        openPickingFlowModal(() => loadData({ preserveState: true }), {
+          projectCode: curProj !== "ALL" ? curProj : (state.pickProject || getProjectChoices()[0] || "HB"),
+        });
+    }
+
+    await loadData();
+  }
+
+  // ==================== 4. Picking Flows View ====================
+  function groupPermitsIntoFlows(items) {
+    const map = new Map();
+    (items || []).forEach((it) => {
+      const fkey = (it.rpa_batch_id || "").trim() || it.permit_no;
+      if (!map.has(fkey)) {
+        map.set(fkey, {
+          flow_no: fkey,
+          batchId: (it.rpa_batch_id || "").trim(),
+          isBatch: !!(it.rpa_batch_id || "").trim(),
+          lines: [],
+        });
+      }
+      map.get(fkey).lines.push(it);
+    });
+
+    const flows = [];
+    map.forEach((grp) => {
+      const lines = grp.lines;
+      const head = lines[0] || {};
+      const totalQty = lines.reduce((s, x) => s + Number(x.req_qty || 0), 0);
+      const rpaSt = lines.find((x) => x.rpa_status)?.rpa_status || head.rpa_status || "";
+      const permitSt = head.status || "QUEUED";
+
+      const lineRank = {
+        RUNNING: 1,
+        FAILED: 2,
+        WAIT_APPROVAL: 3,
+        QUEUED: 4,
+        DRAFT: 5,
+        SUCCESS: 6,
+        EXPIRED: 7,
+        CANCELLED: 8,
+      };
+      let flowStatus = "CANCELLED";
+      let bestRank = 99;
+      lines.forEach((ln) => {
+        const lSt = String(ln.status || "QUEUED").toUpperCase();
+        const lRpa = String(ln.rpa_status || "").toUpperCase();
+        let eff = "QUEUED";
+        if (lRpa === "RUNNING" || lSt === "RUNNING") eff = "RUNNING";
+        else if (lRpa === "FAILED" || lSt === "FAILED") eff = "FAILED";
+        else if (lSt === "SUCCESS" || lSt === "EXPIRED" || lSt === "CANCELLED") eff = lSt;
+        else if (lSt === "DRAFT") eff = "DRAFT";
+        else if (lRpa === "WAIT_APPROVAL" || (ln.sap_pick_no && (lSt === "QUEUED" || lSt === "LOCKED"))) eff = "WAIT_APPROVAL";
+        else eff = "QUEUED";
+        const rk = lineRank[eff] || 99;
+        if (rk < bestRank) {
+          bestRank = rk;
+          flowStatus = eff;
+        }
+      });
+
+      flows.push({
+        ...grp,
+        flowStatus,
+        permitSt,
+        rpaSt,
+        totalQty,
+        project_code: head.project_code || "",
+        storage_loc: head.storage_loc || "",
+        order_no: head.order_no || "",
+        applicant_name: head.applicant_name || "",
+        sap_pick_no: lines.find((x) => x.sap_pick_no)?.sap_pick_no || "",
+        sap_doc_no: lines.find((x) => x.sap_doc_no)?.sap_doc_no || "",
+        sap_pdf_path: lines.find((x) => x.sap_pdf_path)?.sap_pdf_path || "",
+        sap_approval_status: lines.find((x) => x.sap_approval_status)?.sap_approval_status || "",
+        has_pdf: lines.some((x) => !!x.has_pdf || !!x.sap_pdf_path),
+        can_export_pdf: lines.some((x) => !!x.can_export_pdf),
+        sap_error_msg: lines.find((x) => x.sap_error_msg)?.sap_error_msg || "",
+        rpa_step_msg: head.rpa_step_msg || "",
+        rpa_queue_pos: Number(head.rpa_queue_pos || 0),
+        created_at: head.created_at || "",
+      });
+    });
+    return flows;
+  }
+
+  function flowStatusChip(r) {
+    const sapAppr = String(r.sap_approval_status || "").trim();
+    const isApprovedPendingPost =
+      !!r.sap_pick_no &&
+      !["SUCCESS", "CANCELLED", "EXPIRED"].includes(r.flowStatus) &&
+      (sapAppr.toUpperCase() === "APPROVED" || sapAppr === "批准" || sapAppr.includes("已批准"));
+    if (isApprovedPendingPost) {
+      return Chip("已批准·待核销", "ok", "caption", r.rpa_step_msg || r.sap_error_msg || "SAP 审批已通过，待仓库过账核销");
+    }
+    const map = {
+      DRAFT: ["待手动执行", "purple"],
+      QUEUED: ["待 SAP 执行", "sky"],
+      RUNNING: ["SAP 执行中", "blue"],
+      WAIT_APPROVAL: ["已建单·待审批", "amber"],
+      FAILED: ["SAP 执行失败", "red"],
+      SUCCESS: ["已过账核销", "lime"],
+      CANCELLED: ["已取消", "neutral"],
+      EXPIRED: ["已过期", "gray"],
+    };
+    const [lbl, clr] = map[r.flowStatus] || [r.flowStatus, "neutral"];
+    return Chip(lbl, clr, "caption", r.rpa_step_msg || r.sap_error_msg || "");
+  }
+
+  async function openUploadPermitPdfModal(flowRow, onDone) {
+    const targetPermitNo = flowRow.lines[0]?.permit_no || flowRow.flow_no;
+    const m = openModal({
+      title: "手动补传 SAP 领料单 PDF",
+      subtitle: `流程单：${flowRow.flow_no}${flowRow.sap_pick_no ? ` · SAP 单号：${flowRow.sap_pick_no}` : ""}`,
+      size: "sm",
+      body: `
+        <div class="bui-dropzone" id="pf-pdf-dz">
+          <input type="file" accept=".pdf,application/pdf" class="hidden">
+          ${ICONS.upload}
+          <h4>点击或拖拽上传领料单 PDF 文件</h4>
+          <p>上传后将自动更新该流程单的审批状态为“批准”</p>
+        </div>`,
+      footer: `<button type="button" class="btn" id="pf-pdf-cancel">关闭</button>`,
+    });
+    if (!m) return;
+    $("#pf-pdf-cancel").onclick = closeModal;
+    bindFileDropzone($("#pf-pdf-dz"), async (file) => {
+      const fd = new FormData();
+      fd.append("file", file);
+      try {
+        await api(`/api/permits/${encodeURIComponent(targetPermitNo)}/upload-pdf`, {
+          method: "POST",
+          body: fd,
+        });
+        toast("领料单 PDF 补传成功", "ok");
+        closeModal();
+        if (typeof onDone === "function") await onDone();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
+  async function viewPicking() {
+    setCrumbs("领料申请与提单", "日常业务");
+    const main = $("#main");
+    if (!main) return;
+
+    const projects = getProjectChoices();
+    const expanded = new Set();
+    let curStatus = "ALL";
+    let curProj = "ALL";
+    let curQ = "";
+    let page = 1;
+    let pageSize = Number(getViewPref("dt_picking_flows", {}).pageSize) || 50;
+    let allFlows = [];
+
+    main.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title"><span class="page-title-row">领料申请与提单 ${HelpTip("点击流程单号或查看图标可在右侧抽屉查看完整物料明细、SAP 审批进度与报错详情")}</span></h1>
+        </div>
+        <div class="page-actions">
+          <button type="button" class="btn btn-primary" id="pf-new">${ICONS.plus}<span>新建领料单</span></button>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <select id="pf-status" style="min-width:150px;">
+          <option value="ALL">全部状态</option>
+          <option value="DRAFT">待手动执行（暂未推 SAP）</option>
+          <option value="QUEUED">待 SAP 执行</option>
+          <option value="RUNNING">SAP 执行中</option>
+          <option value="WAIT_APPROVAL">已建单·待审批</option>
+          <option value="FAILED">SAP 执行失败</option>
+          <option value="SUCCESS">已过账核销</option>
+          <option value="EXPIRED">已过期</option>
+          <option value="CANCELLED">已取消</option>
+        </select>
+        <select id="pf-proj" style="min-width:130px;">
+          <option value="ALL">全部项目</option>
+          ${projects.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("")}
+        </select>
+        <div id="pf-sf-slot"></div>
+        <button type="button" class="btn btn-sm btn-tonal" id="pf-go">查询</button>
+        <button type="button" class="btn btn-sm" id="pf-reset">重置</button>
+      </div>
+
+      <div class="dt-card" id="pf-card">
+        <div class="dt-toolbar">
+          <div class="dt-total"><small>领料流程单</small><b id="pf-cnt">0 条</b></div>
+          <div class="dt-controls">
+            <a class="btn btn-sm" id="pf-export-sap" href="/api/permits/export-sap-template?status=DRAFT,QUEUED&token=${encodeURIComponent(state.token)}" data-tip="导出草稿与待执行领料单为 SAP 模板">${ICONS.fileText}<span>导出 SAP 模板</span></a>
+            <button type="button" class="btn btn-sm" id="pf-refresh">${ICONS.refresh}<span>刷新</span></button>
+          </div>
+        </div>
+        <div class="dt-scroll">
+          <table class="tbl bui-table tbl-fixed">
+            <thead>
+              <tr>
+                <th style="min-width:136px;">流程单号</th>
+                <th style="min-width:142px;">物料摘要</th>
+                <th style="min-width:86px;">项目 / 库位</th>
+                <th class="hide-laptop" style="min-width:86px;">生产订单</th>
+                <th class="col-num" style="min-width:48px;">数量</th>
+                <th class="hide-laptop" style="min-width:64px;">申请人</th>
+                <th class="col-status-nowrap" style="min-width:112px;white-space:nowrap;">状态</th>
+                <th style="min-width:118px;white-space:nowrap;">SAP 单号</th>
+                <th class="ops" style="min-width:116px;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="pf-body"></tbody>
+          </table>
+        </div>
+        <div class="dt-pager" id="pf-pager"></div>
+      </div>`;
+
+    const sf = mountSearchField($("#pf-sf-slot"), {
+      placeholder: "搜索流程单 / 物料 / 订单 / 申请人…",
+      width: "240px",
+      onChange: (v) => { curQ = v.trim(); },
+      onSubmit: () => loadData({ resetPage: true }),
+    });
+
+    const canConfirmRole = isAdmin() || state.user?.role === "WAREHOUSE";
+
+    async function handleConfirmFlow(r, triggerBtn = null) {
+      const docNo = await openPromptModal({
+        title: "确认过账核销",
+        message: `确认对流程单 ${r.flow_no}（共 ${r.lines.length} 项物料）执行过账核销并核减项目预留吗？`,
+        label: "SAP 领料凭证号（可选）",
+        placeholder: "留空默认标记整单已过账核销",
+        required: false,
+        confirmText: "确认核销",
+      });
+      if (docNo === null) return;
+      await withButtonLock(triggerBtn, async () => {
+        try {
+          const url = r.isBatch
+            ? `/api/permits/batch/${encodeURIComponent(r.batchId)}/confirm-issued`
+            : `/api/permits/${encodeURIComponent(r.lines[0].permit_no)}/confirm-issued`;
+          await api(url, { method: "POST", body: { sap_doc_no: docNo } });
+          toast(`流程单 ${r.flow_no} 已确认过账核销`, "ok");
+          closeDrawer();
+          await loadData();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }, "核销中…");
+    }
+
+    async function handleCancelFlow(r, triggerBtn = null) {
+      const ok = await openConfirmModal({
+        title: "取消领料流程单",
+        message: `确定取消流程单 ${r.flow_no}（共 ${r.lines.length} 项物料）吗？`,
+        detail: "取消后将立即释放该单锁定的配额。",
+        confirmText: "确认取消整单",
+        tone: "danger",
+      });
+      if (!ok) return;
+      await withButtonLock(triggerBtn, async () => {
+        try {
+          const url = r.isBatch
+            ? `/api/permits/batch/${encodeURIComponent(r.batchId)}/cancel`
+            : `/api/permits/${encodeURIComponent(r.lines[0].permit_no)}/cancel`;
+          await api(url, { method: "POST" });
+          toast(`流程单 ${r.flow_no} 已取消`, "ok");
+          closeDrawer();
+          await loadData();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }, "取消中…");
+    }
+
+    async function handleDispatchFlow(r, triggerBtn = null) {
+      const ok = await openConfirmModal({
+        title: "立即执行 SAP 领料",
+        message: `确定将流程单 ${r.flow_no}（共 ${r.lines.length} 项物料，合计 ${fmt(r.totalQty)}）立即推入 SAP 自动领料队列吗？`,
+        confirmText: "立即执行",
+      });
+      if (!ok) return;
+      await withButtonLock(triggerBtn, async () => {
+        try {
+          const res = await api(`/api/permits/batch/${encodeURIComponent(r.flow_no)}/dispatch-sap`, { method: "POST" });
+          toast(res.message || `流程单 ${r.flow_no} 已推入 SAP 领料队列`, "ok");
+          closeDrawer();
+          if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+          await loadData();
+        } catch (e) {
+          toast(e.message, "error");
+        }
+      }, "提交中…");
+    }
+
+    function openPickingDetailDrawer(r) {
+      const isTerminal = ["SUCCESS", "CANCELLED", "EXPIRED"].includes(r.flowStatus);
+      const canCancel = isAdmin() || r.lines.every((l) => Number(l.applicant_id) === Number(state.user?.id));
+      const canUploadPdf = !!(r.sap_pick_no && !r.sap_pdf_path && canConfirmRole);
+      const sapNo = r.sap_pick_no || r.sap_doc_no || "";
+      const sapAppr = String(r.sap_approval_status || "").trim();
+      const canExportPdf = Boolean(
+        r.can_export_pdf ||
+        r.sap_pdf_path ||
+        r.has_pdf ||
+        sapAppr === "批准" ||
+        sapAppr === "待打印PDF" ||
+        sapAppr === "已批准" ||
+        sapAppr.toUpperCase() === "APPROVED" ||
+        r.flowStatus === "SUCCESS"
+      );
+
+      const bodyHtml = `
+        <div class="dr-kv-grid">
+          <div class="dr-kv"><small>流程单号</small><b class="mono">${esc(r.flow_no)}</b></div>
+          <div class="dr-kv"><small>创建时间</small><span class="tabular-nums">${esc((r.created_at || "-").slice(0, 19))}</span></div>
+          <div class="dr-kv"><small>项目 / 库位</small><div class="cell-tags">${Chip(r.project_code || "-", "blue", "caption")}${Chip(r.storage_loc || "-", "neutral", "caption")}</div></div>
+          <div class="dr-kv"><small>生产订单</small><span class="mono">${esc(r.order_no || "-")}</span></div>
+          <div class="dr-kv"><small>申请人</small><span>${esc(r.applicant_name || "-")}</span></div>
+          <div class="dr-kv"><small>合计数量</small><b class="num tabular-nums">${fmt(r.totalQty)}（共 ${r.lines.length} 项）</b></div>
+          <div class="dr-kv"><small>执行状态</small><div>${flowStatusChip(r)}${r.rpa_queue_pos > 0 && r.flowStatus === "QUEUED" ? ` <span class="muted" style="font-size:12px;">队列第 ${r.rpa_queue_pos} 位</span>` : ""}</div></div>
+          <div class="dr-kv"><small>SAP 审批进度</small><span>${esc(r.sap_approval_status || "-")}</span></div>
+          <div class="dr-kv full"><small>SAP 领料单号</small><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <b class="mono">${esc(sapNo || "-")}</b>
+            ${sapNo ? renderSapPickPdfButtons(sapNo, !!(r.sap_pdf_path || r.has_pdf), r.lines[0]?.plant || state.sapDefaults?.default_plant || "3300", canExportPdf, r.sap_approval_status) : ""}
+          </div></div>
+        </div>
+        ${r.sap_error_msg ? `<div class="dr-sec-title">SAP 异常详情</div><div class="dr-err-box">${esc(r.sap_error_msg)}</div>` : ""}
+        <div class="dr-sec-title"><span>物料明细（共 ${r.lines.length} 项）</span></div>
+        <div class="tbl-shell"><div class="tbl-in">
+          <table class="batch-mini-tbl picking-detail-tbl">
+            <thead><tr><th>#</th><th>物料编码 / SAP</th><th>物料名称</th><th>库位</th><th>批次</th><th>数量</th><th>备注</th></tr></thead>
+            <tbody>
+              ${r.lines
+                .map(
+                  (l, idx) => `
+                <tr>
+                  <td class="col-nowrap">${idx + 1}</td>
+                  <td class="col-code-nowrap"><div class="code-mat">${esc(l.design_code || l.sap_code)}</div><div class="code-des">${esc(l.sap_code)}</div></td>
+                  <td class="col-mat-name">${esc(l.material_name || "-")}</td>
+                  <td class="col-nowrap">${esc(l.storage_loc || "-")}</td>
+                  <td class="mono col-nowrap">${esc(l.batch_no || "-")}</td>
+                  <td class="num col-nowrap">${fmt(l.req_qty)}</td>
+                  <td class="muted">${esc(l.remark || "-")}</td>
+                </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div></div>`;
+
+      const canDispatch = r.flowStatus === "DRAFT" && canCancel;
+      const footerHtml = `
+        ${!isTerminal && canCancel ? `<button type="button" class="btn btn-sm btn-danger-outline" id="dr-pf-can" style="margin-right:auto;">取消整单</button>` : ""}
+        <a class="btn btn-sm" href="/api/permits/${encodeURIComponent(r.flow_no)}/sap-excel?token=${encodeURIComponent(state.token)}">${ICONS.fileText}<span>下载 SAP 表</span></a>
+        ${r.sap_pdf_path ? `<a class="btn btn-sm" target="_blank" rel="noopener noreferrer" href="/api/permits/${encodeURIComponent(r.flow_no)}/pdf?token=${encodeURIComponent(state.token)}">${ICONS.download}<span>查看已归档 PDF</span></a>` : ""}
+        ${canUploadPdf ? `<button type="button" class="btn btn-sm" id="dr-pf-pdf">${ICONS.upload}<span>补传 PDF</span></button>` : ""}
+        ${canDispatch ? `<button type="button" class="btn btn-sm btn-primary" id="dr-pf-dispatch">立即执行 SAP 领料</button>` : ""}
+        ${!isTerminal && r.flowStatus !== "DRAFT" && canConfirmRole ? `<button type="button" class="btn btn-sm btn-primary" id="dr-pf-ok">确认核销</button>` : ""}`;
+
+      const dr = openDrawer({
+        title: `领料流程单 ${r.flow_no}`,
+        subtitle: `${r.project_code || "-"} · ${r.applicant_name || "-"} · 共 ${r.lines.length} 项`,
+        size: "xl",
+        body: bodyHtml,
+        footer: footerHtml,
+      });
+      if (dr && dr.bodyEl) bindSapPickPdfButtons(dr.bodyEl, loadData);
+      if (dr && dr.footEl) {
+        const okBtn = dr.footEl.querySelector("#dr-pf-ok");
+        const canBtn = dr.footEl.querySelector("#dr-pf-can");
+        const pdfBtn = dr.footEl.querySelector("#dr-pf-pdf");
+        const dispBtn = dr.footEl.querySelector("#dr-pf-dispatch");
+        if (okBtn) okBtn.onclick = () => handleConfirmFlow(r, okBtn);
+        if (canBtn) canBtn.onclick = () => handleCancelFlow(r, canBtn);
+        if (pdfBtn) pdfBtn.onclick = () => openUploadPermitPdfModal(r, () => { closeDrawer(); loadData(); });
+        if (dispBtn) dispBtn.onclick = () => handleDispatchFlow(r, dispBtn);
+      }
+    }
+
+    function renderFlowsTable() {
+      const filtered =
+        curStatus === "ALL" ? allFlows : allFlows.filter((r) => r.flowStatus === curStatus);
+      const total = filtered.length;
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      if (page > totalPages) page = totalPages;
+      if (page < 1) page = 1;
+      const start = (page - 1) * pageSize;
+      const slice = filtered.slice(start, start + pageSize);
+
+      if ($("#pf-cnt")) $("#pf-cnt").textContent = `${total} 条流程单`;
+      const bodyEl = $("#pf-body");
+      if (!bodyEl) return;
+
+      if (!slice.length) {
+        bodyEl.innerHTML = `<tr class="dt-empty-row"><td colspan="9" style="text-align:center;" class="muted">暂无匹配的领料流程单</td></tr>`;
+      } else {
+        bodyEl.innerHTML = slice
+          .map((r) => {
+            const head = r.lines[0] || {};
+            const isMulti = r.lines.length > 1;
+            const isTerminal = ["SUCCESS", "CANCELLED", "EXPIRED"].includes(r.flowStatus);
+            const sapNo = r.sap_pick_no || r.sap_doc_no || "";
+            const stTip = [
+              r.rpa_queue_pos > 0 && r.flowStatus === "QUEUED" ? `队列第 ${r.rpa_queue_pos} 位` : "",
+              r.sap_approval_status ? `SAP状态：${r.sap_approval_status}` : "",
+              r.sap_error_msg ? `异常：${r.sap_error_msg}` : "",
+            ].filter(Boolean).join(" · ");
+
+            let primaryBtn = "";
+            const canDispatchRow = r.flowStatus === "DRAFT" && (isAdmin() || r.lines.every((l) => Number(l.applicant_id) === Number(state.user?.id)));
+            const rowAppr = String(r.sap_approval_status || "").trim();
+            const canExportRow = Boolean(
+              r.can_export_pdf ||
+              r.sap_pdf_path ||
+              r.has_pdf ||
+              rowAppr === "批准" ||
+              rowAppr === "待打印PDF" ||
+              rowAppr === "已批准" ||
+              rowAppr.toUpperCase() === "APPROVED" ||
+              r.flowStatus === "SUCCESS"
+            );
+            if (canDispatchRow) {
+              primaryBtn = `<button type="button" class="btn btn-xs btn-tonal" data-pf-dispatch="${esc(r.flow_no)}" data-tip="立即推入 SAP 队列执行领料">执行 SAP</button>`;
+            } else if (!isTerminal && r.flowStatus !== "DRAFT" && canConfirmRole) {
+              primaryBtn = `<button type="button" class="btn btn-xs btn-tonal" data-pf-ok="${esc(r.flow_no)}">核销</button>`;
+            } else if (r.sap_pdf_path) {
+              primaryBtn = `<a class="btn btn-xs btn-tonal" target="_blank" rel="noopener noreferrer" href="/api/permits/${encodeURIComponent(r.flow_no)}/pdf?token=${encodeURIComponent(state.token)}">PDF</a>`;
+            } else if (sapNo && canExportRow) {
+              primaryBtn = `<button type="button" class="btn btn-xs btn-tonal" data-sap-fetch="${esc(sapNo)}" data-sap-plant="${esc(head.plant || state.sapDefaults?.default_plant || "3300")}" data-tip="调用 SAP 导出并查看 ${esc(sapNo)} PDF">导出</button>`;
+            }
+
+            return `
+              <tr data-pf-row="${esc(r.flow_no)}">
+                <td>
+                  ${CellStack(
+                    `<button type="button" class="cell-link" data-pf-view="${esc(r.flow_no)}">${esc(r.flow_no)}</button>${isMulti ? `<span class="cell-badge-cnt">${r.lines.length}项</span>` : ""}`,
+                    esc((r.created_at || "").slice(5, 16)),
+                    { maxWidth: "152px", mono: true, title: `${r.flow_no} · ${r.created_at || ""}` }
+                  )}
+                </td>
+                <td>
+                  ${CellStack(
+                    `${esc(head.design_code || head.sap_code || "-")}${isMulti ? ` 等${r.lines.length}项` : ""}`,
+                    esc(head.material_name || "-"),
+                    { maxWidth: "138px", mono: true, title: `${head.design_code || head.sap_code || ""} ${head.material_name || ""}` }
+                  )}
+                </td>
+                <td>
+                  <div class="cell-tags">
+                    ${Chip(r.project_code || "-", "neutral", "caption")}
+                    ${Chip(r.storage_loc || "-", "neutral", "caption")}
+                  </div>
+                </td>
+                <td class="hide-laptop">${CellTrunc(r.order_no || "-", { maxWidth: "88px", mono: true })}</td>
+                <td class="num tabular-nums${Number(r.totalQty || 0) === 0 ? " num-zero" : ""}">${fmt(r.totalQty)}</td>
+                <td class="hide-laptop">${CellTrunc(r.applicant_name || "-", { maxWidth: "66px" })}</td>
+                <td class="col-status-nowrap">
+                  <span ${stTip ? `data-tip="${esc(stTip)}"` : ""} style="cursor:${r.sap_error_msg ? "pointer" : "default"};" ${r.sap_error_msg ? `data-pf-view="${esc(r.flow_no)}"` : ""}>
+                    ${flowStatusChip(r)}
+                  </span>
+                </td>
+                <td>
+                  ${sapNo
+                    ? `<div class="cell-tags">
+                         <span class="code-sap" title="${esc(sapNo)}">${esc(sapNo)}</span>
+                         ${r.sap_pdf_path ? Chip("PDF", "lime", "caption") : ""}
+                       </div>`
+                    : `<span class="muted">-</span>`}
+                </td>
+                <td class="ops">
+                  <div class="row-ops">
+                    ${primaryBtn}
+                    <button type="button" class="btn-icon-sm" data-pf-view="${esc(r.flow_no)}" data-tip="查看明细与执行详情">${ICONS.eye}</button>
+                    <button type="button" class="btn-icon-sm" data-pf-more="${esc(r.flow_no)}" data-tip="更多操作">${ICONS.more}</button>
+                  </div>
+                </td>
+              </tr>`;
+          })
+          .join("");
+      }
+
+      const pagerEl = $("#pf-pager");
+      if (pagerEl) {
+        if (total === 0) {
+          pagerEl.classList.add("hidden");
+          pagerEl.innerHTML = "";
+        } else {
+        pagerEl.classList.remove("hidden");
+        const from = total ? start + 1 : 0;
+        const to = Math.min(total, start + pageSize);
+        const pfSizes = [20, 50, 100, 200];
+        pagerEl.innerHTML = `
+          <div class="dt-pager-left">
+            <span>显示第 ${from.toLocaleString()} - ${to.toLocaleString()} 条，共 ${total.toLocaleString()} 条</span>
+            <label class="dt-psize">
+              <span>每页</span>
+              <select id="pf-psize">
+                ${pfSizes.map((n) => `<option value="${n}" ${n === pageSize ? "selected" : ""}>${n} 条</option>`).join("")}
+              </select>
+            </label>
+          </div>
+          <div class="dt-pages">
+            <button type="button" class="dt-pg-btn" id="pf-prev" ${page <= 1 ? "disabled" : ""}>上一页</button>
+            <span style="padding:0 8px;">${page} / ${totalPages}</span>
+            <button type="button" class="dt-pg-btn" id="pf-next" ${page >= totalPages ? "disabled" : ""}>下一页</button>
+            ${
+              totalPages > 1
+                ? `<span class="dt-jump">跳至 <input type="number" min="1" max="${totalPages}" value="${page}" id="pf-jump" aria-label="跳转页码"> / ${totalPages} 页</span>`
+                : ""
+            }
+          </div>`;
+        if ($("#pf-psize")) {
+          $("#pf-psize").onchange = (e) => {
+            pageSize = Number(e.target.value) || 50;
+            setViewPref("dt_picking_flows", { pageSize });
+            page = 1;
+            renderFlowsTable();
+          };
+        }
+        if ($("#pf-prev")) $("#pf-prev").onclick = () => { if (page > 1) { page--; renderFlowsTable(); } };
+        if ($("#pf-next")) $("#pf-next").onclick = () => { if (page < totalPages) { page++; renderFlowsTable(); } };
+        const pfJump = $("#pf-jump");
+        if (pfJump) {
+          const doJump = () => {
+            let np = parseInt(pfJump.value, 10);
+            if (Number.isNaN(np)) { pfJump.value = String(page); return; }
+            np = Math.max(1, Math.min(totalPages, np));
+            if (np !== page) { page = np; renderFlowsTable(); }
+            else pfJump.value = String(page);
+          };
+          pfJump.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); doJump(); } };
+          pfJump.onchange = doJump;
+        }
+        }
+      }
+
+      bindSapPickPdfButtons(bodyEl, loadData);
+
+      bodyEl.querySelectorAll("[data-pf-view]").forEach((el) => {
+        el.onclick = () => {
+          const r = allFlows.find((x) => x.flow_no === el.dataset.pfView);
+          if (r) openPickingDetailDrawer(r);
+        };
+      });
+
+      bodyEl.querySelectorAll("[data-pf-dispatch]").forEach((btn) => {
+        btn.onclick = () => {
+          const r = allFlows.find((x) => x.flow_no === btn.dataset.pfDispatch);
+          if (r) handleDispatchFlow(r, btn);
+        };
+      });
+
+      bodyEl.querySelectorAll("[data-pf-ok]").forEach((btn) => {
+        btn.onclick = () => {
+          const r = allFlows.find((x) => x.flow_no === btn.dataset.pfOk);
+          if (r) handleConfirmFlow(r, btn);
+        };
+      });
+
+      bodyEl.querySelectorAll("[data-pf-more]").forEach((btn) => {
+        btn.onclick = (ev) => {
+          ev.stopPropagation();
+          const r = allFlows.find((x) => x.flow_no === btn.dataset.pfMore);
+          if (!r) return;
+          const isTerminal = ["SUCCESS", "CANCELLED", "EXPIRED"].includes(r.flowStatus);
+          const canCancel = isAdmin() || r.lines.every((l) => Number(l.applicant_id) === Number(state.user?.id));
+          const canUploadPdf = !!(r.sap_pick_no && !r.sap_pdf_path && canConfirmRole);
+          const sapNo = r.sap_pick_no || r.sap_doc_no || "";
+          const canDispatchMenu = r.flowStatus === "DRAFT" && canCancel;
+          const menuAppr = String(r.sap_approval_status || "").trim();
+          const canExportMenu = Boolean(
+            r.can_export_pdf ||
+            r.sap_pdf_path ||
+            r.has_pdf ||
+            menuAppr === "批准" ||
+            menuAppr === "待打印PDF" ||
+            menuAppr === "已批准" ||
+            menuAppr.toUpperCase() === "APPROVED" ||
+            r.flowStatus === "SUCCESS"
+          );
+          const menuItems = [
+            canDispatchMenu ? { label: "立即执行 SAP 领料", icon: ICONS.send || ICONS.refresh, onClick: () => handleDispatchFlow(r) } : null,
+            { label: "查看明细详情", icon: ICONS.eye, onClick: () => openPickingDetailDrawer(r) },
+            r.sap_pdf_path
+              ? { label: "查看 PDF", icon: ICONS.download, href: `/api/permits/${encodeURIComponent(r.flow_no)}/pdf?token=${encodeURIComponent(state.token)}`, target: "_blank" }
+              : null,
+            { label: "下载 SAP 表", icon: ICONS.fileText, href: `/api/permits/${encodeURIComponent(r.flow_no)}/sap-excel?token=${encodeURIComponent(state.token)}` },
+            sapNo && !r.sap_pdf_path && canExportMenu
+              ? {
+                  label: "SAP 导出 PDF",
+                  icon: ICONS.refresh,
+                  onClick: () => {
+                    openPickingDetailDrawer(r);
+                    const b = document.querySelector(`.bui-drawer [data-sap-fetch="${CSS.escape(sapNo)}"]`);
+                    if (b) b.click();
+                  },
+                }
+              : null,
+            canUploadPdf ? { label: "补传 PDF", icon: ICONS.upload, onClick: () => openUploadPermitPdfModal(r, loadData) } : null,
+            !isTerminal && canCancel ? { sep: true } : null,
+            !isTerminal && canCancel ? { label: "取消整单", icon: ICONS.trash, danger: true, onClick: () => handleCancelFlow(r) } : null,
+          ];
+          openRowActionMenu(btn, menuItems);
+        };
+      });
+    }
+
+    async function loadData() {
+      curStatus = $("#pf-status").value;
+      curProj = $("#pf-proj").value;
+      curQ = (sf ? sf.getValue() : curQ).trim();
+      // Query ALL when filtering RUNNING / WAIT_APPROVAL / FAILED / QUEUED because RPA status sits on sap_rpa_queue
+      const apiStatus = ["SUCCESS", "CANCELLED", "EXPIRED"].includes(curStatus) ? curStatus : "ALL";
+      const qs = new URLSearchParams({
+        status: apiStatus,
+        project_code: curProj,
+        q: curQ,
+        limit: "5000",
+      });
+      try {
+        const res = await api(`/api/permits?${qs.toString()}`);
+        allFlows = groupPermitsIntoFlows(res.items || []);
+        page = 1;
+        renderFlowsTable();
+      } catch (err) {
+        toast(err.message || "加载领料单列表失败", "error");
+      }
+    }
+
+    $("#pf-new").onclick = () => openPickingFlowModal(loadData);
+    $("#pf-go").onclick = loadData;
+    $("#pf-refresh").onclick = loadData;
+    $("#pf-status").onchange = () => {
+      curStatus = $("#pf-status").value;
+      page = 1;
+      loadData();
+    };
+    $("#pf-proj").onchange = loadData;
+    $("#pf-reset").onclick = () => {
+      $("#pf-status").value = "ALL";
+      $("#pf-proj").value = "ALL";
+      if (sf) sf.setValue("");
+      curStatus = "ALL";
+      curProj = "ALL";
+      curQ = "";
+      loadData();
+    };
+
+    await loadData();
+  }
+
+  // ==================== 5. Reservations View + Modals + Logs Drawer ====================
+  async function openResvLogsDrawer() {
+    const drawer = openDrawer({
+      title: "项目预留变更与到货锁库日志",
+      subtitle: "审计每次预留调控、领料核减、借调划转及采购到货自动锁库记录",
+      size: "lg",
+      body: `<div id="rl-tabs"></div><div id="rl-body"><div class="bui-skeleton" style="height:240px;"></div></div>`,
+    });
+    if (!drawer) return;
+
+    let logs = [];
+    let arrivals = [];
+    try {
+      const [r1, r2] = await Promise.all([
+        api("/api/reservations/logs?limit=500"),
+        api("/api/reservations/arrival-logs?limit=500"),
+      ]);
+      logs = r1.items || [];
+      arrivals = r2.items || [];
+    } catch (err) {
+      if ($("#rl-body")) $("#rl-body").innerHTML = `<div class="alert-banner"><h4>加载日志失败</h4><p>${esc(err.message)}</p></div>`;
+      return;
+    }
+
+    const renderTab = (tabId) => {
+      const body = $("#rl-body");
+      if (!body) return;
+      if (tabId === "changes") {
+        body.innerHTML = logs.length
+          ? `<div class="tbl-shell"><div class="tbl-in"><table class="tbl bui-table">
+              <thead><tr><th>时间</th><th>项目 / 库位</th><th>SAP编码</th><th>动作</th><th>前 → 后</th><th>说明 / 操作人</th></tr></thead>
+              <tbody>
+                ${logs
+                  .map(
+                    (l) => `
+                  <tr>
+                    <td class="muted tabular-nums" style="font-size:11.5px;">${esc((l.created_at || "").slice(0, 16))}</td>
+                    <td>${Chip(l.project_code, "blue", "caption")} <span class="muted">${esc(l.storage_loc)}</span></td>
+                    <td class="code-sap">${esc(l.sap_code)}</td>
+                    <td>${Chip(l.action_type || "-", String(l.action_type || "").includes("释放") ? "amber" : "neutral", "caption")}</td>
+                    <td class="num tabular-nums">${fmt(l.before_qty)} → <b>${fmt(l.after_qty)}</b></td>
+                    <td class="col-wrap">${esc(l.reason || "-")} <span class="muted">(${esc(l.operator_name || "-")})</span></td>
+                  </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table></div></div>`
+          : `<div class="muted" style="padding:32px;text-align:center;">暂无配额变更记录</div>`;
+      } else {
+        body.innerHTML = arrivals.length
+          ? `<div class="tbl-shell"><div class="tbl-in"><table class="tbl bui-table">
+              <thead><tr><th>时间</th><th>项目 / 库位</th><th>采购/OA单号</th><th>SAP编码</th><th>到货 / 锁库</th></tr></thead>
+              <tbody>
+                ${arrivals
+                  .map(
+                    (a) => `
+                  <tr>
+                    <td class="muted tabular-nums" style="font-size:11.5px;">${esc((a.created_at || "").slice(0, 16))}</td>
+                    <td>${Chip(a.project_code, "blue", "caption")} <span class="muted">${esc(a.storage_loc)}</span></td>
+                    <td>${esc(a.oa_nos || a.oa_no || a.po_no || "-")}</td>
+                    <td class="code-sap">${esc(a.sap_code)}</td>
+                    <td class="num tabular-nums">到货 ${fmt(a.arrived_qty)} / 锁库 <b>${fmt(a.locked_qty)}</b></td>
+                  </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table></div></div>`
+          : `<div class="muted" style="padding:32px;text-align:center;">暂无采购到货自动锁库记录</div>`;
+      }
+    };
+
+    mountTabs($("#rl-tabs"), {
+      variant: "underline",
+      activeId: "changes",
+      panelEl: $("#rl-body"),
+      tabs: [
+        { id: "changes", label: "配额变更记录", badge: logs.length },
+        { id: "arrivals", label: "采购到货锁库", badge: arrivals.length },
+      ],
+      onChange: renderTab,
+    });
+    renderTab("changes");
+  }
+
+  function openResvModal(existing, onDone) {
+    const projects = getProjectChoices();
+    const curProj = existing?.project_code || projects[0] || "HB";
+    const isCustomProj = curProj && !projects.includes(curProj);
+    const curLoc = getConcreteLoc(existing?.storage_loc || state.storageLoc);
+
+    const m = openModal({
+      title: existing ? "调控项目预留配额" : "新增项目预留",
+      subtitle: "按项目与库位锁定物料配额，防止公共池被其他项目误领",
+      size: "md",
+      body: `
+        <div class="form-grid">
+          <label class="field">
+            <span>所属项目 <b>*</b></span>
+            <select id="rm-proj-sel" ${existing ? "disabled" : ""}>
+              ${projects.map((p) => `<option value="${esc(p)}" ${p === curProj ? "selected" : ""}>${esc(p)}</option>`).join("")}
+              <option value="__CUSTOM__" ${isCustomProj ? "selected" : ""}>其他（自定义项目号）</option>
+            </select>
+            <input type="text" id="rm-proj-custom" class="${isCustomProj ? "" : "hidden"}" style="margin-top:6px;" value="${esc(isCustomProj ? curProj : "")}" placeholder="输入项目号" ${existing ? "disabled" : ""}>
+          </label>
+          <label class="field">
+            <span>存储地点 <b>*</b></span>
+            <select id="rm-loc" ${existing ? "disabled" : ""}>
+              ${CONCRETE_LOCS.map((l) => `<option value="${l}" ${l === curLoc ? "selected" : ""}>${esc(LOC_NAMES[l] || l)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="field full">
+            <span>物料编码 / SAP编码 <b>*</b></span>
+            <input type="text" id="rm-code" value="${esc(existing?.design_code || existing?.sap_code || "")}" placeholder="输入或搜索物料编码…" ${existing ? "readonly" : ""}>
+          </label>
+          <label class="field">
+            <span>目标预留总数 <b>*</b></span>
+            <input type="number" id="rm-qty" step="any" min="0" value="${esc(existing ? existing.target_qty : 1)}">
+            ${existing ? `<div class="field-hint">已核减 ${fmt(existing.consumed_qty)} · 调低至已核减数即释放剩余预留</div>` : ""}
+          </label>
+          <label class="field">
+            <span>分配优先级（数字越小越优先）</span>
+            <input type="number" id="rm-pri" min="1" max="99" value="${esc(existing?.priority || 1)}">
+          </label>
+          <label class="field full">
+            <span>调控原因 / 备注</span>
+            <input type="text" id="rm-rem" value="${esc(existing?.remark || "")}" placeholder="如：机台一期核心件备料锁定">
+          </label>
+        </div>`,
+      footer: `
+        <button type="button" class="btn" id="rm-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="rm-save">保存预留</button>`,
+    });
+    if (!m) return;
+
+    if (!existing) {
+      attachMaterialSuggest($("#rm-code"), {
+        getLoc: () => $("#rm-loc").value,
+        getProj: () => ($("#rm-proj-sel").value === "__CUSTOM__" ? $("#rm-proj-custom").value : $("#rm-proj-sel").value),
+        onSelect: (it) => {
+          $("#rm-code").value = it.design_code || it.sap_code;
+        },
+      });
+    }
+
+    $("#rm-proj-sel").onchange = () => {
+      $("#rm-proj-custom").classList.toggle("hidden", $("#rm-proj-sel").value !== "__CUSTOM__");
+    };
+    $("#rm-cancel").onclick = closeModal;
+    $("#rm-save").onclick = () =>
+      withButtonLock($("#rm-save"), async () => {
+        const proj =
+          $("#rm-proj-sel").value === "__CUSTOM__"
+            ? $("#rm-proj-custom").value.trim()
+            : $("#rm-proj-sel").value.trim();
+        const loc = $("#rm-loc").value;
+        const code = $("#rm-code").value.trim();
+        const targetQty = Number($("#rm-qty").value);
+        const priority = Number($("#rm-pri").value || 1);
+        const remark = $("#rm-rem").value.trim();
+        if (!proj || !code || Number.isNaN(targetQty) || targetQty < 0) {
+          toast("请填写正确的项目号、物料编码和目标预留数", "error");
+          return;
+        }
+        try {
+          await api("/api/reservations/upsert", {
+            method: "POST",
+            body: {
+              project_code: proj,
+              code,
+              storage_loc: loc,
+              target_qty: targetQty,
+              priority,
+              remark,
+              reason: existing ? "管理员调控" : "管理员新增预留",
+            },
+          });
+          toast("项目预留已保存", "ok");
+          closeModal();
+          if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+          if (typeof onDone === "function") await onDone();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }, "保存中…");
+  }
+
+  function openResvImportModal(onDone) {
+    const projects = getProjectChoices();
+    const curLoc = getConcreteLoc(state.storageLoc);
+    const m = openModal({
+      title: "批量导入项目预留",
+      subtitle: "上传 Excel 批量设置项目预留配额",
+      size: "sm",
+      body: `
+        <div class="form-grid">
+          <label class="field">
+            <span>默认项目号</span>
+            <select id="ri-proj">
+              ${projects.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="field">
+            <span>目标库位</span>
+            <select id="ri-loc">
+              ${CONCRETE_LOCS.map((l) => `<option value="${l}" ${l === curLoc ? "selected" : ""}>${esc(l)}</option>`).join("")}
+            </select>
+          </label>
+        </div>
+        <div class="bui-dropzone" id="ri-dz">
+          <input type="file" accept=".xlsx,.xls" class="hidden">
+          ${ICONS.upload}
+          <h4>点击或拖拽上传预留导入 Excel</h4>
+          <p>请先使用右上角「下载模板」获取标准表头</p>
+        </div>`,
+      footer: `<button type="button" class="btn" id="ri-close">关闭</button>`,
+    });
+    if (!m) return;
+    $("#ri-close").onclick = closeModal;
+    bindFileDropzone($("#ri-dz"), async (file) => {
+      const fd = new FormData();
+      fd.append("file", file);
+      try {
+        const res = await api(
+          `/api/reservations/batch-import?default_project=${encodeURIComponent($("#ri-proj").value)}&storage_loc=${encodeURIComponent($("#ri-loc").value)}`,
+          { method: "POST", body: fd }
+        );
+        toast(`成功导入 ${res.imported} 条项目预留`, "ok");
+        closeModal();
+        if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+        if (typeof onDone === "function") await onDone();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
+  async function viewReservations() {
+    setCrumbs("项目预留调控", "日常业务");
+    const main = $("#main");
+    if (!main) return;
+
+    const projects = getProjectChoices();
+    let curProj = "ALL";
+    let onlyShort = false;
+    let dt = null;
+    let curItems = [];
+
+    main.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title"><span class="page-title-row">项目预留调控 ${HelpTip("管理项目专属锁定配额、到货自动锁库与齐套缺口；点击查看图标查看备注与锁定来源")}</span></h1>
+        </div>
+        <div class="page-actions">
+          ${isAdmin() ? `<button type="button" class="btn btn-primary" id="r-add">${ICONS.plus}<span>新增/调控预留</span></button>` : ""}
+          ${isAdmin() ? `<button type="button" class="btn" id="r-imp">${ICONS.upload}<span>批量导入</span></button>` : ""}
+          ${isAdmin() ? `<a class="btn" href="/api/reservations/template?token=${encodeURIComponent(state.token)}">${ICONS.download}<span>下载模板</span></a>` : ""}
+          <button type="button" class="btn" id="r-logs">${ICONS.fileText}<span>变更日志</span></button>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <select id="r-proj" style="min-width:140px;">
+          <option value="ALL">全部项目</option>
+          ${projects.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("")}
+        </select>
+        <select id="r-loc" style="min-width:170px;">
+          ${Object.entries(LOC_NAMES)
+            .map(([k, lbl]) => `<option value="${k}" ${k === state.storageLoc ? "selected" : ""}>${esc(lbl)}</option>`)
+            .join("")}
+        </select>
+        <label class="check"><input type="checkbox" id="r-short"><span>仅看缺料预留</span></label>
+        <button type="button" class="btn btn-sm btn-tonal" id="r-go">查询</button>
+      </div>
+
+      <div id="r-dt"></div>`;
+
+    enhanceCheckboxes(main);
+
+    async function loadData() {
+      curProj = $("#r-proj").value;
+      onlyShort = $("#r-short").checked;
+      const qs = new URLSearchParams({
+        project_code: curProj,
+        storage_loc: state.storageLoc,
+        only_shortage: String(onlyShort),
+      });
+      let res;
+      try {
+        res = await api(`/api/reservations?${qs.toString()}`);
+      } catch (err) {
+        toast(err.message || "加载项目预留失败", "error");
+        return;
+      }
+      const items = res.items || [];
+      curItems = items;
+
+      const kitTone = (st) => (st === "现货充足" ? "lime" : st === "在途可覆盖" ? "blue" : "rose");
+
+      if (!dt) {
+        dt = mountDataTable($("#r-dt"), {
+          stateKey: "reservations",
+          pageSize: 30,
+          totalLabel: "项目预留记录",
+          searchPlaceholder: "搜索项目 / 物料编码 / 名称…",
+          searchKeys: ["project_code", "design_code", "sap_code", "material_name", "remark"],
+          rowKey: (r, i) => `${r.project_code}_${r.sap_code}_${r.storage_loc}_${i}`,
+          columns: [
+            {
+              key: "design_code",
+              label: "物料编码",
+              render: (r) =>
+                CellStack(
+                  `<button type="button" class="cell-link" data-r-view="${esc(r.id)}">${esc(r.design_code || r.sap_code)}</button>`,
+                  esc(r.sap_code || "-"),
+                  { maxWidth: "152px", mono: true, subMono: true, title: `${r.design_code || ""} / ${r.sap_code || ""}` }
+                ),
+            },
+            {
+              key: "material_name",
+              label: "物料名称",
+              render: (r) =>
+                CellStack(esc(r.material_name || "-"), esc(cleanSpec(r.brand_model || r.brand || "-")), {
+                  maxWidth: "190px",
+                  title: [r.material_name, cleanSpec(r.brand_model || r.brand || ""), r.remark ? `备注：${r.remark}` : ""].filter(Boolean).join(" | "),
+                }),
+            },
+            {
+              key: "project_code",
+              label: "项目",
+              render: (r) => Chip(r.project_code || "-", "neutral", "caption"),
+            },
+            {
+              key: "storage_loc",
+              label: "库位",
+              render: (r) => Chip(r.storage_loc || "-", "neutral", "caption"),
+            },
+            {
+              key: "remaining_qty",
+              label: "锁定进度",
+              sortVal: (r) => Number(r.remaining_qty || 0),
+              render: (r) => {
+                const tgt = Math.max(0, Number(r.target_qty || 0));
+                const cons = Math.max(0, Number(r.consumed_qty || 0));
+                const rem = Math.max(0, Number(r.remaining_qty || 0));
+                const pct = tgt > 0 ? Math.min(100, (cons / tgt) * 100) : 0;
+                return `
+                  <div style="min-width:110px;max-width:136px;">
+                    ${Meter(pct, rem <= 0 ? "success" : "accent", `${fmt(cons)}/${fmt(tgt)}`)}
+                  </div>`;
+              },
+            },
+            {
+              key: "sap_qty",
+              label: "SAP 现货",
+              thClass: "col-num",
+              tdClass: "num",
+              sortVal: (r) => Number(r.sap_qty || 0),
+              render: (r) => `<span class="num tabular-nums${Number(r.sap_qty || 0) === 0 ? " num-zero" : ""}">${fmt(r.sap_qty)}</span>`,
+            },
+            {
+              key: "allocated_stock",
+              label: "可分配现货",
+              thTitle: "扣除SAP未过账卡单与平台冻结后，按项目优先级分给本项目的净可用现货",
+              thClass: "col-num",
+              tdClass: "num",
+              sortVal: (r) => Number(r.allocated_stock || 0),
+              render: (r) => `<span class="num tabular-nums${Number(r.allocated_stock || 0) === 0 ? " num-zero" : ""}">${fmt(r.allocated_stock)}</span>`,
+            },
+            {
+              key: "proj_open_po",
+              label: "在途",
+              thClass: "col-num",
+              tdClass: "num",
+              sortVal: (r) => Number(r.proj_open_po || 0),
+              render: (r) => `<span class="num tabular-nums${Number(r.proj_open_po || 0) === 0 ? " num-zero" : ""}">${fmt(r.proj_open_po)}</span>`,
+            },
+            {
+              key: "kit_status",
+              label: "齐套状态",
+              render: (r) => {
+                const tip = `${r.lock_source || "MANUAL"}${Number(r.shortage_vs_stock) > 0 ? ` · 缺口 ${fmt(r.shortage_vs_stock)}` : ""}`;
+                return Chip(r.kit_status || "-", kitTone(r.kit_status), "caption", tip);
+              },
+            },
+            {
+              key: "_ops",
+              label: "操作",
+              thClass: "ops",
+              tdClass: "ops",
+              filterable: false,
+              render: (r) => `
+                <div class="row-ops">
+                  ${isAdmin() ? `<button type="button" class="btn btn-xs btn-tonal" data-r-edit="${esc(r.id)}">调控</button>` : ""}
+                  <button type="button" class="btn-icon-sm" data-r-view="${esc(r.id)}" data-tip="查看预留详情">${ICONS.eye}</button>
+                  ${isAdmin() && Number(r.remaining_qty) > 0 ? `<button type="button" class="btn-icon-sm" data-r-more="${esc(r.id)}" data-tip="更多操作">${ICONS.more}</button>` : ""}
+                </div>`,
+            },
+          ],
+          rows: items,
+          onAfterRender: (bodyEl) => {
+            const doRelease = async (row, triggerBtn = null) => {
+              const ok = await openConfirmModal({
+                title: "释放项目预留",
+                message: `确定释放项目 ${row.project_code} 对物料 ${row.design_code || row.sap_code}（库位 ${row.storage_loc}）的剩余预留 ${fmt(row.remaining_qty)} 吗？`,
+                confirmText: "确认释放",
+                tone: "danger",
+              });
+              if (!ok) return;
+              await withButtonLock(triggerBtn, async () => {
+                try {
+                  await api("/api/reservations/upsert", {
+                    method: "POST",
+                    body: {
+                      project_code: row.project_code,
+                      code: row.sap_code,
+                      storage_loc: row.storage_loc,
+                      target_qty: Number(row.consumed_qty || 0),
+                      priority: Number(row.priority || 1),
+                      remark: row.remark || "",
+                      reason: "管理员手动释放",
+                    },
+                  });
+                  toast("已释放剩余预留", "ok");
+                  closeDrawer();
+                  if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+                  await loadData();
+                } catch (err) {
+                  toast(err.message, "error");
+                }
+              }, "释放中…");
+            };
+            const openResvDetail = (row) => {
+              openDrawer({
+                title: `预留详情 · ${row.design_code || row.sap_code}`,
+                subtitle: `${row.project_code} · 库位 ${row.storage_loc}`,
+                size: "md",
+                body: `
+                  <div class="dr-kv-grid">
+                    <div class="dr-kv"><small>物料编码</small><b class="mono">${esc(row.design_code || "-")}</b></div>
+                    <div class="dr-kv"><small>SAP 物料号</small><b class="mono">${esc(row.sap_code || "-")}</b></div>
+                    <div class="dr-kv full"><small>物料名称 / 型号</small><span>${esc(row.material_name || "-")}${row.brand_model || row.brand ? ` · ${esc(row.brand_model || row.brand)}` : ""}</span></div>
+                    <div class="dr-kv"><small>目标配额 / 已消耗</small><b class="tabular-nums">${fmt(row.target_qty)} / ${fmt(row.consumed_qty)}</b></div>
+                    <div class="dr-kv"><small>剩余锁定 / 优先级</small><b class="tabular-nums">${fmt(row.remaining_qty)} · P${row.priority || 1}</b></div>
+                    <div class="dr-kv"><small>现货 / 分配库存</small><span class="tabular-nums">${fmt(row.sap_qty)} / ${fmt(row.allocated_stock)}</span></div>
+                    <div class="dr-kv"><small>在途 / 到货锁库</small><span class="tabular-nums">${fmt(row.proj_open_po)} / ${fmt(row.arrived_locked_qty || 0)}</span></div>
+                    <div class="dr-kv"><small>齐套状态</small><div>${Chip(row.kit_status || "-", kitTone(row.kit_status), "caption")}</div></div>
+                    <div class="dr-kv"><small>锁定来源 / 缺口</small><span>${esc(row.lock_source || "MANUAL")}${Number(row.shortage_vs_stock) > 0 ? ` · 缺 ${fmt(row.shortage_vs_stock)}` : ""}</span></div>
+                    <div class="dr-kv full"><small>备注说明</small><span>${esc(row.remark || "无")}</span></div>
+                  </div>`,
+                footer: isAdmin()
+                  ? `${Number(row.remaining_qty) > 0 ? `<button type="button" class="btn btn-sm" id="dr-r-rel" style="color:var(--color-text-error-primary);">释放剩余预留</button>` : ""}
+                     <button type="button" class="btn btn-sm btn-primary" id="dr-r-edit">调控配额</button>`
+                  : "",
+              });
+              const eb = $("#dr-r-edit");
+              const rb = $("#dr-r-rel");
+              if (eb) eb.onclick = () => { closeDrawer(); openResvModal(row, loadData); };
+              if (rb) rb.onclick = () => doRelease(row, rb);
+            };
+            bodyEl.querySelectorAll("[data-r-view]").forEach((el) => {
+              el.onclick = () => {
+                const row = curItems.find((x) => String(x.id) === el.dataset.rView);
+                if (row) openResvDetail(row);
+              };
+            });
+            bodyEl.querySelectorAll("[data-r-edit]").forEach((btn) => {
+              btn.onclick = () => {
+                const row = curItems.find((x) => String(x.id) === btn.dataset.rEdit);
+                if (row) openResvModal(row, loadData);
+              };
+            });
+            bodyEl.querySelectorAll("[data-r-more]").forEach((btn) => {
+              btn.onclick = (ev) => {
+                ev.stopPropagation();
+                const row = curItems.find((x) => String(x.id) === btn.dataset.rMore);
+                if (!row) return;
+                openRowActionMenu(btn, [
+                  { label: "查看预留详情", icon: ICONS.eye, onClick: () => openResvDetail(row) },
+                  { label: "调控配额", icon: ICONS.edit, onClick: () => openResvModal(row, loadData) },
+                  { sep: true },
+                  { label: "释放剩余预留", icon: ICONS.trash, danger: true, onClick: () => doRelease(row) },
+                ]);
+              };
+            });
+          },
+        });
+      } else {
+        dt.setRows(items, { clearFilters: true });
+      }
+    }
+
+    $("#r-go").onclick = loadData;
+    $("#r-proj").onchange = loadData;
+    $("#r-short").onchange = loadData;
+    $("#r-loc").onchange = () => {
+      saveUserLoc($("#r-loc").value);
+      if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+      loadData();
+    };
+    $("#r-logs").onclick = openResvLogsDrawer;
+    if ($("#r-add")) $("#r-add").onclick = () => openResvModal(null, loadData);
+    if ($("#r-imp")) $("#r-imp").onclick = () => openResvImportModal(loadData);
+
+    await loadData();
+  }
+
+  // ==================== 6. Unified Dual-Tab: SAP Picking & Unposted ====================
+  async function viewSapAndUnposted(requestedTab = "unposted") {
+    setCrumbs("SAP 领料与卡单", "监控协同");
+    const main = $("#main");
+    if (!main) return;
+
+    const canUnposted = hasPerm("unposted");
+    const canSap = hasPerm("sap-picking");
+    if (!canUnposted && !canSap) {
+      main.innerHTML = `<div class="pn">当前角色无权访问 SAP 领料与未过账卡单模块。</div>`;
+      return;
+    }
+
+    const tabs = [];
+    if (canUnposted) tabs.push({ id: "unposted", label: "未过账卡单待办" });
+    if (canSap) tabs.push({ id: "sap-picking", label: "SAP 领料全量快照" });
+
+    let activeTab =
+      requestedTab === "sap-picking" && canSap
+        ? "sap-picking"
+        : canUnposted
+        ? "unposted"
+        : "sap-picking";
+
+    main.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title"><span class="page-title-row">SAP 领料与卡单 ${HelpTip("排查未过账在途卡单与全量 SAP 领料单回执，支持一键从 SAP 导出 PDF 查看")}</span></h1>
+          <p class="page-sub">${Chip(LOC_NAMES[state.storageLoc] || state.storageLoc, "blue", "subtle")}</p>
+        </div>
+        <div class="page-actions">
+          <button type="button" class="btn" id="sp-refresh">${ICONS.refresh}<span>刷新</span></button>
+        </div>
+      </div>
+      <div id="sp-tabs"></div>
+      <div id="sp-panel"></div>`;
+
+    async function renderUnpostedTab() {
+      const panel = $("#sp-panel");
+      if (!panel) return;
+      let curQ = "";
+      panel.innerHTML = `
+        <div class="toolbar">
+          <div id="unp-sf-slot"></div>
+          <button type="button" class="btn btn-sm btn-tonal" id="unp-go">查询</button>
+          <button type="button" class="btn btn-sm" id="unp-reset">重置</button>
+        </div>
+        <div id="unp-summary" class="chart-chips" style="margin:0 0 12px;"></div>
+        <div id="unp-dt"></div>`;
+
+      const sf = mountSearchField($("#unp-sf-slot"), {
+        placeholder: "搜索领料单 / 物料 / 申请人 / 订单…",
+        width: "260px",
+        onChange: (v) => { curQ = v.trim(); },
+        onSubmit: () => loadUnposted(),
+      });
+
+      let dt = null;
+      async function loadUnposted() {
+        curQ = (sf ? sf.getValue() : curQ).trim();
+        const res = await api(
+          `/api/picking/unposted?storage_loc=${encodeURIComponent(state.storageLoc)}&q=${encodeURIComponent(curQ)}`
+        );
+        const items = res.items || [];
+
+        const byUser = new Map();
+        items.forEach((r) => {
+          const k = r.applicant_name || "未填写";
+          byUser.set(k, (byUser.get(k) || 0) + 1);
+        });
+        const topUsers = Array.from(byUser.entries()).sort((a, b) => b[1] - a[1]).slice(0, 5);
+        const sumEl = $("#unp-summary");
+        if (sumEl) {
+          sumEl.innerHTML =
+            `<div class="chart-chip"><div class="chart-chip-lbl"><span class="sq" style="background:var(--a-red);"></span>活跃未过账卡单</div><b>${items.length} 条</b></div>` +
+            topUsers
+              .map(
+                ([u, cnt]) =>
+                  `<div class="chart-chip"><div class="chart-chip-lbl"><span class="sq" style="background:var(--a-amber);"></span>${esc(u)}</div><b>${cnt} 单</b></div>`
+              )
+              .join("");
+        }
+
+        if (!dt) {
+          dt = mountDataTable($("#unp-dt"), {
+            stateKey: "unposted",
+            pageSize: 30,
+            selectable: false,
+            totalLabel: "未过账卡单",
+            searchPlaceholder: "结果内快速检索…",
+            searchKeys: ["pick_no", "design_code", "sap_code", "master_name", "material_desc", "applicant_name", "order_no"],
+            rowKey: (r, i) => `${r.pick_no}_${r.sap_code}_${i}`,
+            columns: [
+              { key: "pick_no", label: "SAP 领料单号", render: (r) => `<span class="code-sap" title="${esc(r.pick_no || "-")}">${esc(r.pick_no || "-")}</span>` },
+              {
+                key: "design_code",
+                label: "物料编码",
+                render: (r) =>
+                  CellStack(esc(r.design_code || r.sap_code), esc(r.sap_code), {
+                    maxWidth: "158px",
+                    mono: true,
+                    subMono: true,
+                    title: `${r.design_code || ""} / ${r.sap_code || ""}`,
+                  }),
+              },
+              {
+                key: "master_name",
+                label: "物料描述",
+                render: (r) => CellTrunc(r.master_name || r.material_desc || "-", { maxWidth: "190px" }),
+              },
+              { key: "storage_loc", label: "库位", render: (r) => Chip(r.storage_loc || "-", "neutral", "caption") },
+              { key: "pick_qty", label: "数量", thClass: "col-num", tdClass: "num", sortVal: (r) => Number(r.pick_qty || 0), render: (r) => `<span class="num ${Number(r.pick_qty || 0) === 0 ? "num-zero" : "num-red"}">${fmt(r.pick_qty)}</span>` },
+              { key: "applicant_name", label: "申请人", render: (r) => CellTrunc(r.applicant_name || "-", { maxWidth: "100px" }) },
+              {
+                key: "approval_status",
+                label: "审批状态",
+                render: (r) => Chip(r.approval_status || "待审批", String(r.approval_status || "").includes("批准") ? "lime" : "yellow", "caption"),
+              },
+              { key: "order_no", label: "生产订单", render: (r) => CellTrunc(r.order_no || "-", { maxWidth: "115px", mono: true }) },
+              { key: "create_date", label: "创建日期", render: (r) => `<span class="muted tabular-nums" style="font-size:12px;">${esc(r.create_date || "-")}</span>` },
+              {
+                key: "_ops",
+                label: "操作",
+                thClass: "ops",
+                tdClass: "ops",
+                filterable: false,
+                render: (r) =>
+                  renderSapPickPdfButtons(
+                    r.pick_no,
+                    r.has_pdf,
+                    r.plant || "3300",
+                    Boolean(r.can_export_pdf ?? (r.approval_status === "批准" || r.posted_flag === "X")),
+                    r.approval_status
+                  ),
+              },
+            ],
+            rows: items,
+            onAfterRender: (bodyEl) => bindSapPickPdfButtons(bodyEl, loadUnposted),
+          });
+        } else {
+          dt.setRows(items, { clearFilters: true });
+        }
+      }
+
+      $("#unp-go").onclick = loadUnposted;
+      $("#unp-reset").onclick = () => {
+        if (sf) sf.setValue("");
+        curQ = "";
+        if (dt) dt.clearColFilters({ silent: true });
+        loadUnposted();
+      };
+      await loadUnposted();
+    }
+
+    async function renderSapPickingTab() {
+      const panel = $("#sp-panel");
+      if (!panel) return;
+      let postedFilter = "ALL";
+      let curQ = "";
+
+      panel.innerHTML = `
+        <div class="kpis" id="sp-kpis"></div>
+        <div class="toolbar">
+          <select id="sp-pf" style="min-width:165px;">
+            <option value="ALL">全部记录</option>
+            <option value="UNPOSTED">活跃未过账卡单</option>
+            <option value="POSTED">仅已过账 (X)</option>
+            <option value="NOT_POSTED_ALL">全部未标 X 记录</option>
+          </select>
+          <div id="sp-sf-slot"></div>
+          <button type="button" class="btn btn-sm btn-tonal" id="sp-go">查询</button>
+          <button type="button" class="btn btn-sm" id="sp-reset">重置</button>
+        </div>
+        <div id="sp-dt"></div>`;
+
+      const sf = mountSearchField($("#sp-sf-slot"), {
+        placeholder: "搜索领料单 / 物料编码 / 订单 / 申请人…",
+        width: "260px",
+        onChange: (v) => { curQ = v.trim(); },
+        onSubmit: () => loadSap({ resetPage: true }),
+      });
+
+      const prevSpKpis = {};
+      let spReqSeq = 0;
+      const dt = mountDataTable($("#sp-dt"), {
+        stateKey: "sap_picking",
+        serverSide: true,
+        hideSearch: true,
+        pageSize: 50,
+        pageSizeOptions: [30, 50, 100, 200, 500],
+        totalLabel: "SAP 领料快照",
+        rowKey: (r, i) => `${r.pick_no}_${r.sap_code}_${i}`,
+        columns: [
+          { key: "pick_no", label: "SAP 领料单号", render: (r) => `<span class="code-sap" title="${esc(r.pick_no || "-")}">${esc(r.pick_no || "-")}</span>` },
+          {
+            key: "design_code",
+            label: "物料编码",
+            render: (r) =>
+              CellStack(esc(r.design_code || r.sap_code), esc(r.sap_code), {
+                maxWidth: "158px",
+                mono: true,
+                subMono: true,
+                title: `${r.design_code || ""} / ${r.sap_code || ""}`,
+              }),
+          },
+          {
+            key: "master_name",
+            label: "物料描述",
+            filterable: false,
+            render: (r) => CellTrunc(r.master_name || r.material_desc || "-", { maxWidth: "190px" }),
+          },
+          { key: "storage_loc", label: "库位", render: (r) => Chip(r.storage_loc || "-", "neutral", "caption") },
+          { key: "pick_qty", label: "数量", thClass: "col-num", tdClass: "num", filterable: false, sortVal: (r) => Number(r.pick_qty || 0), render: (r) => `<span class="num${Number(r.pick_qty || 0) === 0 ? " num-zero" : ""}">${fmt(r.pick_qty)}</span>` },
+          {
+            key: "posted_flag",
+            label: "过账状态",
+            filterVal: (r) => (r.posted_flag === "X" ? "已过账" : r.is_unposted_active ? "卡单" : "未过账"),
+            render: (r) =>
+              r.posted_flag === "X"
+                ? Chip("已过账", "lime", "caption")
+                : r.is_unposted_active
+                ? Chip("卡单", "rose", "caption")
+                : Chip("未过账", "neutral", "caption"),
+          },
+          {
+            key: "approval_status",
+            label: "审批状态",
+            filterVal: (r) => r.approval_status || "(空白)",
+            render: (r) =>
+              r.approval_status
+                ? Chip(r.approval_status, String(r.approval_status).includes("批准") ? "lime" : String(r.approval_status).includes("拒") ? "rose" : "yellow", "caption")
+                : `<span class="muted">-</span>`,
+          },
+          { key: "applicant_name", label: "申请人", render: (r) => CellTrunc(r.applicant_name || "-", { maxWidth: "100px" }) },
+          { key: "create_date", label: "创建日期", render: (r) => `<span class="muted tabular-nums" style="font-size:12px;">${esc(r.create_date || "-")}</span>` },
+          {
+            key: "_ops",
+            label: "操作",
+            thClass: "ops",
+            tdClass: "ops",
+            filterable: false,
+            render: (r) =>
+              renderSapPickPdfButtons(
+                r.pick_no,
+                r.has_pdf,
+                r.plant || "3300",
+                Boolean(r.can_export_pdf ?? (r.approval_status === "批准" || r.posted_flag === "X")),
+                r.approval_status
+              ),
+          },
+        ],
+        rows: [],
+        totalRows: 0,
+        onQueryChange: (qState) => loadSap({ queryState: qState, preserveState: true }),
+        onAfterRender: (bodyEl) => bindSapPickPdfButtons(bodyEl, () => loadSap({ preserveState: true })),
+      });
+
+      async function loadSap(opts = {}) {
+        postedFilter = $("#sp-pf").value;
+        curQ = (sf ? sf.getValue() : curQ).trim();
+        if (opts.clearFilters) dt.clearColFilters({ silent: true });
+        if (opts.resetPage) dt.setPage(1);
+        const qst = opts.queryState || dt.getState();
+        const reqId = ++spReqSeq;
+
+        const qs = new URLSearchParams({
+          posted_filter: postedFilter,
+          storage_loc: state.storageLoc,
+          q: curQ,
+          page: String(opts.resetPage ? 1 : qst.page || 1),
+          page_size: String(qst.pageSize || 50),
+          sort_by: qst.sortKey || "",
+          sort_dir: qst.sortDir || "desc",
+        });
+        if (qst.colFilters && Object.keys(qst.colFilters).length > 0) {
+          qs.set("col_filters", JSON.stringify(qst.colFilters));
+        }
+        const res = await api(`/api/sap-picking/records?${qs.toString()}`);
+        if (reqId !== spReqSeq) return;
+        const st = res.stats || {};
+        const items = res.items || [];
+
+        const kpiEl = $("#sp-kpis");
+        if (kpiEl) {
+          if (!kpiEl.querySelector("[data-sp-kpi]")) {
+            kpiEl.innerHTML = `
+              <div class="stat-card"><div class="kpi-k">SAP 全量记录</div><div class="kpi-v tabular-nums" data-sp-kpi="total_all">0</div></div>
+              <div class="stat-card"><div class="kpi-k">已过账发货 (X)</div><div class="kpi-v tabular-nums num-ok" data-sp-kpi="posted_cnt">0</div></div>
+              <div class="stat-card"><div class="kpi-k">未过账活跃卡单</div><div class="kpi-v tabular-nums num-red" data-sp-kpi="unposted_cnt">0</div></div>
+              <div class="stat-card"><div class="kpi-k">当前筛选命中</div><div class="kpi-v tabular-nums" data-sp-kpi="matched_cnt">0</div></div>`;
+          }
+          ["total_all", "posted_cnt", "unposted_cnt", "matched_cnt"].forEach((k) => {
+            const el = kpiEl.querySelector(`[data-sp-kpi="${k}"]`);
+            if (!el) return;
+            const target = Number(st[k] || 0);
+            const prev = prevSpKpis[k];
+            if (prev === target) {
+              el.dataset.prevVal = String(target);
+              el.textContent = fmt(target);
+            } else {
+              if (typeof prev === "number") el.dataset.prevVal = String(prev);
+              else if (target === 0) el.dataset.prevVal = "0";
+              animateCountUp(el, target, typeof prev === "number" ? prev : 0);
+              prevSpKpis[k] = target;
+            }
+          });
+        }
+
+        dt.setRows(items, {
+          total: res.total ?? st.matched_cnt ?? items.length,
+          page: res.page ?? (opts.resetPage ? 1 : qst.page || 1),
+          facets: res.facets || undefined,
+          preserveState: !!opts.preserveState,
+        });
+      }
+
+      $("#sp-go").onclick = () => loadSap({ resetPage: true });
+      $("#sp-pf").onchange = () => loadSap({ clearFilters: true, resetPage: true });
+      $("#sp-reset").onclick = () => {
+        $("#sp-pf").value = "ALL";
+        postedFilter = "ALL";
+        if (sf) sf.setValue("");
+        curQ = "";
+        loadSap({ clearFilters: true, resetPage: true });
+      };
+      await loadSap();
+    }
+
+    async function loadActiveTab() {
+      if (activeTab === "unposted" && canUnposted) await renderUnpostedTab();
+      else await renderSapPickingTab();
+    }
+
+    mountTabs($("#sp-tabs"), {
+      variant: "pill",
+      activeId: activeTab,
+      panelEl: $("#sp-panel"),
+      tabs,
+      onChange: (id) => {
+        activeTab = id;
+        loadActiveTab();
+      },
+    });
+    $("#sp-refresh").onclick = loadActiveTab;
+    await loadActiveTab();
+  }
+
+  // ==================== 7. Borrows View & Modal ====================
+  async function openBorrowModal(defaults = {}, onDone) {
+    const projects = getProjectChoices();
+    const defLoc = getConcreteLoc(defaults.storage_loc || state.storageLoc);
+    const defToProj =
+      defaults.to_project && defaults.to_project !== "ALL"
+        ? defaults.to_project
+        : state.pickProject && state.pickProject !== "ALL"
+        ? state.pickProject
+        : projects[0] || "HB";
+
+    let selectedSap = defaults.sap_code || defaults.design_code || "";
+
+    const m = openModal({
+      title: "发起跨项目特批借调申请",
+      subtitle: "向持有预留配额的项目借调物料，审批通过后将原子划转预留与到货锁库",
+      size: "md",
+      body: `
+        <div class="form-grid">
+          <label class="field full">
+            <span>物料编码 / 名称检索 <b>*</b></span>
+            <input type="text" id="br-mat" value="${esc(defaults.design_code || defaults.sap_code || "")}" placeholder="输入物料编码或名称，自动检索借出方项目…">
+            <div id="br-mat-hint" class="field-hint">${defaults.material_name ? esc(defaults.material_name) : "选择物料后将自动加载持有可用预留的借出项目"}</div>
+          </label>
+          <label class="field">
+            <span>存储地点 <b>*</b></span>
+            <select id="br-loc">
+              ${CONCRETE_LOCS.map((l) => `<option value="${l}" ${l === defLoc ? "selected" : ""}>${esc(LOC_NAMES[l] || l)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="field">
+            <span>借入项目（需求方） <b>*</b></span>
+            <select id="br-to">
+              ${projects.map((p) => `<option value="${esc(p)}" ${p === defToProj ? "selected" : ""}>${esc(p)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="field full">
+            <span>借出项目（让渡预留方） <b>*</b></span>
+            <select id="br-from">
+              <option value="">请先选择物料以加载可借出项目…</option>
+            </select>
+            <input type="text" id="br-from-custom" class="hidden" style="margin-top:6px;" placeholder="手动输入借出方项目号">
+          </label>
+          <label class="field">
+            <span>借调数量 <b>*</b></span>
+            <input type="number" id="br-qty" step="any" min="0.0001" value="1">
+          </label>
+          <label class="field">
+            <span>后续还料采购单号 (PO)</span>
+            <input type="text" id="br-po" placeholder="选填：如 PO4500123456">
+          </label>
+          <label class="field full">
+            <span>借调原因说明</span>
+            <input type="text" id="br-reason" placeholder="如：急单装配缺料，预计下周采购到货归还">
+          </label>
+        </div>`,
+      footer: `
+        <button type="button" class="btn" id="br-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="br-submit">提交借调申请</button>`,
+    });
+    if (!m) return;
+
+    async function loadLenderProjects() {
+      const code = selectedSap || ($("#br-mat")?.value || "").trim();
+      const loc = $("#br-loc")?.value || defLoc;
+      const toProj = $("#br-to")?.value || defToProj;
+      const fromSel = $("#br-from");
+      const customInp = $("#br-from-custom");
+      if (!code || !fromSel) return;
+
+      try {
+        const d = await api(
+          `/api/materials/${encodeURIComponent(code)}/detail?storage_loc=${encodeURIComponent(loc)}&project_code=${encodeURIComponent(toProj)}`
+        );
+        const mat = d.material || {};
+        if ($("#br-mat-hint")) {
+          $("#br-mat-hint").textContent = `${mat.material_name || code} · SAP库 ${fmt(d.sap_qty)} · 公共池 ${fmt(d.free_pool)}`;
+        }
+        const lenders = (d.reservations || []).filter(
+          (r) => String(r.project_code || "").toUpperCase() !== toProj.toUpperCase() && Number(r.remaining_qty || 0) > 0
+        );
+        if (lenders.length) {
+          fromSel.innerHTML =
+            lenders
+              .map(
+                (r) =>
+                  `<option value="${esc(r.project_code)}">${esc(r.project_code)}（剩余预留 ${fmt(r.remaining_qty)} · 已分配现货 ${fmt(r.allocated_stock)}）</option>`
+              )
+              .join("") + `<option value="__CUSTOM__">其他（手动指定项目）</option>`;
+          customInp.classList.add("hidden");
+        } else {
+          const otherProjects = projects.filter((p) => p.toUpperCase() !== toProj.toUpperCase());
+          fromSel.innerHTML =
+            `<option value="">当前库位暂无其他项目剩余预留</option>` +
+            otherProjects.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("") +
+            `<option value="__CUSTOM__">手动输入项目号…</option>`;
+        }
+      } catch (_) {}
+    }
+
+    attachMaterialSuggest($("#br-mat"), {
+      getLoc: () => $("#br-loc").value,
+      getProj: () => $("#br-to").value,
+      onSelect: (it) => {
+        selectedSap = it.sap_code;
+        $("#br-mat").value = it.design_code || it.sap_code;
+        loadLenderProjects();
+      },
+    });
+
+    $("#br-from").onchange = () => {
+      $("#br-from-custom").classList.toggle("hidden", $("#br-from").value !== "__CUSTOM__");
+    };
+    $("#br-loc").onchange = loadLenderProjects;
+    $("#br-to").onchange = loadLenderProjects;
+    $("#br-cancel").onclick = closeModal;
+
+    $("#br-submit").onclick = () =>
+      withButtonLock($("#br-submit"), async () => {
+        const code = selectedSap || $("#br-mat").value.trim();
+        const loc = $("#br-loc").value;
+        const toProj = $("#br-to").value.trim();
+        const fromProj =
+          $("#br-from").value === "__CUSTOM__" ? $("#br-from-custom").value.trim() : $("#br-from").value.trim();
+        const qty = Number($("#br-qty").value || 0);
+        const po = $("#br-po").value.trim();
+        const reason = $("#br-reason").value.trim();
+
+        if (!code || !fromProj || !toProj || !(qty > 0)) {
+          toast("请完整填写物料、借出项目、借入项目及有效数量", "error");
+          return;
+        }
+        if (fromProj.toUpperCase() === toProj.toUpperCase()) {
+          toast("借出项目与借入项目不能相同", "error");
+          return;
+        }
+        try {
+          await api("/api/borrows/apply", {
+            method: "POST",
+            body: {
+              from_project: fromProj,
+              to_project: toProj,
+              code,
+              storage_loc: loc,
+              req_qty: qty,
+              replenish_po_no: po,
+              reason,
+            },
+          });
+          toast("跨项目借调申请已提交，等待审批", "ok");
+          closeModal();
+          if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+          if (typeof onDone === "function") await onDone();
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      }, "提交中…");
+
+    if (selectedSap) loadLenderProjects();
+  }
+
+  async function viewBorrows() {
+    setCrumbs("特批借调审批", "监控协同");
+    const main = $("#main");
+    if (!main) return;
+
+    let curStatus = "ALL";
+    let dt = null;
+    let curItems = [];
+
+    main.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title"><span class="page-title-row">特批借调审批 ${HelpTip("跨项目物料预留借调审批，批准后自动原子划转配额与到货锁库")}</span></h1>
+        </div>
+        <div class="page-actions">
+          <button type="button" class="btn btn-primary" id="b-new">${ICONS.plus}<span>发起跨项目借调</span></button>
+          <select id="b-status" style="width:auto;min-width:130px;height:34px;">
+            <option value="ALL">全部状态</option>
+            <option value="PENDING">待审批</option>
+            <option value="APPROVED">已批准</option>
+            <option value="REJECTED">已驳回</option>
+          </select>
+          <button type="button" class="btn" id="b-ref">${ICONS.refresh}<span>刷新</span></button>
+        </div>
+      </div>
+      <div id="b-dt"></div>`;
+
+    async function loadData() {
+      curStatus = $("#b-status").value;
+      let res;
+      try {
+        res = await api(`/api/borrows?status=${encodeURIComponent(curStatus)}`);
+      } catch (err) {
+        toast(err.message || "加载借调记录失败", "error");
+        return;
+      }
+      const items = res.items || [];
+      curItems = items;
+
+      const stChip = (st) =>
+        st === "APPROVED"
+          ? Chip("已批准", "lime", "caption")
+          : st === "REJECTED"
+          ? Chip("已驳回", "rose", "caption")
+          : Chip("待审批", "yellow", "caption");
+
+      if (!dt) {
+        dt = mountDataTable($("#b-dt"), {
+          stateKey: "borrows",
+          pageSize: 20,
+          totalLabel: "借调申请记录",
+          searchPlaceholder: "搜索项目 / 物料 / 申请人…",
+          searchKeys: ["from_project", "to_project", "design_code", "sap_code", "material_name", "applicant_name", "replenish_po_no"],
+          rowKey: (r) => String(r.id),
+          columns: [
+            {
+              key: "id",
+              label: "借调单号",
+              render: (r) =>
+                CellStack(
+                  `<button type="button" class="cell-link" data-b-view="${r.id}">#${r.id}</button>`,
+                  esc((r.created_at || "").slice(5, 16)),
+                  { maxWidth: "120px", mono: true, title: `#${r.id} · ${r.created_at || ""}` }
+                ),
+            },
+            {
+              key: "design_code",
+              label: "物料编码",
+              render: (r) =>
+                CellStack(esc(r.design_code || r.sap_code), esc(r.material_name || r.sap_code), {
+                  maxWidth: "215px",
+                  mono: true,
+                  title: `${r.design_code || r.sap_code} ${r.material_name || ""}`,
+                }),
+            },
+            {
+              key: "from_project",
+              label: "借调方向",
+              render: (r) =>
+                `<div class="cell-tags">${Chip(r.from_project, "yellow", "caption")}<span class="muted">→</span>${Chip(r.to_project, "blue", "caption")}</div>`,
+            },
+            { key: "storage_loc", label: "库位", render: (r) => Chip(r.storage_loc || "1001", "neutral", "caption") },
+            { key: "req_qty", label: "数量", thClass: "col-num", tdClass: "num", sortVal: (r) => Number(r.req_qty || 0), render: (r) => `<span class="num${Number(r.req_qty || 0) === 0 ? " num-zero" : ""}">${fmt(r.req_qty)}</span>` },
+            { key: "applicant_name", label: "申请人", render: (r) => CellTrunc(r.applicant_name || "-", { maxWidth: "100px" }) },
+            { key: "replenish_po_no", label: "还料 PO", render: (r) => CellTrunc(r.replenish_po_no || "-", { maxWidth: "115px", mono: true }) },
+            {
+              key: "status",
+              label: "审批状态",
+              filterVal: (r) => (r.status === "APPROVED" ? "已批准" : r.status === "REJECTED" ? "已驳回" : "待审批"),
+              render: (r) => {
+                const tip = [r.approver_name ? `审批人：${r.approver_name}` : "", r.approve_note ? `备注：${r.approve_note}` : ""].filter(Boolean).join(" · ");
+                return `<span ${tip ? `data-tip="${esc(tip)}"` : ""}>${stChip(r.status)}</span>`;
+              },
+            },
+            {
+              key: "_ops",
+              label: "操作",
+              thClass: "ops",
+              tdClass: "ops",
+              filterable: false,
+              render: (r) => `
+                <div class="row-ops">
+                  ${isAdmin() && r.status === "PENDING" ? `<button type="button" class="btn btn-xs btn-tonal" data-bact="APPROVE" data-bid="${r.id}">批准</button>` : ""}
+                  <button type="button" class="btn-icon-sm" data-b-view="${r.id}" data-tip="查看借调详情">${ICONS.eye}</button>
+                  ${isAdmin() && r.status === "PENDING" ? `<button type="button" class="btn-icon-sm" data-b-more="${r.id}" data-tip="更多操作">${ICONS.more}</button>` : ""}
+                </div>`,
+            },
+          ],
+          rows: items,
+          onAfterRender: (bodyEl) => {
+            const reviewBorrow = async (row, action, triggerBtn = null) => {
+              const bid = String(row.id);
+              const isReject = action === "REJECT";
+              const note = await openPromptModal({
+                title: isReject ? "驳回跨项目借调" : "批准跨项目借调",
+                message: isReject
+                  ? `确认驳回 #${bid}（${row.from_project} → ${row.to_project}，${row.design_code || row.sap_code}）？`
+                  : `确认批准 #${bid}？批准后将从 ${row.from_project} 原子划转 ${fmt(row.req_qty)} 至 ${row.to_project}。`,
+                label: isReject ? "驳回原因" : "审批备注（可选）",
+                placeholder: isReject ? "请填写驳回原因" : "同意借调",
+                required: isReject,
+                confirmText: isReject ? "确认驳回" : "确认批准",
+                tone: isReject ? "danger" : "primary",
+              });
+              if (note === null) return;
+              await withButtonLock(triggerBtn, async () => {
+                try {
+                  await api(`/api/borrows/${bid}/review`, {
+                    method: "POST",
+                    body: { action, approve_note: note },
+                  });
+                  toast(isReject ? "已驳回借调申请" : "已批准并完成配额划转", "ok");
+                  closeDrawer();
+                  if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+                  await loadData();
+                } catch (err) {
+                  toast(err.message, "error");
+                }
+              }, isReject ? "驳回中…" : "审批中…");
+            };
+            const openBorrowDetail = (row) => {
+              openDrawer({
+                title: `跨项目借调 #${row.id}`,
+                subtitle: `${row.from_project} → ${row.to_project} · ${row.design_code || row.sap_code}`,
+                size: "md",
+                body: `
+                  <div class="dr-kv-grid">
+                    <div class="dr-kv"><small>借调单号</small><b class="mono">#${row.id}</b></div>
+                    <div class="dr-kv"><small>申请时间</small><span class="tabular-nums">${esc((row.created_at || "-").slice(0, 19))}</span></div>
+                    <div class="dr-kv"><small>物料编码</small><b class="mono">${esc(row.design_code || row.sap_code)}</b></div>
+                    <div class="dr-kv"><small>SAP 物料号</small><span class="mono">${esc(row.sap_code || "-")}</span></div>
+                    <div class="dr-kv full"><small>物料名称</small><span>${esc(row.material_name || "-")}</span></div>
+                    <div class="dr-kv"><small>借调方向</small><div class="cell-tags">${Chip(row.from_project, "yellow", "caption")}<span class="muted">→</span>${Chip(row.to_project, "blue", "caption")}</div></div>
+                    <div class="dr-kv"><small>库位 / 数量</small><b>${esc(row.storage_loc || "1001")} · ${fmt(row.req_qty)}</b></div>
+                    <div class="dr-kv"><small>申请人</small><span>${esc(row.applicant_name || "-")}</span></div>
+                    <div class="dr-kv"><small>还料 PO</small><span class="mono">${esc(row.replenish_po_no || "-")}</span></div>
+                    <div class="dr-kv full"><small>借调原因</small><span>${esc(row.reason || "无")}</span></div>
+                    <div class="dr-kv"><small>审批状态</small><div>${stChip(row.status)}</div></div>
+                    <div class="dr-kv"><small>审批人</small><span>${esc(row.approver_name || "-")}</span></div>
+                    ${row.approve_note ? `<div class="dr-kv full"><small>审批备注</small><span>${esc(row.approve_note)}</span></div>` : ""}
+                  </div>`,
+                footer:
+                  isAdmin() && row.status === "PENDING"
+                    ? `<button type="button" class="btn btn-sm" id="dr-b-rej" style="color:var(--color-text-error-primary);">驳回</button>
+                       <button type="button" class="btn btn-sm btn-primary" id="dr-b-ok">批准借调</button>`
+                    : "",
+              });
+              const okBtn = $("#dr-b-ok");
+              const rejBtn = $("#dr-b-rej");
+              if (okBtn) okBtn.onclick = () => reviewBorrow(row, "APPROVE", okBtn);
+              if (rejBtn) rejBtn.onclick = () => reviewBorrow(row, "REJECT", rejBtn);
+            };
+            bodyEl.querySelectorAll("[data-b-view]").forEach((el) => {
+              el.onclick = () => {
+                const row = curItems.find((x) => String(x.id) === el.dataset.bView);
+                if (row) openBorrowDetail(row);
+              };
+            });
+            bodyEl.querySelectorAll("[data-bact]").forEach((btn) => {
+              btn.onclick = () => {
+                const row = curItems.find((x) => String(x.id) === btn.dataset.bid);
+                if (row) reviewBorrow(row, btn.dataset.bact, btn);
+              };
+            });
+            bodyEl.querySelectorAll("[data-b-more]").forEach((btn) => {
+              btn.onclick = (ev) => {
+                ev.stopPropagation();
+                const row = curItems.find((x) => String(x.id) === btn.dataset.bMore);
+                if (!row) return;
+                openRowActionMenu(btn, [
+                  { label: "查看详情", icon: ICONS.eye, onClick: () => openBorrowDetail(row) },
+                  { sep: true },
+                  { label: "驳回申请", icon: ICONS.x, danger: true, onClick: () => reviewBorrow(row, "REJECT") },
+                ]);
+              };
+            });
+          },
+        });
+      } else {
+        dt.setRows(items, { clearFilters: true });
+      }
+    }
+
+    $("#b-new").onclick = () => openBorrowModal({}, loadData);
+    $("#b-status").onchange = loadData;
+    $("#b-ref").onclick = loadData;
+
+    await loadData();
+  }
+
+  // ==================== 8. Audit & Variance View ====================
+  async function viewAudit() {
+    setCrumbs("领料留痕与预警", "监控协同");
+    const main = $("#main");
+    if (!main) return;
+
+    let activeTab = "variance";
+    let alerts = [];
+    let trails = [];
+    let trailsTotal = 0;
+    let trailsFacets = {};
+    let trailsReqSeq = 0;
+    let trailsDt = null;
+    let tabsCtrl = null;
+
+    main.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title"><span class="page-title-row">领料留痕与预警 ${HelpTip("监控未经平台放行的 SAP 库存异常减少及全链路领料快照留痕")}</span></h1>
+        </div>
+        <div class="page-actions">
+          <button type="button" class="btn" id="au-ref">${ICONS.refresh}<span>刷新</span></button>
+        </div>
+      </div>
+      <div id="au-tabs"></div>
+      <div id="au-panel"></div>`;
+
+    async function loadTrailsPage(qState) {
+      const qst = qState || (trailsDt ? trailsDt.getState() : { page: 1, pageSize: 50, sortKey: "", sortDir: "desc", searchVal: "", colFilters: {} });
+      const reqId = ++trailsReqSeq;
+      const qs = new URLSearchParams({
+        q: qst.searchVal || "",
+        page: String(qst.page || 1),
+        page_size: String(qst.pageSize || 50),
+        sort_by: qst.sortKey || "",
+        sort_dir: qst.sortDir || "desc",
+      });
+      if (qst.colFilters && Object.keys(qst.colFilters).length > 0) {
+        qs.set("col_filters", JSON.stringify(qst.colFilters));
+      }
+      const r2 = await api(`/api/audit/trails?${qs.toString()}`);
+      if (reqId !== trailsReqSeq) return;
+      trails = r2.items || [];
+      trailsTotal = Number(r2.total ?? trails.length);
+      trailsFacets = r2.facets || {};
+      const tBadge = $("#au-tabs [data-tab-id='trails'] .bui-tab-badge");
+      if (tBadge) tBadge.textContent = String(trailsTotal);
+      if (trailsDt) {
+        trailsDt.setRows(trails, {
+          total: trailsTotal,
+          page: r2.page ?? (qst.page || 1),
+          facets: trailsFacets,
+          preserveState: true,
+        });
+      }
+    }
+
+    async function fetchAll() {
+      const [r1, r2] = await Promise.all([
+        api("/api/alerts/variance"),
+        api("/api/audit/trails?page=1&page_size=50"),
+      ]);
+      alerts = r1.items || [];
+      trails = r2.items || [];
+      trailsTotal = Number(r2.total ?? trails.length);
+      trailsFacets = r2.facets || {};
+      const openCnt = alerts.filter((a) => a.alert_status === "OPEN").length;
+
+      if (!tabsCtrl) {
+        tabsCtrl = mountTabs($("#au-tabs"), {
+          variant: "pill",
+          activeId: activeTab,
+          panelEl: $("#au-panel"),
+          tabs: [
+            { id: "variance", label: "库存异常减量预警", badge: openCnt || "" },
+            { id: "trails", label: "全链路领料留痕总表", badge: trailsTotal },
+          ],
+          onChange: (id) => {
+            activeTab = id;
+            renderPanel();
+          },
+        });
+      } else {
+        const vBadge = $("#au-tabs [data-tab-id='variance'] .bui-tab-badge");
+        if (vBadge) vBadge.textContent = openCnt ? String(openCnt) : "";
+        const tBadge = $("#au-tabs [data-tab-id='trails'] .bui-tab-badge");
+        if (tBadge) tBadge.textContent = String(trailsTotal);
+      }
+      renderPanel();
+    }
+
+    function renderPanel() {
+      const panel = $("#au-panel");
+      if (!panel) return;
+
+      if (activeTab === "variance") {
+        mountDataTable(panel, {
+          stateKey: "audit_variance",
+          pageSize: 20,
+          totalLabel: "异常减量预警",
+          searchPlaceholder: "搜索物料编码 / 名称 / 库位…",
+          searchKeys: ["design_code", "sap_code", "material_name", "storage_loc", "handled_note"],
+          rowKey: (r) => String(r.id),
+          columns: [
+            {
+              key: "design_code",
+              label: "物料编码",
+              render: (r) =>
+                CellStack(esc(r.design_code || r.sap_code), esc(r.sap_code), {
+                  maxWidth: "170px",
+                  mono: true,
+                  subMono: true,
+                  title: `${r.design_code || ""} / ${r.sap_code || ""}`,
+                }),
+            },
+            { key: "material_name", label: "物料名称", render: (r) => CellTrunc(r.material_name || "-", { maxWidth: "200px" }) },
+            { key: "storage_loc", label: "库位", render: (r) => Chip(r.storage_loc || "-", "neutral", "caption") },
+            { key: "prev_qty", label: "上期", thClass: "col-num", tdClass: "num", sortVal: (r) => Number(r.prev_qty || 0), render: (r) => `<span class="num${Number(r.prev_qty || 0) === 0 ? " num-zero" : ""}">${fmt(r.prev_qty)}</span>` },
+            { key: "platform_issued_qty", label: "平台领料", thClass: "col-num", tdClass: "num", sortVal: (r) => Number(r.platform_issued_qty || 0), render: (r) => `<span class="num${Number(r.platform_issued_qty || 0) === 0 ? " num-zero" : ""}">${fmt(r.platform_issued_qty)}</span>` },
+            { key: "curr_qty", label: "本期", thClass: "col-num", tdClass: "num", sortVal: (r) => Number(r.curr_qty || 0), render: (r) => `<span class="num${Number(r.curr_qty || 0) === 0 ? " num-zero" : ""}">${fmt(r.curr_qty)}</span>` },
+            { key: "unexplained_drop", label: "异常减少", thClass: "col-num", tdClass: "num", sortVal: (r) => Number(r.unexplained_drop || 0), render: (r) => `<span class="num ${Number(r.unexplained_drop || 0) === 0 ? "num-zero" : "num-red"}">${Number(r.unexplained_drop || 0) === 0 ? "0" : "-" + fmt(r.unexplained_drop)}</span>` },
+            { key: "detected_at", label: "发现时间", render: (r) => `<span class="muted tabular-nums" style="font-size:12px;">${esc((r.detected_at || "").slice(5, 16))}</span>` },
+            {
+              key: "alert_status",
+              label: "状态",
+              filterVal: (r) => (r.alert_status === "OPEN" ? "未处理" : "已核查"),
+              render: (r) => (r.alert_status === "OPEN" ? Chip("未处理", "rose", "caption") : Chip("已核查", "lime", "caption", r.handled_note || "")),
+            },
+            {
+              key: "_ops",
+              label: "操作",
+              thClass: "ops",
+              tdClass: "ops",
+              filterable: false,
+              render: (r) => `
+                <div class="row-ops">
+                  ${isAdmin() && r.alert_status === "OPEN" ? `<button type="button" class="btn btn-xs btn-tonal" data-au-res="${r.id}">销警</button>` : ""}
+                  <button type="button" class="btn-icon-sm" data-au-view="${r.id}" data-tip="查看预警详情">${ICONS.eye}</button>
+                </div>`,
+            },
+          ],
+          rows: alerts,
+          onAfterRender: (bodyEl) => {
+            bodyEl.querySelectorAll("[data-au-view]").forEach((btn) => {
+              btn.onclick = () => {
+                const row = alerts.find((x) => String(x.id) === btn.dataset.auView);
+                if (!row) return;
+                openDrawer({
+                  title: `库存异常预警 #${row.id}`,
+                  subtitle: `${row.design_code || row.sap_code} · 库位 ${row.storage_loc || "-"}`,
+                  size: "md",
+                  body: `
+                    <div class="dr-kv-grid">
+                      <div class="dr-kv"><small>发现时间</small><span class="tabular-nums">${esc(row.detected_at || "-")}</span></div>
+                      <div class="dr-kv"><small>状态</small><div>${row.alert_status === "OPEN" ? Chip("未处理", "rose", "caption") : Chip("已核查", "lime", "caption")}</div></div>
+                      <div class="dr-kv"><small>物料编码</small><b class="mono">${esc(row.design_code || "-")}</b></div>
+                      <div class="dr-kv"><small>SAP 物料号</small><b class="mono">${esc(row.sap_code || "-")}</b></div>
+                      <div class="dr-kv full"><small>物料名称</small><span>${esc(row.material_name || "-")}</span></div>
+                      <div class="dr-kv"><small>上期 / 平台领料</small><span class="tabular-nums">${fmt(row.prev_qty)} / ${fmt(row.platform_issued_qty)}</span></div>
+                      <div class="dr-kv"><small>本期 / 异常减少</small><b class="num-red tabular-nums">${fmt(row.curr_qty)} / -${fmt(row.unexplained_drop)}</b></div>
+                      <div class="dr-kv full"><small>核查处理说明</small><span>${esc(row.handled_note || "待核查")}</span></div>
+                    </div>`,
+                });
+              };
+            });
+            bodyEl.querySelectorAll("[data-au-res]").forEach((btn) => {
+              btn.onclick = async () => {
+                const aid = btn.dataset.auRes;
+                const row = alerts.find((x) => String(x.id) === aid);
+                if (!row) return;
+                const note = await openPromptModal({
+                  title: "核查并销警",
+                  message: `物料 ${row.design_code || row.sap_code}（库位 ${row.storage_loc}）异常减少 ${fmt(row.unexplained_drop)}。请填写核查结果说明：`,
+                  label: "核查处理说明",
+                  defaultValue: "已线下核对盘点/领料差异",
+                  required: true,
+                  confirmText: "确认销警",
+                });
+                if (note === null) return;
+                try {
+                  await api(`/api/alerts/variance/${aid}/resolve`, {
+                    method: "POST",
+                    body: { handled_note: note },
+                  });
+                  toast("已核查销警", "ok");
+                  if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+                  await fetchAll();
+                } catch (err) {
+                  toast(err.message, "error");
+                }
+              };
+            });
+          },
+        });
+      } else {
+        trailsDt = mountDataTable(panel, {
+          stateKey: "audit_trails",
+          serverSide: true,
+          pageSize: 50,
+          pageSizeOptions: [30, 50, 100, 200, 500],
+          totalLabel: "领料放行留痕",
+          searchPlaceholder: "搜索单号 / 物料 / 申请人 / SAP单号…",
+          rowKey: (r, i) => `${r.permit_no}_${r.sap_code}_${i}`,
+          columns: [
+            {
+              key: "permit_no",
+              label: "放行单号",
+              render: (r) =>
+                CellStack(esc(r.permit_no), esc((r.created_at || "").slice(5, 16)), {
+                  maxWidth: "165px",
+                  mono: true,
+                  title: `${r.permit_no} · ${r.created_at || ""}`,
+                }),
+            },
+            {
+              key: "project_code",
+              label: "项目 / 库位",
+              render: (r) => `<div class="cell-tags">${Chip(r.project_code || "-", "neutral", "caption")}${Chip(r.storage_loc || "-", "neutral", "caption")}</div>`,
+            },
+            { key: "applicant_name", label: "申请人", render: (r) => CellTrunc(r.applicant_name || "-", { maxWidth: "100px" }) },
+            {
+              key: "design_code",
+              label: "物料编码",
+              render: (r) =>
+                CellStack(esc(r.design_code || r.sap_code), esc(r.sap_code), {
+                  maxWidth: "170px",
+                  mono: true,
+                  subMono: true,
+                  title: `${r.design_code || ""} / ${r.sap_code || ""}`,
+                }),
+            },
+            { key: "material_name", label: "物料名称", filterable: false, render: (r) => CellTrunc(r.material_name || "-", { maxWidth: "200px" }) },
+            { key: "req_qty", label: "数量", thClass: "col-num", tdClass: "num", filterable: false, sortVal: (r) => Number(r.req_qty || 0), render: (r) => `<span class="num${Number(r.req_qty || 0) === 0 ? " num-zero" : ""}">${fmt(r.req_qty)}</span>` },
+            {
+              key: "snap_sap_qty",
+              label: "快照(SAP/池)",
+              filterable: false,
+              render: (r) => `<span class="tabular-nums">${fmt(r.snap_sap_qty)} / ${fmt(r.snap_free_qty)}</span>`,
+            },
+            {
+              key: "had_unposted_warning",
+              label: "卡单预警",
+              filterVal: (r) => (r.had_unposted_warning ? "有卡单" : "正常"),
+              render: (r) => (r.had_unposted_warning ? Chip("有卡单", "rose", "caption") : Chip("正常", "gray", "caption")),
+            },
+            {
+              key: "exec_status",
+              label: "状态",
+              render: (r) => Chip(r.exec_status || "-", r.exec_status === "SUCCESS" ? "lime" : r.exec_status === "CANCELLED" ? "neutral" : "blue", "caption"),
+            },
+            { key: "sap_doc_no", label: "SAP 单号", filterable: false, render: (r) => CellTrunc(r.sap_doc_no || "-", { maxWidth: "120px", mono: true }) },
+          ],
+          rows: trails,
+          totalRows: trailsTotal,
+          facets: trailsFacets,
+          onQueryChange: (qState) => loadTrailsPage(qState),
+        });
+        const initSt = trailsDt.getState();
+        if (initSt.searchVal || initSt.sortKey || Object.keys(initSt.colFilters || {}).length > 0 || initSt.pageSize !== 50) {
+          loadTrailsPage(initSt);
+        }
+      }
+    }
+
+    $("#au-ref").onclick = fetchAll;
+    await fetchAll();
+  }
+
+  PMCS.views = Object.assign(PMCS.views || {}, {
+    inventory: viewInventory,
+    picking: viewPicking,
+    reservations: viewReservations,
+    sapPicking: () => viewSapAndUnposted("sap-picking"),
+    unposted: () => viewSapAndUnposted("unposted"),
+    borrows: viewBorrows,
+    audit: viewAudit,
+  });
+
+  PMCS.ops = Object.assign(PMCS.ops || {}, {
+    openPickingFlowModal,
+    openMaterialDetailDrawer,
+    openBorrowModal,
+  });
+})();
