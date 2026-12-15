@@ -3464,8 +3464,10 @@ def _resolve_default_sap_cred(conn, cfg: dict | None = None) -> tuple[str, str]:
 
 def _enrich_rpa_queue_rows(conn, limit: int = 1000) -> list[dict]:
     """按流程单汇总 RPA 队列（1个流程单只展示1条任务，附带下挂物料数与摘要）"""
-    def_sap_user, def_sap_pwd = _resolve_default_sap_cred(conn)
-    has_def_sap = bool(def_sap_user and def_sap_pwd)
+    cfg_q = load_config()
+    allow_test_def = bool(cfg_q.get("rpa_test_allow_default_sap_login", False))
+    def_sap_user, def_sap_pwd = _resolve_default_sap_cred(conn, cfg_q) if allow_test_def else ("", "")
+    has_def_sap = bool(allow_test_def and def_sap_user and def_sap_pwd)
     q_rows = [dict(r) for r in conn.execute(
         """
         SELECT q.*, u.sap_username, u.sap_applicant_id, u.sap_dept_code,
@@ -3522,9 +3524,9 @@ def _enrich_rpa_queue_rows(conn, limit: int = 1000) -> list[dict]:
         r["applicant_name"] = head.get("applicant_name", "")
         r["permit_status"] = head.get("status", "")
         r["permit_pick_no"] = next((x.get("sap_pick_no") for x in lines if x.get("sap_pick_no")), "")
-        # 若提料人未单独绑定个人 SAP 账号，但已配置人员 ID/部门码且存在管理员默认 SAP 账号，则回显默认登录账号
-        if (not (r.get("sap_username") or "").strip() or not r.get("has_sap_pwd")) and has_def_sap:
-            r["sap_username"] = f"{def_sap_user}(默认)"
+        # 仅在测试开关 rpa_test_allow_default_sap_login=True 时临时回显默认测试登录账号；正式系统默认 False 严格禁止借用管理员 SAP
+        if allow_test_def and (not (r.get("sap_username") or "").strip() or not r.get("has_sap_pwd")) and has_def_sap:
+            r["sap_username"] = f"{def_sap_user}(测试默认)"
             r["has_sap_pwd"] = 1
             r["sap_using_default"] = True
         r["sap_approval_status"] = next((x.get("sap_approval_status") for x in lines if x.get("sap_approval_status")), "")
@@ -3899,7 +3901,9 @@ def robot_sync_pending_create(_ok: bool = Depends(_verify_robot_key)):
                 groups.append({"task_id": t["task_id"], "batch_id": "", "permit_no": t["permit_no"]})
 
         cfg = load_config()
-        def_sap_user, def_sap_pwd = _resolve_default_sap_cred(conn, cfg)
+        # 严格安全底线：正式系统默认 False（严禁未绑个人 SAP 的用户借用管理员 SAP 账号）；仅显式开启测试开关时允许测试回退
+        allow_test_def = bool(cfg.get("rpa_test_allow_default_sap_login", False))
+        def_sap_user, def_sap_pwd = _resolve_default_sap_cred(conn, cfg) if allow_test_def else ("", "")
         payload = []
         for g in groups:
             if g["batch_id"]:
@@ -3919,8 +3923,9 @@ def robot_sync_pending_create(_ok: bool = Depends(_verify_robot_key)):
             u = dict(u) if u else {}
             own_sap_u = (u.get("sap_username") or "").strip()
             own_sap_p = decrypt_sap_password(u.get("sap_password_enc") or "")
-            eff_sap_u = own_sap_u if (own_sap_u and own_sap_p) else def_sap_user
-            eff_sap_p = own_sap_p if (own_sap_u and own_sap_p) else def_sap_pwd
+            use_own = bool(own_sap_u and own_sap_p)
+            eff_sap_u = own_sap_u if use_own else (def_sap_user if allow_test_def else "")
+            eff_sap_p = own_sap_p if use_own else (def_sap_pwd if allow_test_def else "")
             payload.append({
                 "task_id": g["task_id"],
                 "flow_no": g["batch_id"] or g["permit_no"],
@@ -3931,7 +3936,7 @@ def robot_sync_pending_create(_ok: bool = Depends(_verify_robot_key)):
                     "dept": u.get("dept", ""),
                     "sap_username": eff_sap_u,
                     "sap_password": eff_sap_p,
-                    "sap_using_default": not bool(own_sap_u and own_sap_p),
+                    "sap_using_default": bool(allow_test_def and not use_own and eff_sap_u),
                     "sap_dept_code": (u.get("sap_dept_code") or "").strip(),
                     "sap_applicant_id": (u.get("sap_applicant_id") or "").strip(),
                 },

@@ -2427,11 +2427,11 @@ def execute_create_pick_batch(permit_nos: list[str], task_id: str = "", session:
             return {"ok": False, "sap_pick_no": "", "error": "提料人账号不存在", "excel_path": ""}
         user = dict(user)
 
-    # 校验提料人必备绑定字段：个人未单独绑 SAP 账号密码时自动回落至管理员/公共默认 SAP 账号登录，
-    # 同时严格使用提料人自己的申请部门代码与人员 ID
+    # 校验提料人必备绑定字段：正式系统严格要求个人绑定 SAP 账号密码；
+    # 仅在显式开启测试开关 rpa_test_allow_default_sap_login=True 时允许临时回落至管理员 SAP 账号做联调测试
     sap_user = (user.get("sap_username") or "").strip()
     sap_pwd = decrypt_sap_password(user.get("sap_password_enc") or "")
-    if not sap_user or not sap_pwd:
+    if (not sap_user or not sap_pwd) and bool(cfg.get("rpa_test_allow_default_sap_login", False)):
         sap_user = (cfg.get("rpa_poll_sap_username") or "").strip()
         sap_pwd = decrypt_sap_password(cfg.get("rpa_poll_sap_password_enc") or "")
         if not sap_user or not sap_pwd:
