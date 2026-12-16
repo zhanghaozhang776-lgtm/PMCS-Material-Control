@@ -983,18 +983,31 @@
   }
 
   async function openAuthedFile(url, fallbackName = "preview.pdf") {
-    const { blob, disp } = await _fetchAuthedBlob(url);
-    const objUrl = URL.createObjectURL(blob);
-    const win = window.open(objUrl, "_blank", "noopener,noreferrer");
-    if (!win) {
-      const a = document.createElement("a");
-      a.href = objUrl;
-      a.download = _parseDispositionFilename(disp, fallbackName);
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+    const preWin = window.open("about:blank", "_blank");
+    if (preWin) {
+      try {
+        preWin.document.title = `正在加载 ${fallbackName}…`;
+      } catch (_) {}
     }
-    setTimeout(() => URL.revokeObjectURL(objUrl), 120000);
+    let blob;
+    try {
+      const res = await _fetchAuthedBlob(url);
+      blob = res.blob;
+    } catch (err) {
+      if (preWin && !preWin.closed) preWin.close();
+      throw err;
+    }
+    const viewBlob = blob.type ? blob : new Blob([blob], { type: "application/pdf" });
+    const objUrl = URL.createObjectURL(viewBlob);
+    if (preWin && !preWin.closed) {
+      preWin.location.href = objUrl;
+    } else {
+      const win = window.open(objUrl, "_blank");
+      if (!win) {
+        toast("浏览器拦截了预览弹窗，请允许本站点弹出窗口，或点击右侧下载按钮", "warn");
+      }
+    }
+    setTimeout(() => URL.revokeObjectURL(objUrl), 300000);
   }
 
   async function loadAuthedImg(imgEl, url, onError) {
