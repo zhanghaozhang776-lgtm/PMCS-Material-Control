@@ -395,6 +395,88 @@ def _is_windows_print_dialog(items: list[dict]) -> bool:
     return win_marks >= 3 and sap_marks == 0
 
 
+def _get_selected_printer_in_win_dialog(dlg_hwnd: int) -> str:
+    """读取 Windows 系统「打印」对话框 ComboBox 当前选中的打印机名称。"""
+    if sys.platform != "win32":
+        return ""
+    try:
+        user32 = ctypes.windll.user32
+        CB_GETCOUNT = 0x0146
+        CB_GETCURSEL = 0x0147
+        CB_GETLBTEXTLEN = 0x0149
+        CB_GETLBTEXT = 0x0148
+        found_combos: list[int] = []
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _enum_cb(hwnd, _lp):
+            buf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, buf, 64)
+            if buf.value.lower() == "combobox":
+                found_combos.append(int(hwnd))
+            return True
+
+        user32.EnumChildWindows(dlg_hwnd, WNDENUMPROC(_enum_cb), 0)
+        for cb_hwnd in found_combos:
+            cnt = int(user32.SendMessageW(cb_hwnd, CB_GETCOUNT, 0, 0))
+            if cnt <= 0 or cnt > 200:
+                continue
+            cur_idx = int(user32.SendMessageW(cb_hwnd, CB_GETCURSEL, 0, 0))
+            if cur_idx < 0 or cur_idx >= cnt:
+                continue
+            tlen = int(user32.SendMessageW(cb_hwnd, CB_GETLBTEXTLEN, cur_idx, 0))
+            if 0 < tlen <= 512:
+                tbuf = ctypes.create_unicode_buffer(tlen + 2)
+                user32.SendMessageW(cb_hwnd, CB_GETLBTEXT, cur_idx, tbuf)
+                txt = (tbuf.value or "").strip()
+                if txt:
+                    return txt
+    except Exception:
+        pass
+    return ""
+
+
+def _ensure_default_pdf_printer(target_pdf_printer: str = "") -> bool:
+    """
+    确保 Windows 系统默认打印机为 PDF 虚拟打印机（默认 Microsoft Print to PDF），
+    并关闭 Windows 10/11「让 Windows 管理默认打印机」自动漂移，防止实体 HP 纸质打印后把默认打印机切走。
+    """
+    if sys.platform != "win32":
+        return False
+    cfg = load_robot_cfg()
+    want = (target_pdf_printer or cfg.get("pdf_printer") or PDF_PRINTER_NAME).strip() or PDF_PRINTER_NAME
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows NT\CurrentVersion\Windows",
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as k:
+            winreg.SetValueEx(k, "LegacyDefaultPrinterMode", 0, winreg.REG_DWORD, 1)
+    except Exception:
+        pass
+    try:
+        import win32print
+        cur = ""
+        try:
+            cur = (win32print.GetDefaultPrinter() or "").strip()
+        except Exception:
+            cur = ""
+        if cur.lower() == want.lower():
+            return True
+        printers = _list_windows_printers()
+        exact = next((p for p in printers if p.lower() == want.lower()), None)
+        if not exact:
+            exact = next((p for p in printers if want.lower() in p.lower()), None)
+        if exact:
+            win32print.SetDefaultPrinter(exact)
+            worker._rpa_log(f"已自动将 Windows 默认打印机恢复为「{exact}」（原默认：{cur or '无'}）")
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _select_printer_in_win_dialog(dlg_hwnd: int, target_printer: str) -> bool:
     """
     通过 Win32 ComboBox API 在 Windows 系统「打印」对话框中精准选中目标打印机
@@ -410,6 +492,7 @@ def _select_printer_in_win_dialog(dlg_hwnd: int, target_printer: str) -> bool:
         CB_SETCURSEL = 0x014E
         WM_COMMAND = 0x0111
         CBN_SELCHANGE = 1
+        CBN_SELENDOK = 9
 
         found_combos: list[int] = []
         WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
@@ -443,36 +526,61 @@ def _select_printer_in_win_dialog(dlg_hwnd: int, target_printer: str) -> bool:
                 ctrl_id = user32.GetDlgCtrlID(cb_hwnd)
                 parent_hwnd = user32.GetParent(cb_hwnd) or dlg_hwnd
                 user32.SendMessageW(parent_hwnd, WM_COMMAND, (CBN_SELCHANGE << 16) | (ctrl_id & 0xFFFF), cb_hwnd)
-                time.sleep(0.35)
+                user32.SendMessageW(parent_hwnd, WM_COMMAND, (CBN_SELENDOK << 16) | (ctrl_id & 0xFFFF), cb_hwnd)
+                time.sleep(0.45)
                 return True
     except Exception:
         pass
     return False
 
 
-def _handle_windows_print_dialog(dlg_hwnd: int) -> bool:
-    """处理 Windows 系统打印对话框：确保选中 PDF 打印机（支持自动切下拉框），然后点「确定」。"""
+def _ensure_win_print_dialog_pdf(dlg_hwnd: int, target_tag: str = "") -> tuple[str, list[dict], tuple[int, int, int, int]]:
+    """
+    校验 Windows「打印」对话框当前选中的是 PDF 虚拟打印机：
+    - 若当前为实体打印机（如 HP LaserJet），自动通过 Win32 ComboBox 切回配置的 PDF 打印机并二次核验；
+    - 核验通过返回 (resolved_pdf_printer, ocr_items, win_rect)；否则安全按 ESC 取消并抛异常防误打纸。
+    """
     cfg = load_robot_cfg()
     target_pdf_printer = (cfg.get("pdf_printer") or PDF_PRINTER_NAME).strip() or PDF_PRINTER_NAME
-    img, (wl, wt, _, _) = wa.capture_window_pil(dlg_hwnd)
+    selected = _get_selected_printer_in_win_dialog(dlg_hwnd)
+    img, rect = wa.capture_window_pil(dlg_hwnd)
     items = ocr.ocr_image(img)
     full = "".join(x["text"].replace(" ", "") for x in items)
 
-    if "PDF" not in full and "pdf" not in full:
-        # Windows 默认打印机可能已设为实体 HP 打印机：自动用 Win32 ComboBox 切回 PDF 虚拟打印机再复核！
+    def _is_pdf_selected(sel: str, ocr_full: str) -> bool:
+        if sel:
+            return "pdf" in sel.lower()
+        return "pdf" in ocr_full.lower()
+
+    if not _is_pdf_selected(selected, full):
+        worker._rpa_log(
+            f"检测到 Windows 打印框当前为「{selected or '非PDF打印机'}」，自动切换回「{target_pdf_printer}」...",
+            target=target_tag,
+        )
         if _select_printer_in_win_dialog(dlg_hwnd, target_pdf_printer):
-            worker._rpa_log(f"Windows 打印对话框已自动将打印机切换为「{target_pdf_printer}」")
-            img, (wl, wt, _, _) = wa.capture_window_pil(dlg_hwnd)
+            selected = _get_selected_printer_in_win_dialog(dlg_hwnd)
+            img, rect = wa.capture_window_pil(dlg_hwnd)
             items = ocr.ocr_image(img)
             full = "".join(x["text"].replace(" ", "") for x in items)
 
-    if "PDF" not in full and "pdf" not in full:
+    if not _is_pdf_selected(selected, full):
+        wa.focus_window(dlg_hwnd)
+        wa.send_keys("{ESC}")
         worker._rpa_log(
-            "Windows 打印对话框的打印机不是 PDF，已放弃以避免误打纸；"
-            f"请确认本机已安装「{target_pdf_printer}」或检查默认打印机设置",
+            f"Windows 打印对话框无法切回「{target_pdf_printer}」（当前={selected or '未知'}），已取消以免误打纸",
+            target=target_tag,
             level="ERROR",
         )
-        raise RuntimeError("Windows 打印对话框未选中 PDF 打印机")
+        raise RuntimeError(
+            f"Windows 打印对话框未选中 {target_pdf_printer}（当前={selected or '实体打印机'}），已取消以免误打纸；"
+            "请确认本机已安装 Microsoft Print to PDF"
+        )
+    return selected or target_pdf_printer, items, rect
+
+
+def _handle_windows_print_dialog(dlg_hwnd: int) -> bool:
+    """处理 Windows 系统打印对话框：确保选中 PDF 打印机（支持自动切下拉框），然后点「确定」。"""
+    chosen, items, (wl, wt, _, _) = _ensure_win_print_dialog_pdf(dlg_hwnd)
 
     # 点「确定」
     hit = ocr.find_text_item(items, "确定", exact=False)
@@ -480,11 +588,11 @@ def _handle_windows_print_dialog(dlg_hwnd: int) -> bool:
         wa.focus_window(dlg_hwnd)
         wa.click(wl + hit["cx"], wt + hit["cy"])
         time.sleep(0.5)
-        worker._rpa_log(f"Windows 打印对话框已确认（打印机={target_pdf_printer}）")
+        worker._rpa_log(f"Windows 打印对话框已确认（打印机={chosen}）")
         return True
     wa.focus_window(dlg_hwnd)
     wa.send_keys("{ENTER}")
-    worker._rpa_log("Windows 打印对话框已回车确认")
+    worker._rpa_log(f"Windows 打印对话框已回车确认（打印机={chosen}）")
     return True
 
 
@@ -902,6 +1010,7 @@ def run_standalone_poll_pdf(run_lock_held: bool = False, start_signal: dict | No
         if not items:
             worker._RPA_STATUS["last_result"] = "当前无待审批领料单"
             return {"ok": True, "checked": 0, "approved_pdfs": 0}
+        _ensure_default_pdf_printer()
         if not poll_user or not poll_pwd:
             raise RuntimeError("请先在 PMCS 主平台配置公共轮询 SAP 账号与密码")
 
@@ -1095,19 +1204,11 @@ def run_standalone_poll_pdf(run_lock_held: bool = False, start_signal: dict | No
 
                             # 先判是否为 Windows 系统打印对话框
                             if w.hwnd not in handled_win_print and _is_windows_print_dialog_safe(w.hwnd):
-                                img_wp, _ = wa.capture_window_pil(w.hwnd)
-                                full_wp = "".join(x["text"].replace(" ", "") for x in ocr.ocr_image(img_wp))
-                                if "PDF" not in full_wp and "pdf" not in full_wp:
-                                    wa.focus_window(w.hwnd)
-                                    wa.send_keys("{ESC}")
-                                    raise RuntimeError(
-                                        "Windows 打印对话框未选中 Microsoft Print to PDF，已取消以免误打纸；"
-                                        "请先运行「03_内网机一键设默认打印机为PDF.bat」"
-                                    )
+                                chosen_pdf, _, _ = _ensure_win_print_dialog_pdf(w.hwnd, target_tag=pick_no)
                                 if not _click_btn(w.hwnd, "确定", "OK"):
                                     _press_enter(w.hwnd, wait=0.4)
                                 handled_win_print.add(w.hwnd)
-                                worker._rpa_log("已在 Windows 打印框点击「确定」（Microsoft Print to PDF）", target=pick_no)
+                                worker._rpa_log(f"已在 Windows 打印框点击「确定」（{chosen_pdf}）", target=pick_no)
                                 time.sleep(0.9)
                                 acted = True
                                 break
@@ -1249,6 +1350,8 @@ def _report_ondemand_status(sap_pick_no: str, status: str, message: str = "", er
 
 def _export_current_result_to_pdf(hwnd: int, pick_no: str) -> tuple[bool, Path]:
     """在「领料单查询」结果页执行全选 → 打印 → 统一弹窗状态机 → 校验 %PDF，返回 (ok, pdf_path)"""
+    # 导出前主动确保 Windows 默认打印机为 PDF 虚拟打印机（防止实体 HP 打纸后 Windows 自动漂移默认打印机）
+    _ensure_default_pdf_printer()
     # [0] 清理残留打印弹窗
     for _w in list(wa.windows()):
         t = (_w.title or "").strip()
@@ -1315,18 +1418,11 @@ def _export_current_result_to_pdf(hwnd: int, pick_no: str) -> tuple[bool, Path]:
                 continue
 
             if w.hwnd not in handled_win_print and _is_windows_print_dialog_safe(w.hwnd):
-                img_wp, _ = wa.capture_window_pil(w.hwnd)
-                full_wp = "".join(x["text"].replace(" ", "") for x in ocr.ocr_image(img_wp))
-                if "PDF" not in full_wp and "pdf" not in full_wp:
-                    wa.focus_window(w.hwnd)
-                    wa.send_keys("{ESC}")
-                    raise RuntimeError(
-                        "Windows 打印对话框未选中 Microsoft Print to PDF，已取消以免误打纸；"
-                        "请先运行「03_内网机一键设默认打印机为PDF.bat」"
-                    )
+                chosen_pdf, _, _ = _ensure_win_print_dialog_pdf(w.hwnd, target_tag=pick_no)
                 if not _click_btn(w.hwnd, "确定", "OK"):
                     _press_enter(w.hwnd, wait=0.35)
                 handled_win_print.add(w.hwnd)
+                worker._rpa_log(f"已在 Windows 打印框点击「确定」（{chosen_pdf}）", target=pick_no)
                 time.sleep(0.7)
                 acted = True
                 break
@@ -1823,6 +1919,8 @@ def _print_pdf_to_physical_printer(pdf_path: Path, printer_name: str, copies: in
         worker._rpa_log(f"WinRT+GDI 直打回退（{gdi_err}），尝试 CLI 打印兜底...", target=pdf_path.stem, level="WARN")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        # 实体打印结束后立即把系统默认打印机锚定回 PDF 虚拟打印机，彻底杜绝 Windows 自动把默认打印机切到 HP
+        _ensure_default_pdf_printer()
 
     # 兜底方案：注册表/多盘符探测 CLI 打印机
     kind, exe = _find_pdf_cli_printer_exe()
@@ -1845,6 +1943,7 @@ def _print_pdf_to_physical_printer(pdf_path: Path, printer_name: str, copies: in
         if n_copies > 1:
             time.sleep(1.0)
     worker._rpa_log(f"已通过 {kind}({Path(exe).name}) 投递 {n_copies} 份至打印机「{resolved_printer}」", target=pdf_path.stem)
+    _ensure_default_pdf_printer()
     return resolved_printer
 
 
