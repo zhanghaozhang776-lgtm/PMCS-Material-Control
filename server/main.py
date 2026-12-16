@@ -425,6 +425,26 @@ def allocate_project_stock(available_physical: float, reservations: list) -> tup
     return alloc, round(rem_phys, 4)
 
 
+def _active_permit_lock_sql(alias: str = "issue_permit") -> str:
+    """
+    平台侧仍在有效占锁的放行单过滤条件（防止与 sap_picking_records 重复扣减，也防止拒绝/删除/关闭单残留占锁）：
+    1. 仅统计 DRAFT / LOCKED / QUEUED / RUNNING；
+    2. 剔除 sap_approval_status 已标记为拒绝、已删除、已关闭的记录；
+    3. 一旦 sap_pick_no 已同步进 sap_picking_records，即由 SAP 侧 is_unposted_active
+       （已自动剔除已过账/已删除/已关闭/已拒绝）作为唯一占锁真相源，平台侧不再重复计入 locked_qty。
+    """
+    p = f"{alias}." if alias else ""
+    return (
+        f"{p}status IN ('DRAFT','LOCKED','QUEUED','RUNNING')"
+        f" AND COALESCE({p}sap_approval_status, '') NOT LIKE '%拒绝%'"
+        f" AND COALESCE({p}sap_approval_status, '') NOT IN ('已删除', '已关闭')"
+        f" AND NOT ("
+        f"COALESCE({p}sap_pick_no, '') != ''"
+        f" AND EXISTS (SELECT 1 FROM sap_picking_records pk_l WHERE pk_l.pick_no = {p}sap_pick_no)"
+        f")"
+    )
+
+
 def compute_material_quota(conn, sap_code: str, storage_loc: str, project_code: str = "") -> dict:
     mat = conn.execute("SELECT * FROM mdm_material_map WHERE sap_code = ?", (sap_code,)).fetchone()
     if not mat:
@@ -433,6 +453,7 @@ def compute_material_quota(conn, sap_code: str, storage_loc: str, project_code: 
         if mat:
             sap_code = mat["sap_code"]
 
+    active_lock_sql = _active_permit_lock_sql("issue_permit")
     if storage_loc and storage_loc != "ALL":
         s_row = conn.execute(
             "SELECT COALESCE(SUM(sap_qty),0) AS q, MAX(bin_loc) AS bin_loc, MAX(storage_desc) AS storage_desc, MAX(synced_at) AS synced_at FROM sap_stock_snapshot WHERE sap_code = ? AND storage_loc = ?",
@@ -443,7 +464,7 @@ def compute_material_quota(conn, sap_code: str, storage_loc: str, project_code: 
             (sap_code, storage_loc),
         ).fetchall()
         locked_row = conn.execute(
-            "SELECT COALESCE(SUM(req_qty),0) AS q FROM issue_permit WHERE sap_code = ? AND storage_loc = ? AND status IN ('DRAFT','LOCKED','QUEUED','RUNNING')",
+            f"SELECT COALESCE(SUM(req_qty),0) AS q FROM issue_permit WHERE sap_code = ? AND storage_loc = ? AND {active_lock_sql}",
             (sap_code, storage_loc),
         ).fetchone()
         unposted_rows = conn.execute(
@@ -460,7 +481,7 @@ def compute_material_quota(conn, sap_code: str, storage_loc: str, project_code: 
             (sap_code,),
         ).fetchall()
         locked_row = conn.execute(
-            "SELECT COALESCE(SUM(req_qty),0) AS q FROM issue_permit WHERE sap_code = ? AND status IN ('DRAFT','LOCKED','QUEUED','RUNNING')",
+            f"SELECT COALESCE(SUM(req_qty),0) AS q FROM issue_permit WHERE sap_code = ? AND {active_lock_sql}",
             (sap_code,),
         ).fetchone()
         unposted_rows = conn.execute(
@@ -1661,7 +1682,7 @@ def search_materials(
             LEFT JOIN (
                 SELECT sap_code, SUM(req_qty) AS locked_qty
                 FROM issue_permit
-                WHERE (? = 'ALL' OR storage_loc = ?) AND status IN ('DRAFT','LOCKED','QUEUED','RUNNING')
+                WHERE (? = 'ALL' OR storage_loc = ?) AND """ + _active_permit_lock_sql("issue_permit") + """
                 GROUP BY sap_code
             ) p_lk ON m.sap_code = p_lk.sap_code
             LEFT JOIN (
@@ -1901,7 +1922,7 @@ def suggest_materials(
                    COALESCE((SELECT SUM(open_qty) FROM sap_po_open po WHERE po.sap_code = m.sap_code), 0) AS open_po_qty,
                    COALESCE((SELECT SUM(remaining_qty) FROM project_reservation r WHERE r.sap_code = m.sap_code AND (? = 'ALL' OR r.storage_loc = ?) AND r.remaining_qty > 0), 0) AS total_reserved,
                    COALESCE((SELECT SUM(remaining_qty) FROM project_reservation r WHERE r.sap_code = m.sap_code AND (? = 'ALL' OR r.storage_loc = ?) AND UPPER(r.project_code) = UPPER(?) AND r.remaining_qty > 0), 0) AS own_reserved,
-                   COALESCE((SELECT SUM(req_qty) FROM issue_permit p WHERE p.sap_code = m.sap_code AND (? = 'ALL' OR p.storage_loc = ?) AND p.status IN ('DRAFT','LOCKED','QUEUED','RUNNING')), 0) AS locked_qty,
+                   COALESCE((SELECT SUM(req_qty) FROM issue_permit p WHERE p.sap_code = m.sap_code AND (? = 'ALL' OR p.storage_loc = ?) AND """ + _active_permit_lock_sql("p") + """), 0) AS locked_qty,
                    COALESCE((SELECT COUNT(*) FROM sap_picking_records pk WHERE pk.sap_code = m.sap_code AND (? = 'ALL' OR pk.storage_loc = ?) AND pk.is_unposted_active = 1), 0) AS unposted_cnt,
                    COALESCE((SELECT SUM(pick_qty) FROM sap_picking_records pk WHERE pk.sap_code = m.sap_code AND (? = 'ALL' OR pk.storage_loc = ?) AND pk.is_unposted_active = 1), 0) AS unposted_qty
             FROM mdm_material_map m
@@ -1942,7 +1963,7 @@ def suggest_materials(
                        COALESCE((SELECT SUM(open_qty) FROM sap_po_open po WHERE po.sap_code = s.sap_code), 0) AS open_po_qty,
                        COALESCE((SELECT SUM(remaining_qty) FROM project_reservation r WHERE r.sap_code = s.sap_code AND (? = 'ALL' OR r.storage_loc = ?) AND r.remaining_qty > 0), 0) AS total_reserved,
                        COALESCE((SELECT SUM(remaining_qty) FROM project_reservation r WHERE r.sap_code = s.sap_code AND (? = 'ALL' OR r.storage_loc = ?) AND UPPER(r.project_code) = UPPER(?) AND r.remaining_qty > 0), 0) AS own_reserved,
-                       COALESCE((SELECT SUM(req_qty) FROM issue_permit p WHERE p.sap_code = s.sap_code AND (? = 'ALL' OR p.storage_loc = ?) AND p.status IN ('DRAFT','LOCKED','QUEUED','RUNNING')), 0) AS locked_qty,
+                       COALESCE((SELECT SUM(req_qty) FROM issue_permit p WHERE p.sap_code = s.sap_code AND (? = 'ALL' OR p.storage_loc = ?) AND """ + _active_permit_lock_sql("p") + """), 0) AS locked_qty,
                        COALESCE((SELECT COUNT(*) FROM sap_picking_records pk WHERE pk.sap_code = s.sap_code AND (? = 'ALL' OR pk.storage_loc = ?) AND pk.is_unposted_active = 1), 0) AS unposted_cnt,
                        COALESCE((SELECT SUM(pick_qty) FROM sap_picking_records pk WHERE pk.sap_code = s.sap_code AND (? = 'ALL' OR pk.storage_loc = ?) AND pk.is_unposted_active = 1), 0) AS unposted_qty
                 FROM sap_stock_snapshot s
@@ -2050,7 +2071,7 @@ def list_reservations(project_code: str = "", storage_loc: str = "1001", q: str 
             locked_map: dict[tuple[str, str], float] = {
                 (x["sap_code"], x["storage_loc"]): float(x["q"] or 0)
                 for x in conn.execute(
-                    f"SELECT sap_code, storage_loc, COALESCE(SUM(req_qty),0) AS q FROM issue_permit WHERE status IN ('DRAFT','LOCKED','QUEUED','RUNNING'){loc_cond} GROUP BY sap_code, storage_loc",
+                    f"SELECT sap_code, storage_loc, COALESCE(SUM(req_qty),0) AS q FROM issue_permit WHERE {_active_permit_lock_sql('issue_permit')}{loc_cond} GROUP BY sap_code, storage_loc",
                     loc_args,
                 ).fetchall()
             }
@@ -2653,7 +2674,7 @@ def dispatch_batch_to_sap(batch_id: str, user: dict = Depends(require_module("pi
                     (sc, sl),
                 ).fetchone() or {"q": 0})["q"] or 0)
                 other_lq = float((conn.execute(
-                    "SELECT COALESCE(SUM(req_qty),0) AS q FROM issue_permit WHERE sap_code=? AND storage_loc=? AND status IN ('DRAFT','LOCKED','QUEUED','RUNNING') AND rpa_batch_id != ?",
+                    f"SELECT COALESCE(SUM(req_qty),0) AS q FROM issue_permit WHERE sap_code=? AND storage_loc=? AND {_active_permit_lock_sql('issue_permit')} AND rpa_batch_id != ?",
                     (sc, sl, batch_id),
                 ).fetchone() or {"q": 0})["q"] or 0)
                 avail_phys = max(0.0, round(sq - uq - other_lq, 4))

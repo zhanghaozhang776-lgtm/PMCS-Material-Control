@@ -25,6 +25,8 @@ logger = logging.getLogger("pmcs.approval_sync")
 # 批准：Excel 已确认审批通过，进入"等待助手拉取 PDF"
 STATUS_APPROVED_NEED_PDF = "待打印PDF"
 STATUS_REJECTED = "拒绝"
+STATUS_DELETED = "已删除"
+STATUS_CLOSED = "已关闭"
 STATUS_PREPARING = "准备中"
 # 该单还没出现在 Excel 快照里（刚建单，等下次同步）
 STATUS_WAITING_EXCEL = "等待Excel确认"
@@ -35,14 +37,16 @@ _SKIP_PERMIT_STATUS = ("CANCELLED", "EXPIRED", "SUCCESS")
 
 def _aggregate_by_pick_no(conn) -> dict[str, dict]:
     """
-    把同一领料单号的多行明细聚合成审批与过账摘要：
-    - status：任一行拒绝 → 拒绝；全部批准 → 待打印PDF；否则准备中。
+    把同一领料单号的多行明细聚合成审批、删除/关闭与过账摘要：
     - all_posted：所有未删除明细均已标 posted_flag='X' → True（SAP 已过账发料，可自动核销）。
+    - all_deleted：该领料单全部明细均已标 deleted_flag='X' → True（SAP 已删除，可自动释放锁单）。
+    - all_closed：未全量过账，且全部未删除明细均已标 closed_flag='X' → True（SAP 已关闭，可自动释放锁单）。
+    - status：任一有效行包含「拒绝」→ 拒绝；全部批准 → 待打印PDF；否则准备中。
     - material_doc：提取 SAP 过账物料凭证号（若无则回退单号）。
     """
     rows = conn.execute(
         """
-        SELECT pick_no, approval_status, posted_flag, deleted_flag, material_doc
+        SELECT pick_no, approval_status, posted_flag, deleted_flag, closed_flag, material_doc
         FROM sap_picking_records
         WHERE pick_no != ''
         """
@@ -56,10 +60,21 @@ def _aggregate_by_pick_no(conn) -> dict[str, dict]:
 
     result: dict[str, dict] = {}
     for pick_no, rlist in grouped.items():
-        active_rows = [r for r in rlist if (r.get("deleted_flag") or "").strip().upper() != "X"]
-        check_rows = active_rows or rlist
-        statuses = {(r.get("approval_status") or "").strip() for r in check_rows if (r.get("approval_status") or "").strip()}
-        if any(s == "拒绝" for s in statuses):
+        non_deleted = [r for r in rlist if (r.get("deleted_flag") or "").strip().upper() != "X"]
+        all_deleted = bool(rlist) and not non_deleted
+        all_posted = bool(non_deleted) and all(
+            (r.get("posted_flag") or "").strip().upper() == "X" for r in non_deleted
+        )
+        open_rows = [r for r in non_deleted if (r.get("closed_flag") or "").strip().upper() != "X"]
+        all_closed = bool(non_deleted) and not all_posted and not open_rows
+
+        check_rows = open_rows or non_deleted or rlist
+        statuses = {
+            (r.get("approval_status") or "").strip()
+            for r in check_rows
+            if (r.get("approval_status") or "").strip()
+        }
+        if any("拒绝" in s for s in statuses):
             agg_status = STATUS_REJECTED
         elif statuses and all(s == "批准" for s in statuses):
             agg_status = STATUS_APPROVED_NEED_PDF
@@ -68,11 +83,15 @@ def _aggregate_by_pick_no(conn) -> dict[str, dict]:
         else:
             agg_status = STATUS_PREPARING
 
-        all_posted = bool(active_rows) and all((r.get("posted_flag") or "").strip().upper() == "X" for r in active_rows)
-        mat_doc = next(((r.get("material_doc") or "").strip() for r in active_rows if (r.get("material_doc") or "").strip()), "")
+        mat_doc = next(
+            ((r.get("material_doc") or "").strip() for r in non_deleted if (r.get("material_doc") or "").strip()),
+            "",
+        )
         result[pick_no] = {
             "status": agg_status,
             "all_posted": all_posted,
+            "all_deleted": all_deleted,
+            "all_closed": all_closed,
             "material_doc": mat_doc or pick_no,
         }
     return result
@@ -80,10 +99,11 @@ def _aggregate_by_pick_no(conn) -> dict[str, dict]:
 
 def sync_approval_from_picking_records() -> dict:
     """
-    用 sap_picking_records 的最新审批与过账状态回写 issue_permit 与 sap_rpa_queue：
+    用 sap_picking_records 的最新审批、删除/关闭与过账状态回写 issue_permit 与 sap_rpa_queue：
     1. SAP 已过账（posted_flag='X'）→ 自动核销 issue_permit / issue_audit_trail / sap_rpa_queue 并核减项目预留；
-    2. OA 已拒绝（拒绝）→ 自动释放锁单（issue_permit 置 CANCELLED、留痕置 CANCELLED、队列置终态）；
-    3. 审批状态回写按 permit_no / sap_pick_no / batch_id 联动多行批次。
+    2. SAP 已删除/已关闭（deleted_flag='X' / closed_flag='X'）→ 自动释放锁单并终结队列；
+    3. OA 已拒绝（拒绝）→ 自动释放锁单（issue_permit 置 CANCELLED、留痕置 CANCELLED、队列置 CANCELLED）；
+    4. 审批状态回写按 permit_no / sap_pick_no / batch_id 联动多行批次。
     """
     ts = now_str()
     stats = {
@@ -91,6 +111,7 @@ def sync_approval_from_picking_records() -> dict:
         "updated": 0,
         "approved": 0,
         "rejected": 0,
+        "deleted_closed_released": 0,
         "preparing": 0,
         "posted_reconciled": 0,
         "not_found": 0,
@@ -227,9 +248,45 @@ def sync_approval_from_picking_records() -> dict:
                 })
                 continue
 
+            # [优先 2] SAP 领料单已删除（deleted_flag='X'）或已关闭（closed_flag='X'）→ 自动释放锁单并终结队列
+            if info.get("all_deleted") or info.get("all_closed"):
+                term_label = STATUS_DELETED if info.get("all_deleted") else STATUS_CLOSED
+                term_msg = f"SAP 领料单{term_label}，已自动释放锁单"
+                conn.execute(
+                    "UPDATE issue_permit SET status='CANCELLED', sap_approval_status=?, sap_error_msg=?, updated_at=? WHERE permit_no=?",
+                    (term_label, term_msg, ts, p["permit_no"]),
+                )
+                conn.execute(
+                    """
+                    UPDATE issue_audit_trail
+                    SET exec_status='CANCELLED'
+                    WHERE permit_no IN (?, ?) AND sap_code=? AND storage_loc=?
+                      AND exec_status NOT IN ('SUCCESS', 'CANCELLED')
+                    """,
+                    (p["permit_no"], batch_id or p["permit_no"], p["sap_code"], p["storage_loc"]),
+                )
+                conn.execute(
+                    """
+                    UPDATE sap_rpa_queue
+                    SET status='CANCELLED', approval_status=?, step_msg=?,
+                        error_msg='', finished_at=COALESCE(NULLIF(finished_at,''), ?), updated_at=?
+                    WHERE permit_no=? OR sap_pick_no=? OR (? != '' AND batch_id=?)
+                    """,
+                    (term_label, term_msg, ts, ts, p["permit_no"], pick_no, batch_id, batch_id),
+                )
+                stats["updated"] += 1
+                stats["deleted_closed_released"] += 1
+                stats["details"].append({
+                    "permit_no": p["permit_no"],
+                    "sap_pick_no": pick_no,
+                    "from": f"{p['status']}/{p['sap_approval_status']}",
+                    "to": f"CANCELLED/{term_label}",
+                })
+                continue
+
             new_status = info["status"]
 
-            # [优先 2] OA 审批已拒绝 → 自动释放锁单并终结队列，避免长期占锁停留在 QUEUED/WAIT_APPROVAL
+            # [优先 3] OA 审批已拒绝 → 自动释放锁单并终结队列，避免长期占锁停留在 QUEUED/WAIT_APPROVAL
             if new_status == STATUS_REJECTED:
                 conn.execute(
                     "UPDATE issue_permit SET status='CANCELLED', sap_approval_status=?, sap_error_msg=?, updated_at=? WHERE permit_no=?",
@@ -247,11 +304,11 @@ def sync_approval_from_picking_records() -> dict:
                 conn.execute(
                     """
                     UPDATE sap_rpa_queue
-                    SET status='FAILED', approval_status=?, step_msg='OA 审批已拒绝，已自动释放锁单',
-                        error_msg='SAP/OA 审批已拒绝', updated_at=?
+                    SET status='CANCELLED', approval_status=?, step_msg='OA 审批已拒绝，已自动释放锁单',
+                        error_msg='SAP/OA 审批已拒绝', finished_at=COALESCE(NULLIF(finished_at,''), ?), updated_at=?
                     WHERE permit_no=? OR sap_pick_no=? OR (? != '' AND batch_id=?)
                     """,
-                    (STATUS_REJECTED, ts, p["permit_no"], pick_no, batch_id, batch_id),
+                    (STATUS_REJECTED, ts, ts, p["permit_no"], pick_no, batch_id, batch_id),
                 )
                 stats["updated"] += 1
                 stats["rejected"] += 1
@@ -299,7 +356,12 @@ def sync_approval_from_picking_records() -> dict:
 
     if stats["updated"]:
         logger.info(
-            "审批与过账状态回写完成：更新 %s 条（过账核销 %s / 批准待打印 %s / 拒绝释锁 %s / 准备中 %s）",
-            stats["updated"], stats["posted_reconciled"], stats["approved"], stats["rejected"], stats["preparing"],
+            "审批与过账状态回写完成：更新 %s 条（过账核销 %s / 删除关闭释锁 %s / 拒绝释锁 %s / 批准待打印 %s / 准备中 %s）",
+            stats["updated"],
+            stats["posted_reconciled"],
+            stats["deleted_closed_released"],
+            stats["rejected"],
+            stats["approved"],
+            stats["preparing"],
         )
     return stats
