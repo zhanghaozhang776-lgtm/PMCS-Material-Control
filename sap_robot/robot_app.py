@@ -1734,11 +1734,11 @@ def run_standalone_paper_print(run_lock_held: bool = False):
     """
     if not run_lock_held and not _RUN_LOCK.acquire(blocking=False):
         return {"ok": False, "message": "助手正在执行其他任务，请稍候"}
-    worker.clear_stop_rpa()
     hud_win = None
     minimized_wins = []
     unfinished_picks: set[str] = set()
     try:
+        worker._STOP_EVENT.clear()
         cfg = load_robot_cfg()
         paper_printer = (cfg.get("paper_printer") or "HP LaserJet Pro M404-M405 [E2439B]").strip()
         data = _pmcs_req("GET", "/api/robot-sync/pending-paper-print")
@@ -1753,7 +1753,12 @@ def run_standalone_paper_print(run_lock_held: bool = False):
             "current_step": "准备实体打印机出纸",
             "step_index": 0,
             "step_total": len(items),
+            "last_run_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         })
+        worker._rpa_log(
+            f"收到纸质打印任务（共 {len(items)} 份，打印机={paper_printer}）：{', '.join(sorted(unfinished_picks)[:5])}",
+            target="PAPER_PRINT",
+        )
 
         # 拆分为「已有缓存直接 3 秒出纸」与「缺缓存需先 SAP 导出再出纸」
         cached_jobs = [r for r in items if not r.get("need_fetch_pdf")]
@@ -1787,6 +1792,7 @@ def run_standalone_paper_print(run_lock_held: bool = False):
             poll_p = data.get("poll_password") or ""
             tcode = (data.get("tcode") or cfg.get("tcode") or "ZMMD001").strip()
             sap_sys = (cfg.get("sap_system") or "").strip() or worker.default_sap_system()
+            eff_cfg = {"rpa_tcode": tcode, "rpa_sap_system": sap_sys}
             if not poll_u or not poll_p:
                 for row in fetch_jobs:
                     pno = str(row["sap_pick_no"]).strip().upper()
@@ -1794,8 +1800,12 @@ def run_standalone_paper_print(run_lock_held: bool = False):
                     unfinished_picks.discard(pno)
             else:
                 worker.set_guided_teach_override(bool(cfg.get("guided_teach", True)))
-                hud_win = hud.start_hud(total_steps=len(fetch_jobs))
-                minimized_wins = wa.minimize_non_sap_windows()
+                worker._set_hud("run", "导出并打印纸质领料单", f"正在从 SAP 导出 {len(fetch_jobs)} 份领料单并打印...")
+                hud_win = hud.FloatingHUD(
+                    lambda: (worker._HUD_STATE["kind"], worker._HUD_STATE["title"], worker._HUD_STATE["detail"]),
+                    on_stop=_trigger_emergency_stop,
+                ).start()
+                minimized_wins = wa.minimize_helper_windows()
                 for idx_f, row in enumerate(fetch_jobs, 1):
                     if worker._STOP_EVENT.is_set():
                         break
@@ -1804,11 +1814,32 @@ def run_standalone_paper_print(run_lock_held: bool = False):
                     copies = int(row.get("copies") or 1)
                     _report_paper_print_status(pick_no, "RUNNING", paper_printer, "暂无 PDF 缓存，正在调起 SAP 导出并准备打印...")
                     try:
-                        worker._force_close_sap()
-                        time.sleep(1.5)
-                        hwnd = worker._sap_login(poll_u, poll_p, sap_sys)
-                        worker._enter_zmmd001_query_page(hwnd, tcode)
-                        _query_pick_no_in_zmmd001(hwnd, pick_no, plant)
+                        hwnd = worker.open_query_screen_fresh(poll_u, poll_p, eff_cfg, target_tag=pick_no)
+                        worker._require_sap_responsive(hwnd, f"纸质打印查询({pick_no})前检查", target_tag=pick_no, timeout=20.0)
+                        ok_pick = worker._fill_field_by_label(
+                            hwnd, "领料单号", pick_no, step_key="inp_q_pick_no",
+                            offsets=(250, 200, 280, 160, 110), max_y_ratio=0.95,
+                        )
+                        if not ok_pick:
+                            raise RuntimeError("领料单号未能填入 SAP 查询条件")
+                        try:
+                            worker._click_ocr_text(hwnd, "创建日期", exact=False, offset_x=250, timeout=6,
+                                                   max_y_ratio=0.95, step_key="inp_q_date_from", avoid_superstring=True)
+                            wa.clear_field()
+                            wa.send_keys("{TAB}")
+                            time.sleep(0.1)
+                            wa.clear_field()
+                            wa.send_keys("{DELETE}")
+                        except Exception:
+                            pass
+                        try:
+                            worker._fill_field_by_label(
+                                hwnd, "工厂", plant, step_key="inp_q_plant",
+                                offsets=(250, 200, 280, 160, 110), max_y_ratio=0.95,
+                            )
+                        except Exception:
+                            pass
+                        worker.execute_query_and_wait(hwnd, pick_no, target_tag=pick_no, timeout=75.0)
                         pdf_ok, pdf_file = _export_current_result_to_pdf(hwnd, pick_no)
                         if not pdf_ok or not pdf_file:
                             raise RuntimeError(f"SAP 导出 {pick_no}.pdf 失败")
