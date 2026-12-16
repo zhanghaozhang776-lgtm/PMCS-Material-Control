@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -8,6 +9,8 @@ from pathlib import Path
 import pandas as pd
 
 from ..database import BASE_DIR, DB_PATH, WRITE_LOCK, db_read
+
+logger = logging.getLogger("pmcs.backup")
 
 CONFIG_PATH = BASE_DIR / "config" / "app_config.json"
 SECRET_KEY_PATH = BASE_DIR / "config" / "secret.key"
@@ -43,14 +46,22 @@ def perform_hot_backup(reason: str = "manual") -> dict:
     folder.mkdir(parents=True, exist_ok=True)
     dst_db = folder / "pmcs.db"
 
+    quick_check = "unknown"
     with WRITE_LOCK:
         src = sqlite3.connect(str(DB_PATH), timeout=30.0)
         dst = sqlite3.connect(str(dst_db))
         try:
             src.backup(dst)
+            qc_row = dst.execute("PRAGMA quick_check").fetchone()
+            quick_check = str(qc_row[0]) if qc_row else "unknown"
         finally:
             dst.close()
             src.close()
+
+    if quick_check.lower() != "ok":
+        logger.error("热备份完整性校验失败(%s): quick_check=%s", folder.name, quick_check)
+        shutil.rmtree(folder, ignore_errors=True)
+        raise RuntimeError(f"热备份数据库完整性校验失败: {quick_check}")
 
     # Copy config files including secret.key so disaster recovery can decrypt SAP credentials
     if CONFIG_PATH.exists():
@@ -59,14 +70,33 @@ def perform_hot_backup(reason: str = "manual") -> dict:
         shutil.copy2(SECRET_KEY_PATH, folder / "secret.key")
 
     secondary_synced = False
+    secondary_error = ""
     sec_dir = (cfg.get("secondary_backup_dir") or "").strip()
     if sec_dir:
         try:
             sec_path = Path(sec_dir) / folder.name
             shutil.copytree(folder, sec_path, dirs_exist_ok=True)
             secondary_synced = True
-        except Exception:
+        except Exception as e:
             secondary_synced = False
+            secondary_error = str(e)
+            logger.error("异地/双份备份同步失败 target=%s: %s", sec_dir, e)
+
+    size_kb = round(dst_db.stat().st_size / 1024, 1) if dst_db.exists() else 0
+    created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    meta = {
+        "name": folder.name,
+        "reason": reason,
+        "size_kb": size_kb,
+        "quick_check": quick_check,
+        "secondary_synced": secondary_synced,
+        "secondary_error": secondary_error,
+        "created_at": created_at,
+    }
+    try:
+        (folder / "backup_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as e:
+        logger.warning("写入备份元数据失败(%s): %s", folder.name, e)
 
     # Rolling cleanup
     keep_days = int(cfg.get("backup_keep_days", 30))
@@ -80,13 +110,18 @@ def perform_hot_backup(reason: str = "manual") -> dict:
             except Exception:
                 pass
 
-    size_kb = round(dst_db.stat().st_size / 1024, 1) if dst_db.exists() else 0
+    logger.info(
+        "热备份完成 name=%s reason=%s size=%.1fKB quick_check=%s secondary=%s",
+        folder.name, reason, size_kb, quick_check, secondary_synced,
+    )
     return {
         "name": folder.name,
         "path": str(folder),
         "size_kb": size_kb,
+        "quick_check": quick_check,
         "secondary_synced": secondary_synced,
-        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "secondary_error": secondary_error,
+        "created_at": created_at,
     }
 
 
@@ -100,9 +135,18 @@ def list_backups() -> list[dict]:
         if item.is_dir() and item.name.startswith("backup_"):
             db_f = item / "pmcs.db"
             size_kb = round(db_f.stat().st_size / 1024, 1) if db_f.exists() else 0
+            meta = {}
+            meta_f = item / "backup_meta.json"
+            if meta_f.exists():
+                try:
+                    meta = json.loads(meta_f.read_text(encoding="utf-8"))
+                except Exception:
+                    meta = {}
             out.append({
                 "name": item.name,
                 "size_kb": size_kb,
+                "quick_check": meta.get("quick_check", ""),
+                "secondary_synced": bool(meta.get("secondary_synced", False)),
                 "created_at": datetime.fromtimestamp(item.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
             })
     return out[:50]

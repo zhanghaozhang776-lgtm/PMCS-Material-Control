@@ -112,6 +112,7 @@ def sync_approval_from_picking_records() -> dict:
         "approved": 0,
         "rejected": 0,
         "deleted_closed_released": 0,
+        "failed_healed": 0,
         "preparing": 0,
         "posted_reconciled": 0,
         "not_found": 0,
@@ -320,6 +321,46 @@ def sync_approval_from_picking_records() -> dict:
                 })
                 continue
 
+            # [优先 4] 半成功自动纠偏：此前因超时/异常被标为 FAILED，但 SAP 快照已证实该领料单真实存在且处于有效审批中
+            if (p.get("status") or "") == "FAILED":
+                healed_app = "批准" if (p["sap_pdf_path"] or "").strip() else new_status
+                healed_msg = "SAP 快照已核实领料单存在，自动恢复审批跟踪"
+                conn.execute(
+                    "UPDATE issue_permit SET status='QUEUED', sap_approval_status=?, sap_error_msg='', updated_at=? WHERE permit_no=?",
+                    (healed_app, ts, p["permit_no"]),
+                )
+                conn.execute(
+                    """
+                    UPDATE issue_audit_trail
+                    SET exec_status='QUEUED'
+                    WHERE permit_no IN (?, ?) AND sap_code=? AND storage_loc=?
+                      AND exec_status = 'FAILED'
+                    """,
+                    (p["permit_no"], batch_id or p["permit_no"], p["sap_code"], p["storage_loc"]),
+                )
+                conn.execute(
+                    """
+                    UPDATE sap_rpa_queue
+                    SET status='WAIT_APPROVAL', approval_status=?, step_msg=?, error_msg='', updated_at=?
+                    WHERE (permit_no=? OR sap_pick_no=? OR (? != '' AND batch_id=?))
+                      AND status = 'FAILED'
+                    """,
+                    (healed_app, healed_msg, ts, p["permit_no"], pick_no, batch_id, batch_id),
+                )
+                stats["updated"] += 1
+                stats["failed_healed"] += 1
+                if healed_app == STATUS_APPROVED_NEED_PDF:
+                    stats["approved"] += 1
+                elif healed_app == STATUS_PREPARING:
+                    stats["preparing"] += 1
+                stats["details"].append({
+                    "permit_no": p["permit_no"],
+                    "sap_pick_no": pick_no,
+                    "from": f"FAILED/{p['sap_approval_status']}",
+                    "to": f"QUEUED/{healed_app}",
+                })
+                continue
+
             # 已有 PDF 且尚未过账：审批状态保留「批准」，不覆盖回「待打印PDF」
             if (p["sap_pdf_path"] or "").strip():
                 stats["skipped"] += 1
@@ -356,11 +397,12 @@ def sync_approval_from_picking_records() -> dict:
 
     if stats["updated"]:
         logger.info(
-            "审批与过账状态回写完成：更新 %s 条（过账核销 %s / 删除关闭释锁 %s / 拒绝释锁 %s / 批准待打印 %s / 准备中 %s）",
+            "审批与过账状态回写完成：更新 %s 条（过账核销 %s / 删除关闭释锁 %s / 拒绝释锁 %s / 半成功纠偏 %s / 批准待打印 %s / 准备中 %s）",
             stats["updated"],
             stats["posted_reconciled"],
             stats["deleted_closed_released"],
             stats["rejected"],
+            stats["failed_healed"],
             stats["approved"],
             stats["preparing"],
         )

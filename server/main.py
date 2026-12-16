@@ -1,6 +1,8 @@
 import hmac
 import io
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 import re
@@ -12,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 import pandas as pd
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -101,6 +103,66 @@ _BG_BOOT_HM = datetime.now().strftime("%H:%M")
 _BG_BOOT_DAY = datetime.now().strftime("%Y%m%d")
 # 提交领料申请后置位，让后台线程立刻推一轮 SAP 自动执行，而不是等下一轮 30 秒扫描
 _RPA_KICK = threading.Event()
+
+
+def _setup_server_logging() -> logging.Logger:
+    """配置 PMCS 主服务持久化滚动日志（data/logs/pmcs_server.log，10MB × 5 份，UTF-8）"""
+    lg = logging.getLogger("pmcs")
+    lg.setLevel(logging.INFO)
+    log_dir = BASE_DIR / "data" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / "pmcs_server.log"
+    if not any(isinstance(h, RotatingFileHandler) for h in lg.handlers):
+        fh = RotatingFileHandler(
+            str(log_file), maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
+        )
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        lg.addHandler(fh)
+    return logging.getLogger("pmcs.server")
+
+
+logger = _setup_server_logging()
+
+# 登录防爆破限频：单 (IP, 登录名) 5 分钟内连续失败 5 次则冷却 5 分钟
+_LOGIN_FAIL_LOCK = threading.Lock()
+_LOGIN_FAIL_WINDOW_SEC = 300
+_LOGIN_FAIL_MAX = 5
+_LOGIN_FAIL_HISTORY: dict[str, list[float]] = {}
+
+
+def _check_login_rate_limit(key: str) -> None:
+    now_t = time.monotonic()
+    with _LOGIN_FAIL_LOCK:
+        stamps = [t for t in _LOGIN_FAIL_HISTORY.get(key, []) if now_t - t < _LOGIN_FAIL_WINDOW_SEC]
+        if stamps:
+            _LOGIN_FAIL_HISTORY[key] = stamps
+        else:
+            _LOGIN_FAIL_HISTORY.pop(key, None)
+        if len(stamps) >= _LOGIN_FAIL_MAX:
+            wait_sec = max(1, int(_LOGIN_FAIL_WINDOW_SEC - (now_t - stamps[0])))
+            logger.warning("登录限频触发 key=%s wait=%ss", key, wait_sec)
+            raise HTTPException(
+                status_code=429,
+                detail=f"登录失败次数过多，请 {wait_sec} 秒后再试",
+            )
+
+
+def _record_login_failure(key: str) -> None:
+    now_t = time.monotonic()
+    with _LOGIN_FAIL_LOCK:
+        stamps = [t for t in _LOGIN_FAIL_HISTORY.get(key, []) if now_t - t < _LOGIN_FAIL_WINDOW_SEC]
+        stamps.append(now_t)
+        _LOGIN_FAIL_HISTORY[key] = stamps
+        if len(_LOGIN_FAIL_HISTORY) > 2000:
+            cutoff = now_t - _LOGIN_FAIL_WINDOW_SEC
+            for k in list(_LOGIN_FAIL_HISTORY.keys()):
+                if not _LOGIN_FAIL_HISTORY[k] or _LOGIN_FAIL_HISTORY[k][-1] < cutoff:
+                    _LOGIN_FAIL_HISTORY.pop(k, None)
+
+
+def _clear_login_failures(key: str) -> None:
+    with _LOGIN_FAIL_LOCK:
+        _LOGIN_FAIL_HISTORY.pop(key, None)
 
 
 def kick_rpa_after_submit(reason: str = "") -> bool:
@@ -200,12 +262,26 @@ def _background_loop():
             if now.hour in cfg.get("auto_backup_hours", [12, 18]) and _LAST_BACKUP_HOUR_KEY != hour_key:
                 perform_hot_backup("scheduled")
                 _LAST_BACKUP_HOUR_KEY = hour_key
-            # Auto-expire old LOCKED / DRAFT permits
+            # Auto-expire old LOCKED / DRAFT permits (同步回写留痕表 exec_status='EXPIRED')
             with db_write() as conn:
-                conn.execute(
-                    "UPDATE issue_permit SET status='EXPIRED', updated_at=? WHERE status IN ('LOCKED', 'DRAFT') AND expire_at != '' AND expire_at < ?",
-                    (now_str(), now_str()),
-                )
+                exp_ts = now_str()
+                exp_rows = conn.execute(
+                    "SELECT permit_no, rpa_batch_id FROM issue_permit WHERE status IN ('LOCKED', 'DRAFT') AND expire_at != '' AND expire_at < ?",
+                    (exp_ts,),
+                ).fetchall()
+                if exp_rows:
+                    conn.execute(
+                        "UPDATE issue_permit SET status='EXPIRED', updated_at=? WHERE status IN ('LOCKED', 'DRAFT') AND expire_at != '' AND expire_at < ?",
+                        (exp_ts, exp_ts),
+                    )
+                    for er in exp_rows:
+                        pno_e = er["permit_no"]
+                        bid_e = (er["rpa_batch_id"] or "").strip() or pno_e
+                        conn.execute(
+                            "UPDATE issue_audit_trail SET exec_status='EXPIRED' WHERE permit_no IN (?, ?) AND exec_status IN ('LOCKED', 'DRAFT')",
+                            (pno_e, bid_e),
+                        )
+                    logger.info("自动过期释放超时草稿/锁单 %d 条", len(exp_rows))
             # Automated SAP RPA (Windows only, when rpa_enabled=True)
             if os.name == "nt" and bool(cfg.get("rpa_enabled", False)):
                 kicked = _RPA_KICK.is_set()
@@ -230,9 +306,7 @@ def _background_loop():
             elif _RPA_KICK.is_set():
                 _RPA_KICK.clear()
         except Exception as _bg_err:
-            import traceback as _tb
-            print(f"[PMCS-BG] 后台调度异常: {_bg_err}")
-            _tb.print_exc()
+            logger.exception("[PMCS-BG] 后台调度异常: %s", _bg_err)
         # 提交后唤醒时缩短空转间隔，让 SAP 自动化尽快开始
         for _ in range(30):
             if _RPA_KICK.is_set():
@@ -337,12 +411,10 @@ def on_startup():
 
 
 # ==================== Auth Helpers ====================
-def get_current_user(authorization: Optional[str] = Header(default=None), token: Optional[str] = Query(default=None)) -> dict:
+def get_current_user(authorization: Optional[str] = Header(default=None)) -> dict:
     raw = ""
     if authorization and authorization.lower().startswith("bearer "):
         raw = authorization[7:].strip()
-    elif token:
-        raw = token.strip()
     payload = verify_session_token(raw)
     if not payload:
         raise HTTPException(status_code=401, detail="请先登录")
@@ -552,8 +624,11 @@ class LoginReq(BaseModel):
 
 
 @app.post("/api/auth/login")
-def login(req: LoginReq):
+def login(req: LoginReq, request: Request):
     ident = (req.username or "").strip()
+    client_ip = (request.client.host if request.client else "") or "unknown"
+    rate_key = f"{client_ip}:{ident.lower()}"
+    _check_login_rate_limit(rate_key)
     with db_read() as conn:
         u = None
         if ident:
@@ -570,9 +645,12 @@ def login(req: LoginReq):
                 elif len(hr_rows) > 1:
                     raise HTTPException(status_code=400, detail="该 HR 人员 ID 对应多个账号，请联系管理员清理")
         if not u or not verify_login_password(req.password, u["password_hash"]):
+            _record_login_failure(rate_key)
+            logger.warning("登录认证失败 ip=%s ident=%s", client_ip, ident)
             raise HTTPException(status_code=401, detail="登录名或密码错误")
         if not u["is_active"]:
             raise HTTPException(status_code=403, detail="该账号已被停用")
+        _clear_login_failures(rate_key)
         token = create_session_token(u["id"], u["username"], u["role"], pwd_fp=password_fingerprint(u["password_hash"] or ""))
         return {
             "token": token,
@@ -724,7 +802,7 @@ def create_user(req: UserCreateReq, admin: dict = Depends(require_admin)):
                     detail=f"HR 人员 ID {hr_id} 已绑定到账号 {dup_hr['username']}，请勿重复创建",
                 )
         try:
-            conn.execute(
+            cur_ins = conn.execute(
                 """
                 INSERT INTO sys_user (
                     username, password_hash, real_name, dept, role, sap_username, sap_password_enc, sap_client,
@@ -739,6 +817,10 @@ def create_user(req: UserCreateReq, admin: dict = Depends(require_admin)):
                     req.org_unit_code.strip(), req.org_unit_name.strip(), req.company_code.strip() or "3300",
                     ts, ts,
                 ),
+            )
+            _record_admin_audit(
+                conn, admin, "USER_CREATE", cur_ins.lastrowid, uname,
+                f"新建账号：{rname}（角色={req.role}，部门={req.dept.strip()}）",
             )
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"创建失败(可能登录名已存在): {e}")
@@ -1416,6 +1498,11 @@ def update_admin_role_permissions(req: UpdateRolePermsReq, admin: dict = Depends
     cleaned["ADMIN"] = list(ALL_MODULES)
     cfg["role_permissions"] = cleaned
     save_config(cfg)
+    with db_write() as conn:
+        _record_admin_audit(
+            conn, admin, "ROLE_PERM_UPDATE", "", ",".join(sorted(req.role_permissions.keys())),
+            f"更新角色模块权限：{sorted(req.role_permissions.keys())}",
+        )
     return {"ok": True, "role_permissions": cleaned}
 
 
@@ -2183,6 +2270,10 @@ def upsert_reservation(req: ReservationUpsertReq, admin: dict = Depends(require_
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (proj, sap_code, req.storage_loc, act, before_q, new_rem, req.reason or req.remark, admin["real_name"], ts),
+        )
+        _record_admin_audit(
+            conn, admin, "RESERVATION_UPSERT", f"{proj}:{sap_code}:{req.storage_loc}", sap_code,
+            f"{act}：{before_q} → {new_rem}（目标={req.target_qty}，原因={req.reason or req.remark}）",
         )
     return {"ok": True, "sap_code": sap_code, "remaining_qty": new_rem}
 
@@ -3975,11 +4066,12 @@ def robot_sync_pending_poll(_ok: bool = Depends(_verify_robot_key)):
             SELECT DISTINCT sap_pick_no, plant
             FROM issue_permit
             WHERE sap_pick_no != '' AND (sap_pdf_path IS NULL OR sap_pdf_path = '')
-              AND sap_approval_status NOT IN ('拒绝')
+              AND status NOT IN ('CANCELLED', 'EXPIRED', 'SUCCESS')
+              AND sap_approval_status NOT IN ('拒绝', '已删除', '已关闭')
             ORDER BY updated_at ASC
             """
         ).fetchall()]
-        # 本次只挑「Excel 快照已确认批准」的单去打印 PDF：
+        # 本次只挑「Excel 快照已确认批准」且未终态的单去打印 PDF：
         # 审批状态由每日 Excel 回写（approval_sync），助手进 SAP 只做打印，
         # 不再需要逐单查询状态，大幅减少登录与 OCR 操作。
         ready_map = {}
@@ -3987,6 +4079,7 @@ def robot_sync_pending_poll(_ok: bool = Depends(_verify_robot_key)):
             """
             SELECT DISTINCT sap_pick_no, sap_approval_status FROM issue_permit
             WHERE sap_pick_no != '' AND (sap_pdf_path IS NULL OR sap_pdf_path = '')
+              AND status NOT IN ('CANCELLED', 'EXPIRED', 'SUCCESS')
               AND sap_approval_status IN ('待打印PDF', '已批准·PDF待补', '批准')
             """
         ).fetchall():
@@ -4333,6 +4426,10 @@ def confirm_batch_permits_issued(
                     (p["project_code"], p["sap_code"], p["storage_loc"], "领料核减", float(resv["remaining_qty"]), new_rem, f"流程单整单核销:{batch_id}/{p['permit_no']}", user["real_name"], ts),
                 )
             updated += 1
+        _record_admin_audit(
+            conn, user, "PERMIT_BATCH_CONFIRM_ISSUED", batch_id, batch_id,
+            f"整单手动核销 {updated} 条明细（凭证号={doc_no or '默认'}）",
+        )
     return {"ok": True, "count": updated}
 
 
@@ -4384,6 +4481,11 @@ def cancel_batch_permits(
                 (ts, ts, p["permit_no"], batch_id),
             )
             cancelled += 1
+        if user["role"] in ("ENGINEER_ADMIN", "ADMIN"):
+            _record_admin_audit(
+                conn, user, "PERMIT_BATCH_CANCEL", batch_id, batch_id,
+                f"管理员整单取消流程单（共 {cancelled} 条明细）",
+            )
     return {"ok": True, "count": cancelled}
 
 
@@ -4454,6 +4556,10 @@ def confirm_permit_issued(permit_no: str, req: ConfirmIssuedReq, user: dict = De
                 "INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
                 (p["project_code"], p["sap_code"], p["storage_loc"], "领料核减", float(resv["remaining_qty"]), new_rem, f"放行单核销:{permit_no}", user["real_name"], ts),
             )
+        _record_admin_audit(
+            conn, user, "PERMIT_CONFIRM_ISSUED", permit_no, p["sap_code"],
+            f"单行手动核销（凭证号={doc_no}，数量={p['req_qty']}）",
+        )
     return {"ok": True}
 
 
@@ -4613,6 +4719,10 @@ def review_borrow(bid: int, req: BorrowReviewReq, admin: dict = Depends(require_
                 "UPDATE borrow_request SET status='REJECTED', approver_name=?, approve_note=?, updated_at=? WHERE id=?",
                 (admin["real_name"], req.approve_note, ts, bid),
             )
+            _record_admin_audit(
+                conn, admin, "BORROW_REJECT", bid, b["sap_code"],
+                f"驳回借调 {b['from_project']}→{b['to_project']} 数量={b['req_qty']}（{req.approve_note}）",
+            )
             return {"ok": True, "status": "REJECTED"}
 
         # APPROVE: 原子划转 —— 从 from_project 扣减预留及到货归属，并同步划拨写入 to_project（防第三项目抢占）
@@ -4673,6 +4783,10 @@ def review_borrow(bid: int, req: BorrowReviewReq, admin: dict = Depends(require_
         conn.execute(
             "UPDATE borrow_request SET status='APPROVED', approver_name=?, approve_note=?, replenish_po_no=COALESCE(NULLIF(?,''), replenish_po_no), updated_at=? WHERE id=?",
             (admin["real_name"], req.approve_note, req.replenish_po_no, ts, bid),
+        )
+        _record_admin_audit(
+            conn, admin, "BORROW_APPROVE", bid, b["sap_code"],
+            f"批准特批借调 {b['from_project']}→{b['to_project']} 数量={transfer}（{req.approve_note}）",
         )
     return {"ok": True, "status": "APPROVED"}
 
@@ -5281,7 +5395,13 @@ def export_missing_mdm_excel(user: dict = Depends(require_module("sync"))):
 
 @app.post("/api/backup/run")
 def run_backup(admin: dict = Depends(require_admin)):
-    return {"ok": True, "backup": perform_hot_backup("manual")}
+    res = perform_hot_backup("manual")
+    with db_write() as conn:
+        _record_admin_audit(
+            conn, admin, "BACKUP_MANUAL", res.get("name", ""), "",
+            f"手动热备份 size={res.get('size_kb')}KB quick_check={res.get('quick_check')} secondary={res.get('secondary_synced')}",
+        )
+    return {"ok": True, "backup": res}
 
 
 @app.get("/api/backup/list")
@@ -5469,6 +5589,16 @@ def update_app_config(req: UpdateConfigReq, admin: dict = Depends(require_admin)
         cfg["rpa_poll_sap_password_enc"] = encrypt_sap_password(req.rpa_poll_sap_password)
     cfg["has_rpa_poll_pwd"] = bool(cfg.get("rpa_poll_sap_password_enc"))
     save_config(cfg)
+    changed_keys = sorted(
+        k for k, v in req.model_dump(exclude_none=True).items()
+        if k != "rpa_poll_sap_password" or bool(v)
+    )
+    if changed_keys:
+        with db_write() as conn:
+            _record_admin_audit(
+                conn, admin, "CONFIG_UPDATE", "", ",".join(changed_keys),
+                f"更新系统配置项：{', '.join(changed_keys)}",
+            )
     dir_check = {}
     if req.material_summary_dir is not None:
         dir_check["material_summary_dir"] = _inspect_watch_dir(cfg.get("material_summary_dir", ""), "data/inbox/material_summary")

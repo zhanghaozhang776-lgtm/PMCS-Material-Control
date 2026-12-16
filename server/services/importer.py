@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import time
 from pathlib import Path
 import openpyxl
@@ -6,6 +7,35 @@ import pandas as pd
 
 from ..database import BASE_DIR, db_read, db_write, now_str
 from .backup_service import load_config, perform_hot_backup
+
+logger = logging.getLogger("pmcs.importer")
+
+
+def _check_import_circuit_breaker(
+    table_label: str,
+    prev_count: int,
+    new_count: int,
+    force: bool = False,
+    min_prev: int = 100,
+    max_drop_ratio: float = 0.80,
+) -> None:
+    """
+    空表/断崖跌落熔断保护：防止上游导出残缺/空表把全量库存、未过账卡单或在途 PO 瞬间清空。
+    当原表有效行数 >= min_prev 且新表为空或降幅超过 max_drop_ratio 时拦截（force=True 可人工强覆盖）。
+    """
+    if prev_count < min_prev:
+        return
+    drop_ratio = (prev_count - new_count) / float(prev_count) if prev_count > 0 else 0.0
+    if new_count == 0 or drop_ratio > max_drop_ratio:
+        msg = (
+            f"熔断拦截：{table_label} 原有 {prev_count} 条，本次仅解析到 {new_count} 条"
+            f"（降幅 {drop_ratio * 100:.1f}% > {int(max_drop_ratio * 100)}%），疑似导出空表或残缺文件！"
+        )
+        if force:
+            logger.warning("%s（已启用 force=True 强制覆盖）", msg)
+            return
+        logger.error(msg)
+        raise ValueError(msg + "已拒绝覆盖，请核实源文件后再导入（确需覆盖请手工强制导入）。")
 
 
 def clean_str(val) -> str:
@@ -213,7 +243,12 @@ def import_material_summary_workbook(path: Path, force: bool = False) -> dict:
 
         if agg is not None:
             old_rows = conn.execute("SELECT sap_code, storage_loc, sap_qty, synced_at FROM sap_stock_snapshot").fetchall()
-            old_map = {(x["sap_code"], x["storage_loc"]): (x["sap_qty"], x["synced_at"]) for x in old_rows}
+            old_map = {(x["sap_code"], x["storage_loc"]): (float(x["sap_qty"] or 0), x["synced_at"]) for x in old_rows}
+            prev_pos_cnt = sum(1 for v in old_map.values() if v[0] > 0)
+            new_pos_cnt = sum(1 for info in agg.values() if float(info["qty"] or 0) > 0)
+            _check_import_circuit_breaker(
+                "SAP库存快照(sap_stock_snapshot)", prev_pos_cnt, new_pos_cnt, force=force, min_prev=100, max_drop_ratio=0.80
+            )
 
             for (sap_code, loc), info in agg.items():
                 prev_qty = old_map.get((sap_code, loc), (info["qty"], None))[0]
@@ -257,11 +292,52 @@ def import_material_summary_workbook(path: Path, force: bool = False) -> dict:
                     """,
                     (sap_code, info["design_code"], loc, info["storage_desc"], info["bin_loc"], info["qty"], prev_qty, info["unit"], path.name, ts),
                 )
+
+            # 清零归零保护：上次有正库存、本次 SAP 导出中已消失的料号，必须显式归零，杜绝假库存残留
+            zeroed_rows = 0
+            for (sap_code, loc), (prev_qty, prev_sync) in old_map.items():
+                if (sap_code, loc) in agg or prev_qty <= 0:
+                    continue
+                if prev_sync:
+                    cur_issued = conn.execute(
+                        """
+                        SELECT COALESCE(SUM(req_qty), 0) AS q
+                        FROM issue_permit
+                        WHERE sap_code = ? AND storage_loc = ? AND status = 'SUCCESS' AND updated_at >= ?
+                        """,
+                        (sap_code, loc, prev_sync),
+                    ).fetchone()["q"]
+                    unexplained = round((prev_qty - cur_issued) - 0.0, 4)
+                    if unexplained > 0.0001:
+                        conn.execute(
+                            """
+                            INSERT INTO stock_variance_alert (
+                                sap_code, storage_loc, prev_qty, platform_issued_qty, curr_qty, unexplained_drop, alert_status, detected_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?)
+                            """,
+                            (sap_code, loc, prev_qty, cur_issued, 0.0, unexplained, ts),
+                        )
+                        alerts_added += 1
+                conn.execute(
+                    """
+                    UPDATE sap_stock_snapshot
+                    SET prev_sap_qty = sap_qty, sap_qty = 0, source_file = ?, synced_at = ?
+                    WHERE sap_code = ? AND storage_loc = ?
+                    """,
+                    (path.name, ts, sap_code, loc),
+                )
+                zeroed_rows += 1
+
             stats["inventory_rows"] = len(agg)
+            stats["inventory_zeroed"] = zeroed_rows
             stats["variance_alerts"] = alerts_added
             stats["sheets"].append("SAP Inventory")
 
         if pick_rows is not None:
+            prev_pick_cnt = int(conn.execute("SELECT COUNT(*) FROM sap_picking_records").fetchone()[0] or 0)
+            _check_import_circuit_breaker(
+                "SAP领料快照(sap_picking_records)", prev_pick_cnt, len(pick_rows), force=force, min_prev=100, max_drop_ratio=0.80
+            )
             conn.execute("DELETE FROM sap_picking_records")
             conn.executemany(
                 """
@@ -278,6 +354,7 @@ def import_material_summary_workbook(path: Path, force: bool = False) -> dict:
             stats["unposted_active"] = unposted_cnt
             stats["sheets"].append("SAP Picking")
 
+        zero_note = f" (清零:{stats.get('inventory_zeroed', 0)})" if stats.get("inventory_zeroed") else ""
         conn.execute(
             """
             INSERT INTO file_ingest_log (file_type, file_name, file_md5, rows_ok, rows_warn, detail, ingested_at)
@@ -289,7 +366,7 @@ def import_material_summary_workbook(path: Path, force: bool = False) -> dict:
                 md5,
                 stats["material_rows"] + stats["inventory_rows"] + stats["picking_rows"],
                 stats["unposted_active"] + stats["missing_mdm"],
-                f"主数据:{stats['material_rows']} | 库存:{stats['inventory_rows']} | 领料:{stats['picking_rows']} (未过账预警:{stats['unposted_active']}) | 缺MDM:{stats['missing_mdm']}",
+                f"主数据:{stats['material_rows']} | 库存:{stats['inventory_rows']}{zero_note} | 领料:{stats['picking_rows']} (未过账预警:{stats['unposted_active']}) | 缺MDM:{stats['missing_mdm']}",
                 ts,
             ),
         )
@@ -379,6 +456,10 @@ def import_purchase_list_workbook(path: Path, force: bool = False) -> dict:
     auto_locked_cnt = 0
 
     with db_write() as conn:
+        prev_po_cnt = int(conn.execute("SELECT COUNT(*) FROM sap_po_open").fetchone()[0] or 0)
+        _check_import_circuit_breaker(
+            "采购在途清单(sap_po_open)", prev_po_cnt, len(po_rows), force=force, min_prev=50, max_drop_ratio=0.80
+        )
         # 按 (oa_no, sap_code, project_code) 细粒度快照上一期在途，避免同期新下单抵消总量差值导致漏锁
         prev_open_by_oa = {}
         for pr in conn.execute("SELECT COALESCE(oa_no,'') AS oa_no, sap_code, project_code, SUM(open_qty) AS q FROM sap_po_open WHERE project_code != '' GROUP BY COALESCE(oa_no,''), sap_code, project_code").fetchall():
@@ -539,13 +620,19 @@ def scan_source_dir(source_type: str, force: bool = False) -> list[dict]:
         watch_dir = resolve_watch_dir(cfg.get("inbox_dir", ""), "data/inbox")
 
     if not watch_dir.exists() or not watch_dir.is_dir():
-        return [{"source": source_type, "error": f"目录不存在或无法访问: {watch_dir}"}]
+        msg = f"目录不存在或无法访问: {watch_dir}"
+        logger.warning("[scan_source_dir:%s] %s", source_type, msg)
+        return [{"source": source_type, "error": msg}]
 
-    files = sorted(
-        [f for f in watch_dir.iterdir() if f.is_file() and f.suffix.lower() in (".xlsx", ".xls") and not f.name.startswith("~$")],
-        key=lambda f: f.stat().st_mtime,
-        reverse=True,
-    )
+    try:
+        files = sorted(
+            [f for f in watch_dir.iterdir() if f.is_file() and f.suffix.lower() in (".xlsx", ".xls") and not f.name.startswith("~$")],
+            key=lambda f: f.stat().st_mtime,
+            reverse=True,
+        )
+    except Exception as e:
+        logger.error("[scan_source_dir:%s] 读取目录异常(%s): %s", source_type, watch_dir, e)
+        return [{"source": source_type, "dir": str(watch_dir), "error": f"读取目录失败: {e}"}]
     if not files:
         return []
 
@@ -564,6 +651,7 @@ def scan_source_dir(source_type: str, force: bool = False) -> list[dict]:
             res["dir"] = str(watch_dir)
             results.append(res)
         except Exception as e:
+            logger.error("[scan_source_dir:%s] 导入失败 file=%s: %s", source_type, f.name, e)
             results.append({"source": source_type, "dir": str(watch_dir), "file": f.name, "error": str(e)})
     return results
 
