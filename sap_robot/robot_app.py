@@ -1638,28 +1638,166 @@ def _resolve_target_printer(want_name: str) -> str:
     raise RuntimeError(f"本机未找到实体打印机「{want}」（已安装：{', '.join(installed[:10])}）")
 
 
+def _render_pdf_pages_winrt(pdf_path: Path, out_dir: Path, dpi: int = 300) -> list[Path]:
+    """使用 Windows 10/11 系统内置 WinRT Windows.Data.Pdf 将 PDF 逐页渲染为高清晰 PNG（零第三方依赖）"""
+    ps_script = r'''
+param([string]$PdfPath, [string]$OutDir, [int]$Dpi)
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+$asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
+})[0]
+function Await-Op($op, $resultType) {
+    $t = $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))
+    $t.Wait()
+    return $t.Result
+}
+function Await-Act($act) {
+    $t = $asTaskAction.Invoke($null, @($act))
+    $t.Wait()
+}
+[void][Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+[void][Windows.Storage.StorageFolder, Windows.Storage, ContentType=WindowsRuntime]
+[void][Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType=WindowsRuntime]
+[void][Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType=WindowsRuntime]
+[void][Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType=WindowsRuntime]
+
+$sf = Await-Op ([Windows.Storage.StorageFile]::GetFileFromPathAsync($PdfPath)) ([Windows.Storage.StorageFile])
+$doc = Await-Op ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($sf)) ([Windows.Data.Pdf.PdfDocument])
+$folder = Await-Op ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync($OutDir)) ([Windows.Storage.StorageFolder])
+for ($i = 0; $i -lt $doc.PageCount; $i++) {
+    $page = $doc.GetPage($i)
+    $opt = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+    $opt.DestinationWidth = [uint32]([Math]::Round($page.Size.Width * $Dpi / 96.0))
+    $fname = ("page_{0:D3}.png" -f ($i + 1))
+    $outFile = Await-Op ($folder.CreateFileAsync($fname, [Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])
+    $stream = Await-Op ($outFile.OpenAsync([Windows.Storage.FileAccessMode]::ReadWrite)) ([Windows.Storage.Streams.IRandomAccessStream])
+    Await-Act ($page.RenderToStreamAsync($stream, $opt))
+    $stream.Dispose()
+    $page.Dispose()
+}
+Write-Output ("PAGES=" + $doc.PageCount)
+'''
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ps_file = out_dir / "_render_pdf.ps1"
+    ps_file.write_text(ps_script, encoding="utf-8")
+    r = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_file),
+         "-PdfPath", str(pdf_path.resolve()), "-OutDir", str(out_dir.resolve()), "-Dpi", str(int(dpi))],
+        capture_output=True, text=True, timeout=60,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"WinRT 渲染 PDF 失败: {(r.stderr or r.stdout or '').strip()[:300]}")
+    pages = sorted(out_dir.glob("page_*.png"))
+    if not pages:
+        raise RuntimeError("WinRT 渲染 PDF 未生成页面图像")
+    return pages
+
+
+def _print_png_pages_via_gdi(png_pages: list[Path], resolved_printer: str, doc_title: str, copies: int = 1) -> None:
+    """使用 pywin32 (win32ui) + Pillow 直接向目标实体打印机假脱机队列发送高清晰位图页面"""
+    import win32ui
+    from PIL import Image, ImageWin
+
+    hDC = win32ui.CreateDC()
+    hDC.CreatePrinterDC(resolved_printer)
+    try:
+        HORZRES = 8
+        VERTRES = 10
+        pw = int(hDC.GetDeviceCaps(HORZRES))
+        ph = int(hDC.GetDeviceCaps(VERTRES))
+        if pw <= 0 or ph <= 0:
+            raise RuntimeError(f"无法获取打印机「{resolved_printer}」可打印区域尺寸")
+        hDC.StartDoc(doc_title)
+        for _ in range(max(1, min(5, int(copies or 1)))):
+            for png_f in png_pages:
+                img = Image.open(png_f)
+                try:
+                    if img.mode != "RGB":
+                        img = img.convert("RGB")
+                    iw, ih = img.size
+                    if (iw > ih) != (pw > ph):
+                        img = img.rotate(90, expand=True)
+                        iw, ih = img.size
+                    scale = min(pw / float(iw), ph / float(ih))
+                    dw = max(1, int(round(iw * scale)))
+                    dh = max(1, int(round(ih * scale)))
+                    ox = max(0, (pw - dw) // 2)
+                    oy = max(0, (ph - dh) // 2)
+                    hDC.StartPage()
+                    dib = ImageWin.Dib(img)
+                    dib.draw(hDC.GetHandleOutput(), (ox, oy, ox + dw, oy + dh))
+                    hDC.EndPage()
+                finally:
+                    img.close()
+        hDC.EndDoc()
+    finally:
+        try:
+            hDC.DeleteDC()
+        except Exception:
+            pass
+
+
 def _find_pdf_cli_printer_exe() -> tuple[str, str]:
-    """探测本机可用的 PDF 静默命令行打印程序（优先 SumatraPDF，其次 Foxit PDF Editor/Reader，再次 Adobe Reader）"""
-    candidates = [
-        ("sumatra", r"C:\Program Files\SumatraPDF\SumatraPDF.exe"),
-        ("sumatra", r"C:\Program Files (x86)\SumatraPDF\SumatraPDF.exe"),
-        ("foxit", r"C:\Program Files (x86)\Foxit Software\Foxit PDF Editor\FoxitPDFEditor.exe"),
-        ("foxit", r"C:\Program Files\Foxit Software\Foxit PDF Editor\FoxitPDFEditor.exe"),
-        ("foxit", r"C:\Program Files (x86)\Foxit Software\Foxit PhantomPDF\FoxitPhantomPDF.exe"),
-        ("foxit", r"C:\Program Files\Foxit Software\Foxit PhantomPDF\FoxitPhantomPDF.exe"),
-        ("foxit", r"C:\Program Files (x86)\Foxit Software\Foxit PDF Reader\FoxitPDFReader.exe"),
-        ("foxit", r"C:\Program Files\Foxit Software\Foxit PDF Reader\FoxitPDFReader.exe"),
-        ("adobe", r"C:\Program Files\Adobe\Acrobat DC\Acrobat\Acrobat.exe"),
-        ("adobe", r"C:\Program Files (x86)\Adobe\Acrobat Reader DC\Reader\AcroRd32.exe"),
-    ]
-    for kind, exe in candidates:
-        if os.path.exists(exe):
-            return kind, exe
+    """兜底探测本机可用的 PDF 静默命令行打印程序（扫描注册表 + 常见多盘符路径）"""
+    if sys.platform == "win32":
+        try:
+            import winreg
+            app_names = [
+                ("sumatra", "SumatraPDF.exe"),
+                ("foxit", "FoxitPDFEditor.exe"),
+                ("foxit", "FoxitPhantomPDF.exe"),
+                ("foxit", "FoxitPDFReader.exe"),
+                ("adobe", "Acrobat.exe"),
+                ("adobe", "AcroRd32.exe"),
+            ]
+            for kind, exe_name in app_names:
+                for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                    for sub in (
+                        rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}",
+                        rf"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}",
+                    ):
+                        try:
+                            with winreg.OpenKey(root, sub) as k:
+                                val, _ = winreg.QueryValueEx(k, None)
+                                p = str(val or "").strip().strip('"')
+                                if p and os.path.exists(p):
+                                    return kind, p
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+    for drive in ("C:", "D:", "E:"):
+        for kind, rel in (
+            ("sumatra", r"\Program Files\SumatraPDF\SumatraPDF.exe"),
+            ("sumatra", r"\Program Files (x86)\SumatraPDF\SumatraPDF.exe"),
+            ("foxit", r"\Program Files (x86)\Foxit Software\Foxit PDF Editor\FoxitPDFEditor.exe"),
+            ("foxit", r"\Program Files\Foxit Software\Foxit PDF Editor\FoxitPDFEditor.exe"),
+            ("foxit", r"\Program Files (x86)\Foxit Software\Foxit PhantomPDF\FoxitPhantomPDF.exe"),
+            ("foxit", r"\Program Files\Foxit Software\Foxit PhantomPDF\FoxitPhantomPDF.exe"),
+            ("foxit", r"\Program Files (x86)\Foxit Software\Foxit PDF Reader\FoxitPDFReader.exe"),
+            ("foxit", r"\Program Files\Foxit Software\Foxit PDF Reader\FoxitPDFReader.exe"),
+            ("adobe", r"\Program Files\Adobe\Acrobat DC\Acrobat\Acrobat.exe"),
+            ("adobe", r"\Program Files (x86)\Adobe\Acrobat Reader DC\Reader\AcroRd32.exe"),
+        ):
+            p = drive + rel
+            if os.path.exists(p):
+                return kind, p
     return "", ""
 
 
 def _print_pdf_to_physical_printer(pdf_path: Path, printer_name: str, copies: int = 1) -> str:
-    """将已生成的 PDF 文件直接静默发送至指定 Windows 实体打印机（不改系统默认打印机，约 3 秒出纸）"""
+    """
+    将已生成的 PDF 文件直接发送至指定 Windows 实体打印机（不改系统默认打印机）：
+    - 主方案：Windows 内置 WinRT PDF 300-DPI 渲染 + pywin32 GDI 直连目标打印机假脱机（零第三方依赖、不弹窗、必出纸）；
+    - 兜底方案：注册表/多盘符探测 SumatraPDF / Foxit / Adobe 命令行静默打印。
+    """
+    import shutil
+    import tempfile
+
     if sys.platform != "win32":
         raise RuntimeError("仅 Windows 环境支持实体打印机打印")
     if not pdf_path.exists() or pdf_path.stat().st_size < 1024:
@@ -1668,33 +1806,45 @@ def _print_pdf_to_physical_printer(pdf_path: Path, printer_name: str, copies: in
     if "pdf" in resolved_printer.lower() or "xps" in resolved_printer.lower() or "onenote" in resolved_printer.lower():
         raise RuntimeError(f"实体纸质打印机不能配置为虚拟打印机「{resolved_printer}」，请选择真实物理打印机")
 
-    kind, exe = _find_pdf_cli_printer_exe()
     n_copies = max(1, min(5, int(copies or 1)))
+    # 主方案：WinRT 300-DPI 渲染 + Win32 GDI 直投打印机假脱机
+    gdi_err = ""
+    tmp_dir = Path(tempfile.mkdtemp(prefix="pmcs_print_"))
+    try:
+        pages = _render_pdf_pages_winrt(pdf_path, tmp_dir, dpi=300)
+        _print_png_pages_via_gdi(pages, resolved_printer, f"PMCS_{pdf_path.stem}", copies=n_copies)
+        worker._rpa_log(
+            f"已通过 WinRT+GDI 投递 {len(pages)} 页 × {n_copies} 份至打印机「{resolved_printer}」",
+            target=pdf_path.stem,
+        )
+        return resolved_printer
+    except Exception as e:
+        gdi_err = str(e)
+        worker._rpa_log(f"WinRT+GDI 直打回退（{gdi_err}），尝试 CLI 打印兜底...", target=pdf_path.stem, level="WARN")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    # 兜底方案：注册表/多盘符探测 CLI 打印机
+    kind, exe = _find_pdf_cli_printer_exe()
+    if not exe:
+        raise RuntimeError(f"实体打印失败（WinRT+GDI: {gdi_err}；且未探测到 Foxit/SumatraPDF/Adobe CLI）")
     for _ in range(n_copies):
-        if kind == "sumatra" and exe:
+        if kind == "sumatra":
             r = subprocess.run([exe, "-print-to", resolved_printer, "-silent", str(pdf_path)], capture_output=True, text=True, timeout=30)
             if r.returncode != 0:
                 raise RuntimeError(f"SumatraPDF 打印失败(code={r.returncode}): {r.stderr or r.stdout}")
-        elif kind in ("foxit", "adobe") and exe:
+        else:
             proc = subprocess.Popen([exe, "/t", str(pdf_path), resolved_printer])
             try:
                 proc.wait(timeout=20)
             except subprocess.TimeoutExpired:
-                # Foxit/Adobe /t 送完打印队列后进程可能驻留，宽限后温和结束避免阻塞下一单
                 try:
                     proc.terminate()
                 except Exception:
                     pass
-        else:
-            # 兜底：使用 Windows 原生 ShellExecuteW("printto") 直接投递至指定打印机
-            ret = ctypes.windll.shell32.ShellExecuteW(
-                None, "printto", str(pdf_path), f'"{resolved_printer}"', None, 0
-            )
-            if int(ret) <= 32:
-                raise RuntimeError(f"Windows ShellExecuteW(printto) 投递打印失败(code={ret})，请确认本机已安装 PDF 阅读器")
-            time.sleep(3.0)
         if n_copies > 1:
             time.sleep(1.0)
+    worker._rpa_log(f"已通过 {kind}({Path(exe).name}) 投递 {n_copies} 份至打印机「{resolved_printer}」", target=pdf_path.stem)
     return resolved_printer
 
 
