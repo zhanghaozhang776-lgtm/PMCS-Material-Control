@@ -1733,7 +1733,11 @@
           if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
           await loadData();
         } catch (e) {
-          toast(e.message, "error");
+          if (e.payload && e.payload.code === "MISSING_SAP_CRED") {
+            toast(e.message || "尚未绑定个人 SAP 凭证，请先点击左下角头像绑定 SAP 账号密码", "warn");
+          } else {
+            toast(e.message, "error");
+          }
         }
       }, "提交中…");
     }
@@ -2110,7 +2114,7 @@
         if (bPickBtn) {
           bPickBtn.onclick = async () => {
             try {
-              const det = await api(`/api/materials/detail?code=${encodeURIComponent(latest.sap_code)}&storage_loc=${encodeURIComponent(latest.storage_loc || "1001")}&project_code=${encodeURIComponent(latest.to_project || "")}`);
+              const det = await api(`/api/materials/${encodeURIComponent(latest.sap_code)}/detail?storage_loc=${encodeURIComponent(latest.storage_loc || "1001")}&project_code=${encodeURIComponent(latest.to_project || "")}`);
               await openPickingFlowModal(loadData, {
                 projectCode: latest.to_project,
                 storageLoc: latest.storage_loc || "1001",
@@ -3354,7 +3358,7 @@
             const openPickingForBorrow = async (row) => {
               try {
                 const det = await api(
-                  `/api/materials/detail?code=${encodeURIComponent(row.sap_code)}&storage_loc=${encodeURIComponent(row.storage_loc || "1001")}&project_code=${encodeURIComponent(row.to_project || "")}`
+                  `/api/materials/${encodeURIComponent(row.sap_code)}/detail?storage_loc=${encodeURIComponent(row.storage_loc || "1001")}&project_code=${encodeURIComponent(row.to_project || "")}`
                 );
                 closeDrawer();
                 await openPickingFlowModal(() => { if (PMCS.navigate) PMCS.navigate("picking"); }, {
