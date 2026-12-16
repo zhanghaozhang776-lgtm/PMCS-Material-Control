@@ -1920,6 +1920,7 @@
                 <td class="ops">
                   <div class="row-ops">
                     ${primaryBtn}
+                    ${sapNo && canExportRow ? `<button type="button" class="btn-icon-sm" data-sap-print-paper="${esc(sapNo)}" data-sap-plant="${esc(head.plant || state.sapDefaults?.default_plant || "3300")}" data-tip="打印纸质领料单 ${esc(sapNo)}（发送至实体打印机）">${ICONS.printer}</button>` : ""}
                     <button type="button" class="btn-icon-sm" data-pf-view="${esc(r.flow_no)}" data-tip="查看明细与执行详情">${ICONS.eye}</button>
                     <button type="button" class="btn-icon-sm" data-pf-more="${esc(r.flow_no)}" data-tip="更多操作">${ICONS.more}</button>
                   </div>

@@ -3252,6 +3252,9 @@ def view_permit_pdf(permit_no: str, user: dict = Depends(get_current_user)):
 # ==================== 按 SAP 领料单号一键导出/预览 PDF（支持全部历史领料单与卡单） ====================
 _PDF_FETCH_LOCK = threading.Lock()
 _PDF_FETCH_JOBS: dict[str, dict] = {}
+# 仅由用户手动点击「打印纸质单」触发的实体纸质打印任务队列（绝不自动触发）
+_PAPER_PRINT_LOCK = threading.Lock()
+_PAPER_PRINT_JOBS: dict[str, dict] = {}
 
 
 def _sanitize_pick_no(pick_no: str) -> str:
@@ -3557,6 +3560,98 @@ def get_sap_picking_pdf_status(pick_no: str, user: dict = Depends(get_current_us
         job = dict(_PDF_FETCH_JOBS.get(safe_no) or {})
     if not job:
         return {"ok": True, "status": "NONE", "pick_no": safe_no, "message": "尚未导出", "error": ""}
+    return {"ok": True, **job}
+
+
+class PrintPaperReq(BaseModel):
+    plant: str = "3300"
+    copies: int = 1
+
+
+@app.post("/api/sap-picking/print-paper/{pick_no}")
+def trigger_sap_picking_paper_print(
+    pick_no: str,
+    req: Optional[PrintPaperReq] = None,
+    user: dict = Depends(get_current_user),
+):
+    """手动触发将已批准领料单发送至远端 SAP 助手连接的实体打印机打印纸质单（方式 B：有缓存 PDF 3秒直打，无缓存先拉 PDF 再直打）"""
+    perms = get_role_permissions(user["role"])
+    if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") and not any(m in perms for m in ("sap-picking", "unposted", "picking")):
+        raise HTTPException(status_code=403, detail="当前角色无权触发领料单打印")
+    safe_no = _sanitize_pick_no(pick_no)
+    _check_pick_no_access(user, safe_no, perms)
+    plant = ((req.plant if req else "") or "3300").strip() or "3300"
+    copies = max(1, min(5, int((req.copies if req else 1) or 1)))
+
+    # 硬校验：仅审批状态为「批准」的领料单允许打印纸质单
+    with db_read() as conn:
+        approved_ok, appr_label = _is_pick_no_approved_for_pdf(conn, safe_no)
+    if not approved_ok:
+        raise HTTPException(
+            status_code=400,
+            detail=f"领料单 {safe_no} 当前审批状态为「{appr_label}」，仅审批通过（批准）后方可打印纸质单",
+        )
+
+    if not _is_remote_robot_online():
+        raise HTTPException(
+            status_code=400,
+            detail="连接实体打印机的「SAP 自动领料助手」当前未在线，请先启动该电脑上的助手后再试",
+        )
+
+    pdf_file = (PDF_DIR / f"{safe_no}.pdf").resolve()
+    need_fetch_pdf = not (pdf_file.exists() and pdf_file.stat().st_size > 1024)
+    ts = now_str()
+    now_ts = time.time()
+    actor = user.get("real_name") or user.get("username") or ""
+    with _PAPER_PRINT_LOCK:
+        cur = _PAPER_PRINT_JOBS.get(safe_no)
+        if cur and cur.get("status") in ("QUEUED", "RUNNING"):
+            cur_age = now_ts - float(cur.get("updated_ts") or cur.get("requested_ts") or 0)
+            if cur_age < 180.0:
+                return {
+                    "ok": True,
+                    "status": cur["status"],
+                    "pick_no": safe_no,
+                    "need_fetch_pdf": bool(cur.get("need_fetch_pdf")),
+                    "message": cur.get("message") or "该领料单正在排队打印中...",
+                }
+        _PAPER_PRINT_JOBS[safe_no] = {
+            "pick_no": safe_no,
+            "plant": plant,
+            "copies": copies,
+            "need_fetch_pdf": need_fetch_pdf,
+            "status": "QUEUED",
+            "printer_name": "",
+            "message": "已下发至远端打印机，预计 3~5 秒出纸..." if not need_fetch_pdf else "本地暂无 PDF 缓存，已下发助手先从 SAP 导出 PDF 再自动出纸...",
+            "error": "",
+            "requested_by": actor,
+            "requested_at": ts,
+            "requested_ts": now_ts,
+            "updated_at": ts,
+            "updated_ts": now_ts,
+        }
+    logger.info("手动纸质打印入队 pick=%s copies=%d need_fetch_pdf=%s actor=%s", safe_no, copies, need_fetch_pdf, actor)
+    return {
+        "ok": True,
+        "status": "QUEUED",
+        "pick_no": safe_no,
+        "need_fetch_pdf": need_fetch_pdf,
+        "message": _PAPER_PRINT_JOBS[safe_no]["message"],
+    }
+
+
+@app.get("/api/sap-picking/print-paper/{pick_no}/status")
+def get_sap_picking_paper_print_status(pick_no: str, user: dict = Depends(get_current_user)):
+    """查询指定领料单号纸质打印状态"""
+    perms = get_role_permissions(user["role"])
+    if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") and not any(m in perms for m in ("sap-picking", "unposted", "picking")):
+        raise HTTPException(status_code=403, detail="当前角色无权查询打印状态")
+    safe_no = _sanitize_pick_no(pick_no)
+    _check_pick_no_access(user, safe_no, perms)
+    with _PAPER_PRINT_LOCK:
+        job = dict(_PAPER_PRINT_JOBS.get(safe_no) or {})
+    if not job:
+        return {"ok": True, "status": "NONE", "pick_no": safe_no, "message": "暂无打印任务", "error": ""}
     return {"ok": True, **job}
 
 
@@ -3984,6 +4079,23 @@ def robot_sync_heartbeat(req: RobotHeartbeatReq, _ok: bool = Depends(_verify_rob
         queued_jobs = [j for j in _PDF_FETCH_JOBS.values() if j.get("status") == "QUEUED"]
         ondemand_cnt = len(queued_jobs)
         ondemand_latest_ts = max((float(j.get("requested_ts") or 0) for j in queued_jobs), default=0.0)
+    with _PAPER_PRINT_LOCK:
+        if not req.running:
+            now_hb = time.time()
+            for j in _PAPER_PRINT_JOBS.values():
+                if j.get("status") == "RUNNING":
+                    upd_ts = float(j.get("updated_ts") or j.get("requested_ts") or 0)
+                    if now_hb - upd_ts > 30.0:
+                        j.update({
+                            "status": "FAILED",
+                            "message": "上次纸质打印意外中断，请重新点击打印",
+                            "error": "远端助手已空闲但未收到打印完成回报",
+                            "updated_at": ts,
+                            "updated_ts": now_hb,
+                        })
+        paper_queued = [j for j in _PAPER_PRINT_JOBS.values() if j.get("status") == "QUEUED"]
+        paper_print_cnt = len(paper_queued)
+        paper_print_latest_ts = max((float(j.get("requested_ts") or 0) for j in paper_queued), default=0.0)
     cfg = load_config()
     return {
         "ok": True,
@@ -3992,6 +4104,8 @@ def robot_sync_heartbeat(req: RobotHeartbeatReq, _ok: bool = Depends(_verify_rob
         "pending_poll_count": p_cnt,
         "ondemand_pdf_count": ondemand_cnt,
         "ondemand_latest_ts": ondemand_latest_ts,
+        "paper_print_count": paper_print_cnt,
+        "paper_print_latest_ts": paper_print_latest_ts,
         "rpa_enabled": bool(cfg.get("rpa_enabled", False)),
         "rpa_poll_interval_min": int(cfg.get("rpa_poll_interval_min", 15)),
         "rpa_tcode": cfg.get("rpa_tcode") or "ZMMD001",
@@ -4333,7 +4447,85 @@ def robot_sync_cancel_ondemand_pdf(_ok: bool = Depends(_verify_robot_key)):
                     "updated_at": ts,
                 })
                 canceled += 1
+    with _PAPER_PRINT_LOCK:
+        for j in _PAPER_PRINT_JOBS.values():
+            if j.get("status") in ("QUEUED", "RUNNING"):
+                j.update({
+                    "status": "FAILED",
+                    "message": "已紧急停止",
+                    "error": "用户已紧急停止 SAP 助手任务",
+                    "updated_at": ts,
+                    "updated_ts": time.time(),
+                })
+                canceled += 1
     return {"ok": True, "canceled": canceled}
+
+
+@app.get("/api/robot-sync/pending-paper-print")
+def robot_sync_pending_paper_print(_ok: bool = Depends(_verify_robot_key)):
+    """供独立 SAP 助手拉取用户手动点击触发的纸质领料单打印队列"""
+    cfg = load_config()
+    poll_u, poll_p = _get_poll_sap_credentials(cfg)
+    with _PAPER_PRINT_LOCK:
+        items = [
+            {
+                "sap_pick_no": j["pick_no"],
+                "plant": j.get("plant") or "3300",
+                "copies": int(j.get("copies") or 1),
+                "need_fetch_pdf": bool(j.get("need_fetch_pdf")),
+                "requested_by": j.get("requested_by") or "",
+            }
+            for j in _PAPER_PRINT_JOBS.values()
+            if j.get("status") == "QUEUED"
+        ]
+    return {
+        "ok": True,
+        "poll_user": poll_u,
+        "poll_password": poll_p,
+        "tcode": (cfg.get("rpa_tcode") or "ZMMD001").strip(),
+        "items": items,
+    }
+
+
+@app.get("/api/robot-sync/pdf/{pick_no}")
+def robot_sync_download_cached_pdf(pick_no: str, _ok: bool = Depends(_verify_robot_key)):
+    """供独立 SAP 助手下载主平台已缓存的领料单 PDF，实现 3 秒直打实体纸质单"""
+    safe_no = _sanitize_pick_no(pick_no)
+    pdf_file = (PDF_DIR / f"{safe_no}.pdf").resolve()
+    if not pdf_file.exists() or pdf_file.stat().st_size < 1024:
+        raise HTTPException(status_code=404, detail=f"主平台未缓存领料单 {safe_no} PDF")
+    return FileResponse(str(pdf_file), media_type="application/pdf", filename=f"{safe_no}.pdf")
+
+
+class RobotPaperPrintReportReq(BaseModel):
+    sap_pick_no: str
+    status: str = "RUNNING"
+    printer_name: str = ""
+    message: str = ""
+    error: str = ""
+
+
+@app.post("/api/robot-sync/report-paper-print")
+def robot_sync_report_paper_print(req: RobotPaperPrintReportReq, _ok: bool = Depends(_verify_robot_key)):
+    """独立 SAP 助手回传纸质打印进度与结果"""
+    key = (req.sap_pick_no or "").strip().upper()
+    ts = now_str()
+    with _PAPER_PRINT_LOCK:
+        job = _PAPER_PRINT_JOBS.get(key)
+        if not job:
+            job = {"pick_no": key, "plant": "3300", "copies": 1, "requested_at": ts}
+            _PAPER_PRINT_JOBS[key] = job
+        job.update({
+            "status": req.status or job.get("status") or "RUNNING",
+            "printer_name": req.printer_name or job.get("printer_name") or "",
+            "message": req.message or job.get("message") or "",
+            "error": req.error or "",
+            "updated_at": ts,
+            "updated_ts": time.time(),
+        })
+    if req.status in ("PRINTED", "FAILED"):
+        logger.info("纸质打印回报 pick=%s status=%s printer=%s err=%s", key, req.status, req.printer_name, req.error)
+    return {"ok": True}
 
 
 @app.post("/api/robot-sync/retry-task/{task_id}")

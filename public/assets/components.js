@@ -2541,6 +2541,7 @@
       return `<div class="row-ops" style="justify-content:flex-start;">
         <a class="btn btn-xs btn-primary" href="javascript:void(0)" data-auth-href="/api/sap-picking/pdf/${encodeURIComponent(pno)}" data-auth-mode="open" data-auth-name="${esc(pno)}.pdf" data-tip="在线预览领料单 ${esc(pno)} PDF">PDF</a>
         <a class="btn-icon-sm" href="javascript:void(0)" data-auth-href="/api/sap-picking/pdf/${encodeURIComponent(pno)}?download=1" data-auth-mode="download" data-auth-name="${esc(pno)}.pdf" data-tip="下载 PDF">${ICONS.download}</a>
+        ${canExport ? `<button type="button" class="btn-icon-sm" data-sap-print-paper="${esc(pno)}" data-sap-plant="${esc(plant || "3300")}" data-tip="打印纸质领料单 ${esc(pno)}（发送至实体打印机）">${ICONS.printer}</button>` : ""}
         ${isAdmin() && canExport ? `<button type="button" class="btn-icon-sm" data-sap-fetch="${esc(pno)}" data-sap-plant="${esc(plant || "3300")}" data-sap-force="1" data-tip="重新从 SAP 拉取最新 PDF">${ICONS.refresh}</button>` : ""}
       </div>`;
     }
@@ -2548,10 +2549,13 @@
       const stTxt = String(approvalStatus || "").trim();
       const isRej = stTxt.includes("拒") || stTxt.includes("退回");
       const lbl = isRej ? "已拒绝" : "待审批";
-      const tip = `仅审批通过（批准）并同步最新 SAP 领料单 Excel 后可导出 PDF${stTxt ? `（当前：${stTxt}）` : ""}`;
+      const tip = `仅审批通过（批准）并同步最新 SAP 领料单 Excel 后可导出或打印${stTxt ? `（当前：${stTxt}）` : ""}`;
       return Chip(lbl, isRej ? "rose" : "neutral", "caption", tip);
     }
-    return `<button type="button" class="btn btn-xs btn-primary" data-sap-fetch="${esc(pno)}" data-sap-plant="${esc(plant || "3300")}" data-tip="调用 SAP 导出并查看 ${esc(pno)} PDF">导出查看</button>`;
+    return `<div class="row-ops" style="justify-content:flex-start;">
+      <button type="button" class="btn btn-xs btn-primary" data-sap-fetch="${esc(pno)}" data-sap-plant="${esc(plant || "3300")}" data-tip="调用 SAP 导出并查看 ${esc(pno)} PDF">导出查看</button>
+      <button type="button" class="btn-icon-sm" data-sap-print-paper="${esc(pno)}" data-sap-plant="${esc(plant || "3300")}" data-tip="打印纸质领料单 ${esc(pno)}（无缓存时自动先拉取 PDF 再出纸）">${ICONS.printer}</button>
+    </div>`;
   }
 
   function bindSapPickPdfButtons(containerEl, onReload) {
@@ -2630,6 +2634,75 @@
           }
         } catch (e) {
           toast(`调用 SAP 导出失败：${e.message || e}`, "error");
+        } finally {
+          btn.disabled = false;
+          btn.innerHTML = origHtml;
+        }
+      };
+    });
+
+    containerEl.querySelectorAll("[data-sap-print-paper]").forEach((btn) => {
+      btn.onclick = async (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const pickNo = btn.dataset.sapPrintPaper;
+        const plant = btn.dataset.sapPlant || "3300";
+        if (!pickNo || btn.disabled) return;
+        const ok = await openConfirmModal({
+          title: "确认打印纸质领料单",
+          message: `确认将领料单 ${pickNo} 发送至远端实体打印机出纸（1 份）？\n（已有 PDF 缓存约 3~5 秒直接出纸；无缓存将先从 SAP 拉取 PDF 归档后再自动出纸）`,
+          confirmText: "确认打印",
+        });
+        if (!ok) return;
+        const origHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.title = "正在发送至实体打印机...";
+        try {
+          const res = await api(`/api/sap-picking/print-paper/${encodeURIComponent(pickNo)}`, {
+            method: "POST",
+            body: { plant, copies: 1 },
+          });
+          toast(res.message || `已下发纸质打印任务：${pickNo}`, "ok");
+          const deadline = Date.now() + (res.need_fetch_pdf ? 260000 : 60000);
+          let finished = false;
+          let netErrCount = 0;
+          while (Date.now() < deadline) {
+            if (!btn.isConnected) {
+              finished = true;
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 2000));
+            if (!btn.isConnected) {
+              finished = true;
+              break;
+            }
+            let st;
+            try {
+              st = await api(`/api/sap-picking/print-paper/${encodeURIComponent(pickNo)}/status`);
+              netErrCount = 0;
+            } catch (_) {
+              netErrCount += 1;
+              if (netErrCount >= 6) break;
+              continue;
+            }
+            if (st.status === "PRINTED") {
+              finished = true;
+              toast(st.message || `领料单 ${pickNo} 已成功发送至实体打印机出纸`, "ok");
+              if (res.need_fetch_pdf && typeof onReload === "function") onReload();
+              break;
+            }
+            if (st.status === "FAILED") {
+              finished = true;
+              toast(`纸质打印失败：${st.error || st.message || "未知错误"}`, "error");
+              break;
+            }
+            if (st.message) btn.title = st.message;
+          }
+          if (!finished) {
+            toast(`领料单 ${pickNo} 等待纸质打印回报超时，请检查远端打印机与助手状态`, "warn");
+          }
+        } catch (e) {
+          toast(e.message || "发送纸质打印失败", "error");
         } finally {
           btn.disabled = false;
           btn.innerHTML = origHtml;

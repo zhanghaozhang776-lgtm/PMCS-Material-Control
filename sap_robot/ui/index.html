@@ -956,6 +956,15 @@ tr:last-child td { border-bottom: none; }
                 <label>审批状态与 PDF 轮询间隔（分钟，至少 2）</label>
                 <input class="in" type="number" min="2" id="cfg-poll" value="15">
               </div>
+              <div class="field">
+                <label>PDF 虚拟打印机（导出归档 PDF 专用）</label>
+                <input class="in" id="cfg-pdf-printer" list="cfg-printers-dl" value="Microsoft Print to PDF" placeholder="Microsoft Print to PDF">
+              </div>
+              <div class="field">
+                <label>实体纸质打印机（手动点「打印纸质单」出纸专用）</label>
+                <input class="in" id="cfg-paper-printer" list="cfg-printers-dl" value="HP LaserJet Pro M404-M405 [E2439B]" placeholder="例如：HP LaserJet Pro M404-M405 [E2439B]">
+                <datalist id="cfg-printers-dl"></datalist>
+              </div>
             </div>
           </div>
         </div>
@@ -1976,6 +1985,14 @@ tr:last-child td { border-bottom: none; }
       $("#cfg-sys").value = cfg.sap_system || "";
       $("#cfg-tcode").value = cfg.tcode || "ZMMD001";
       $("#cfg-poll").value = cfg.poll_interval_min || 15;
+      if ($("#cfg-pdf-printer")) $("#cfg-pdf-printer").value = cfg.pdf_printer || "Microsoft Print to PDF";
+      if ($("#cfg-paper-printer")) $("#cfg-paper-printer").value = cfg.paper_printer || "HP LaserJet Pro M404-M405 [E2439B]";
+      req("/api/local/printers").then((pr) => {
+        const dl = $("#cfg-printers-dl");
+        if (dl && Array.isArray(pr.printers)) {
+          dl.innerHTML = pr.printers.map((p) => `<option value="${esc(p)}"></option>`).join("");
+        }
+      }).catch(() => {});
       $("#cfg-auto").checked = !!cfg.auto_pull;
       $("#cfg-teach").checked = cfg.guided_teach !== false;
     }
@@ -2209,6 +2226,8 @@ tr:last-child td { border-bottom: none; }
           sap_system: $("#cfg-sys").value.trim(),
           tcode,
           poll_interval_min: Math.round(poll),
+          pdf_printer: ($("#cfg-pdf-printer")?.value || "Microsoft Print to PDF").trim(),
+          paper_printer: ($("#cfg-paper-printer")?.value || "HP LaserJet Pro M404-M405 [E2439B]").trim(),
           auto_pull: $("#cfg-auto").checked,
           guided_teach: $("#cfg-teach").checked,
         }),

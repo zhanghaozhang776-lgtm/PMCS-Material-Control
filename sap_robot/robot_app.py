@@ -57,6 +57,8 @@ DEFAULT_ROBOT_CFG = {
     "poll_interval_min": 15,
     "sap_system": "",  # 留空则自动从本机 SAP Logon 连接清单探测
     "tcode": "ZMMD001",
+    "pdf_printer": "Microsoft Print to PDF",
+    "paper_printer": "HP LaserJet Pro M404-M405 [E2439B]",
 }
 
 _CFG_LOCK = threading.Lock()
@@ -393,16 +395,81 @@ def _is_windows_print_dialog(items: list[dict]) -> bool:
     return win_marks >= 3 and sap_marks == 0
 
 
+def _select_printer_in_win_dialog(dlg_hwnd: int, target_printer: str) -> bool:
+    """
+    通过 Win32 ComboBox API 在 Windows 系统「打印」对话框中精准选中目标打印机
+    （即使 Windows 默认打印机被设为实体 HP 打印机，导出 PDF 也能自动切回 Microsoft Print to PDF）。
+    """
+    if sys.platform != "win32" or not target_printer:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        CB_GETCOUNT = 0x0146
+        CB_GETLBTEXTLEN = 0x0149
+        CB_GETLBTEXT = 0x0148
+        CB_SETCURSEL = 0x014E
+        WM_COMMAND = 0x0111
+        CBN_SELCHANGE = 1
+
+        found_combos: list[int] = []
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _enum_cb(hwnd, _lp):
+            buf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, buf, 64)
+            if buf.value.lower() == "combobox":
+                found_combos.append(int(hwnd))
+            return True
+
+        user32.EnumChildWindows(dlg_hwnd, WNDENUMPROC(_enum_cb), 0)
+        want = target_printer.strip().lower()
+        for cb_hwnd in found_combos:
+            cnt = int(user32.SendMessageW(cb_hwnd, CB_GETCOUNT, 0, 0))
+            if cnt <= 0 or cnt > 200:
+                continue
+            matched_idx = -1
+            for idx in range(cnt):
+                tlen = int(user32.SendMessageW(cb_hwnd, CB_GETLBTEXTLEN, idx, 0))
+                if tlen <= 0 or tlen > 512:
+                    continue
+                tbuf = ctypes.create_unicode_buffer(tlen + 2)
+                user32.SendMessageW(cb_hwnd, CB_GETLBTEXT, idx, tbuf)
+                txt = (tbuf.value or "").strip().lower()
+                if txt == want or want in txt:
+                    matched_idx = idx
+                    break
+            if matched_idx >= 0:
+                user32.SendMessageW(cb_hwnd, CB_SETCURSEL, matched_idx, 0)
+                ctrl_id = user32.GetDlgCtrlID(cb_hwnd)
+                parent_hwnd = user32.GetParent(cb_hwnd) or dlg_hwnd
+                user32.SendMessageW(parent_hwnd, WM_COMMAND, (CBN_SELCHANGE << 16) | (ctrl_id & 0xFFFF), cb_hwnd)
+                time.sleep(0.35)
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _handle_windows_print_dialog(dlg_hwnd: int) -> bool:
-    """处理 Windows 系统打印对话框：确认打印机为 PDF，然后点「确定」。"""
+    """处理 Windows 系统打印对话框：确保选中 PDF 打印机（支持自动切下拉框），然后点「确定」。"""
+    cfg = load_robot_cfg()
+    target_pdf_printer = (cfg.get("pdf_printer") or PDF_PRINTER_NAME).strip() or PDF_PRINTER_NAME
     img, (wl, wt, _, _) = wa.capture_window_pil(dlg_hwnd)
     items = ocr.ocr_image(img)
     full = "".join(x["text"].replace(" ", "") for x in items)
 
     if "PDF" not in full and "pdf" not in full:
+        # Windows 默认打印机可能已设为实体 HP 打印机：自动用 Win32 ComboBox 切回 PDF 虚拟打印机再复核！
+        if _select_printer_in_win_dialog(dlg_hwnd, target_pdf_printer):
+            worker._rpa_log(f"Windows 打印对话框已自动将打印机切换为「{target_pdf_printer}」")
+            img, (wl, wt, _, _) = wa.capture_window_pil(dlg_hwnd)
+            items = ocr.ocr_image(img)
+            full = "".join(x["text"].replace(" ", "") for x in items)
+
+    if "PDF" not in full and "pdf" not in full:
         worker._rpa_log(
             "Windows 打印对话框的打印机不是 PDF，已放弃以避免误打纸；"
-            "请运行「03_内网机一键设默认打印机为PDF.bat」把 Microsoft Print to PDF 设为默认",
+            f"请确认本机已安装「{target_pdf_printer}」或检查默认打印机设置",
             level="ERROR",
         )
         raise RuntimeError("Windows 打印对话框未选中 PDF 打印机")
@@ -413,7 +480,7 @@ def _handle_windows_print_dialog(dlg_hwnd: int) -> bool:
         wa.focus_window(dlg_hwnd)
         wa.click(wl + hit["cx"], wt + hit["cy"])
         time.sleep(0.5)
-        worker._rpa_log("Windows 打印对话框已确认（打印机=Microsoft Print to PDF）")
+        worker._rpa_log(f"Windows 打印对话框已确认（打印机={target_pdf_printer}）")
         return True
     wa.focus_window(dlg_hwnd)
     wa.send_keys("{ENTER}")
@@ -1530,6 +1597,260 @@ def run_standalone_ondemand_pdf() -> dict:
         _RUN_LOCK.release()
 
 
+def _list_windows_printers() -> list[str]:
+    """枚举本机已安装的 Windows 打印机名称列表"""
+    if sys.platform != "win32":
+        return []
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "Get-Printer | Select-Object -ExpandProperty Name"],
+            capture_output=True, text=True, timeout=8,
+        )
+        if r.returncode == 0:
+            names = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+            if names:
+                return names
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(["wmic", "printer", "get", "name"], capture_output=True, text=True, timeout=8)
+        if r.returncode == 0:
+            return [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip() and ln.strip().lower() != "name"]
+    except Exception:
+        pass
+    return []
+
+
+def _resolve_target_printer(want_name: str) -> str:
+    """校验并匹配本机已安装的实体打印机名称"""
+    installed = _list_windows_printers()
+    want = (want_name or "").strip()
+    if not want:
+        raise RuntimeError("未配置实体纸质打印机，请在助手「连接与设置」中填写实体打印机名称")
+    if not installed:
+        return want
+    for p in installed:
+        if p.lower() == want.lower():
+            return p
+    for p in installed:
+        if want.lower() in p.lower() or p.lower() in want.lower():
+            return p
+    raise RuntimeError(f"本机未找到实体打印机「{want}」（已安装：{', '.join(installed[:10])}）")
+
+
+def _find_pdf_cli_printer_exe() -> tuple[str, str]:
+    """探测本机可用的 PDF 静默命令行打印程序（优先 SumatraPDF，其次 Foxit PDF Editor/Reader，再次 Adobe Reader）"""
+    candidates = [
+        ("sumatra", r"C:\Program Files\SumatraPDF\SumatraPDF.exe"),
+        ("sumatra", r"C:\Program Files (x86)\SumatraPDF\SumatraPDF.exe"),
+        ("foxit", r"C:\Program Files (x86)\Foxit Software\Foxit PDF Editor\FoxitPDFEditor.exe"),
+        ("foxit", r"C:\Program Files\Foxit Software\Foxit PDF Editor\FoxitPDFEditor.exe"),
+        ("foxit", r"C:\Program Files (x86)\Foxit Software\Foxit PhantomPDF\FoxitPhantomPDF.exe"),
+        ("foxit", r"C:\Program Files\Foxit Software\Foxit PhantomPDF\FoxitPhantomPDF.exe"),
+        ("foxit", r"C:\Program Files (x86)\Foxit Software\Foxit PDF Reader\FoxitPDFReader.exe"),
+        ("foxit", r"C:\Program Files\Foxit Software\Foxit PDF Reader\FoxitPDFReader.exe"),
+        ("adobe", r"C:\Program Files\Adobe\Acrobat DC\Acrobat\Acrobat.exe"),
+        ("adobe", r"C:\Program Files (x86)\Adobe\Acrobat Reader DC\Reader\AcroRd32.exe"),
+    ]
+    for kind, exe in candidates:
+        if os.path.exists(exe):
+            return kind, exe
+    return "", ""
+
+
+def _print_pdf_to_physical_printer(pdf_path: Path, printer_name: str, copies: int = 1) -> str:
+    """将已生成的 PDF 文件直接静默发送至指定 Windows 实体打印机（不改系统默认打印机，约 3 秒出纸）"""
+    if sys.platform != "win32":
+        raise RuntimeError("仅 Windows 环境支持实体打印机打印")
+    if not pdf_path.exists() or pdf_path.stat().st_size < 1024:
+        raise RuntimeError(f"待打印 PDF 文件无效或不存在：{pdf_path}")
+    resolved_printer = _resolve_target_printer(printer_name)
+    if "pdf" in resolved_printer.lower() or "xps" in resolved_printer.lower() or "onenote" in resolved_printer.lower():
+        raise RuntimeError(f"实体纸质打印机不能配置为虚拟打印机「{resolved_printer}」，请选择真实物理打印机")
+
+    kind, exe = _find_pdf_cli_printer_exe()
+    n_copies = max(1, min(5, int(copies or 1)))
+    for _ in range(n_copies):
+        if kind == "sumatra" and exe:
+            r = subprocess.run([exe, "-print-to", resolved_printer, "-silent", str(pdf_path)], capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                raise RuntimeError(f"SumatraPDF 打印失败(code={r.returncode}): {r.stderr or r.stdout}")
+        elif kind in ("foxit", "adobe") and exe:
+            proc = subprocess.Popen([exe, "/t", str(pdf_path), resolved_printer])
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                # Foxit/Adobe /t 送完打印队列后进程可能驻留，宽限后温和结束避免阻塞下一单
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        else:
+            # 兜底：使用 Windows 原生 ShellExecuteW("printto") 直接投递至指定打印机
+            ret = ctypes.windll.shell32.ShellExecuteW(
+                None, "printto", str(pdf_path), f'"{resolved_printer}"', None, 0
+            )
+            if int(ret) <= 32:
+                raise RuntimeError(f"Windows ShellExecuteW(printto) 投递打印失败(code={ret})，请确认本机已安装 PDF 阅读器")
+            time.sleep(3.0)
+        if n_copies > 1:
+            time.sleep(1.0)
+    return resolved_printer
+
+
+def _pmcs_download_cached_pdf(pick_no: str) -> Path:
+    """从 PMCS 主平台下载已缓存的领料单 PDF 到本机缓存目录"""
+    cfg = load_robot_cfg()
+    base = cfg["pmcs_url"].rstrip("/")
+    url = f"{base}/api/robot-sync/pdf/{pick_no}"
+    req = urllib.request.Request(url, headers={"X-Robot-Key": (cfg.get("sync_key") or "").strip()}, method="GET")
+    with urllib.request.urlopen(req, timeout=20.0) as resp:
+        data = resp.read()
+    if not data or len(data) < 1024 or not data.lstrip().startswith(b"%PDF-"):
+        raise RuntimeError(f"主平台返回的 {pick_no}.pdf 内容无效")
+    out = LOCAL_PDF_DIR / f"{pick_no}.pdf"
+    out.write_bytes(data)
+    return out
+
+
+def _report_paper_print_status(pick_no: str, status: str, printer_name: str = "", message: str = "", error: str = ""):
+    try:
+        _pmcs_req("POST", "/api/robot-sync/report-paper-print", {
+            "sap_pick_no": pick_no,
+            "status": status,
+            "printer_name": printer_name,
+            "message": message,
+            "error": error,
+        }, timeout=8.0)
+    except Exception:
+        pass
+
+
+def run_standalone_paper_print(run_lock_held: bool = False):
+    """
+    处理用户手动点击「打印纸质单」触发的实体打印任务（方式 B）：
+    - 主平台已有 PDF 缓存：直接下载 PDF 并 3 秒静默发送至配置的实体打印机（HP LaserJet 等），无需登录 SAP！
+    - 主平台暂无 PDF 缓存：先走既有 SAP 导出流程拉取并归档 PDF，再立即发送到实体打印机出纸。
+    """
+    if not run_lock_held and not _RUN_LOCK.acquire(blocking=False):
+        return {"ok": False, "message": "助手正在执行其他任务，请稍候"}
+    worker.clear_stop_rpa()
+    hud_win = None
+    minimized_wins = []
+    unfinished_picks: set[str] = set()
+    try:
+        cfg = load_robot_cfg()
+        paper_printer = (cfg.get("paper_printer") or "HP LaserJet Pro M404-M405 [E2439B]").strip()
+        data = _pmcs_req("GET", "/api/robot-sync/pending-paper-print")
+        items = data.get("items") or []
+        if not items:
+            return {"ok": True, "printed": 0}
+        unfinished_picks = {str(r.get("sap_pick_no") or "").strip().upper() for r in items if r.get("sap_pick_no")}
+        worker._RPA_STATUS.update({
+            "running": True,
+            "current_stage": "PAPER_PRINT",
+            "current_target": f"{len(items)} 份纸质打印",
+            "current_step": "准备实体打印机出纸",
+            "step_index": 0,
+            "step_total": len(items),
+        })
+
+        # 拆分为「已有缓存直接 3 秒出纸」与「缺缓存需先 SAP 导出再出纸」
+        cached_jobs = [r for r in items if not r.get("need_fetch_pdf")]
+        fetch_jobs = [r for r in items if r.get("need_fetch_pdf")]
+        printed = 0
+
+        # 1. 已有缓存 PDF：无需登录 SAP，3 秒直打！
+        for idx_c, row in enumerate(cached_jobs, 1):
+            if worker._STOP_EVENT.is_set():
+                break
+            pick_no = str(row["sap_pick_no"]).strip().upper()
+            copies = int(row.get("copies") or 1)
+            worker._RPA_STATUS.update({"current_target": pick_no, "current_step": f"正在打印纸质单 ({idx_c}/{len(items)})", "step_index": idx_c})
+            _report_paper_print_status(pick_no, "RUNNING", paper_printer, f"正在发送至实体打印机 {paper_printer}...")
+            try:
+                local_pdf = _pmcs_download_cached_pdf(pick_no)
+                used_p = _print_pdf_to_physical_printer(local_pdf, paper_printer, copies=copies)
+                _report_paper_print_status(pick_no, "PRINTED", used_p, f"已发送至实体打印机「{used_p}」出纸（{copies} 份）")
+                unfinished_picks.discard(pick_no)
+                printed += 1
+                worker._rpa_log(f"领料单 {pick_no} 纸质打印成功（复用缓存 PDF → {used_p}，{copies} 份）", target=pick_no)
+            except Exception as e:
+                err_s = str(e)
+                _report_paper_print_status(pick_no, "FAILED", paper_printer, f"纸质打印失败：{err_s}", err_s)
+                unfinished_picks.discard(pick_no)
+                worker._rpa_log(f"领料单 {pick_no} 纸质打印失败：{err_s}", target=pick_no, level="ERROR")
+
+        # 2. 尚未缓存 PDF：先复用现有 SAP PDF 导出流程归档，再立即发给实体打印机
+        if fetch_jobs and not worker._STOP_EVENT.is_set():
+            poll_u = (data.get("poll_user") or "").strip()
+            poll_p = data.get("poll_password") or ""
+            tcode = (data.get("tcode") or cfg.get("tcode") or "ZMMD001").strip()
+            sap_sys = (cfg.get("sap_system") or "").strip() or worker.default_sap_system()
+            if not poll_u or not poll_p:
+                for row in fetch_jobs:
+                    pno = str(row["sap_pick_no"]).strip().upper()
+                    _report_paper_print_status(pno, "FAILED", paper_printer, "未配置公共 SAP 账号，无法先导出 PDF", "请在主平台配置 SAP 账号")
+                    unfinished_picks.discard(pno)
+            else:
+                worker.set_guided_teach_override(bool(cfg.get("guided_teach", True)))
+                hud_win = hud.start_hud(total_steps=len(fetch_jobs))
+                minimized_wins = wa.minimize_non_sap_windows()
+                for idx_f, row in enumerate(fetch_jobs, 1):
+                    if worker._STOP_EVENT.is_set():
+                        break
+                    pick_no = str(row["sap_pick_no"]).strip().upper()
+                    plant = row.get("plant") or "3300"
+                    copies = int(row.get("copies") or 1)
+                    _report_paper_print_status(pick_no, "RUNNING", paper_printer, "暂无 PDF 缓存，正在调起 SAP 导出并准备打印...")
+                    try:
+                        worker._force_close_sap()
+                        time.sleep(1.5)
+                        hwnd = worker._sap_login(poll_u, poll_p, sap_sys)
+                        worker._enter_zmmd001_query_page(hwnd, tcode)
+                        _query_pick_no_in_zmmd001(hwnd, pick_no, plant)
+                        pdf_ok, pdf_file = _export_current_result_to_pdf(hwnd, pick_no)
+                        if not pdf_ok or not pdf_file:
+                            raise RuntimeError(f"SAP 导出 {pick_no}.pdf 失败")
+                        _pmcs_upload_approval(pick_no, "批准", pdf_file)
+                        used_p = _print_pdf_to_physical_printer(pdf_file, paper_printer, copies=copies)
+                        _report_paper_print_status(pick_no, "PRINTED", used_p, f"已导出 PDF 归档并发送至「{used_p}」出纸（{copies} 份）")
+                        unfinished_picks.discard(pick_no)
+                        printed += 1
+                        worker._rpa_log(f"领料单 {pick_no} 先导 PDF 再纸质打印成功（{used_p}，{copies} 份）", target=pick_no)
+                    except Exception as e:
+                        err_s = str(e)
+                        _report_paper_print_status(pick_no, "FAILED", paper_printer, f"打印失败：{err_s}", err_s)
+                        unfinished_picks.discard(pick_no)
+                        worker._rpa_log(f"领料单 {pick_no} 导出并打印失败：{err_s}", target=pick_no, level="ERROR")
+
+        worker._RPA_STATUS["last_result"] = f"纸质打印完成 {printed}/{len(items)} 份"
+        sync_once_with_pmcs()
+        return {"ok": True, "printed": printed}
+    except Exception as e:
+        worker._rpa_log(f"纸质打印线程异常：{e}", level="ERROR")
+        return {"ok": False, "error": str(e)}
+    finally:
+        for pno in list(unfinished_picks):
+            _report_paper_print_status(pno, "FAILED", "", "打印任务已中止", "任务提前结束或被紧急停止")
+        try:
+            if minimized_wins:
+                wa.restore_windows(minimized_wins)
+        except Exception:
+            pass
+        if hud_win:
+            try:
+                hud_win.stop()
+            except Exception:
+                pass
+        worker._RPA_STATUS.update({"running": False, "current_stage": "", "current_target": "", "current_step": ""})
+        try:
+            worker.set_guided_teach_override(None)
+        except Exception:
+            pass
+        _RUN_LOCK.release()
+
+
 def _heartbeat_loop():
     global _LAST_POLL_TS, _MANUAL_STOP_PAUSED
     while True:
@@ -1540,13 +1861,20 @@ def _heartbeat_loop():
                 hb = res.get("heartbeat") or {}
                 ondemand_cnt = int(hb.get("ondemand_pdf_count", 0) or 0)
                 ondemand_ts = float(hb.get("ondemand_latest_ts", 0) or 0)
-                # 用户紧急停止后暂停自动拉单；仅当用户在停止之后新点了「SAP导出查看」才自动恢复处理该新任务
+                paper_cnt = int(hb.get("paper_print_count", 0) or 0)
+                paper_ts = float(hb.get("paper_print_latest_ts", 0) or 0)
+                # 用户紧急停止后暂停自动拉单；仅当用户在停止之后新点了「导出查看」或「打印纸质单」才自动恢复
                 if _MANUAL_STOP_PAUSED:
-                    if ondemand_cnt > 0 and ondemand_ts > _MANUAL_STOP_TS:
+                    if paper_cnt > 0 and paper_ts > _MANUAL_STOP_TS:
+                        _MANUAL_STOP_PAUSED = False
+                        threading.Thread(target=run_standalone_paper_print, daemon=True).start()
+                    elif ondemand_cnt > 0 and ondemand_ts > _MANUAL_STOP_TS:
                         _MANUAL_STOP_PAUSED = False
                         threading.Thread(target=run_standalone_ondemand_pdf, daemon=True).start()
                 else:
-                    if ondemand_cnt > 0:
+                    if paper_cnt > 0:
+                        threading.Thread(target=run_standalone_paper_print, daemon=True).start()
+                    elif ondemand_cnt > 0:
                         threading.Thread(target=run_standalone_ondemand_pdf, daemon=True).start()
                     elif cfg.get("auto_pull"):
                         if hb.get("queued_create_count", 0) > 0:
@@ -1637,6 +1965,11 @@ def get_local_state():
     }
 
 
+@app.get("/api/local/printers")
+def get_local_printers():
+    return {"ok": True, "printers": _list_windows_printers()}
+
+
 class LocalCfgReq(BaseModel):
     pmcs_url: str = "http://127.0.0.1:8000"
     robot_port: int = 8010
@@ -1646,6 +1979,8 @@ class LocalCfgReq(BaseModel):
     poll_interval_min: int = 15
     sap_system: str = ""
     tcode: str = "ZMMD001"
+    pdf_printer: str = "Microsoft Print to PDF"
+    paper_printer: str = "HP LaserJet Pro M404-M405 [E2439B]"
 
 
 @app.put("/api/local/config")
