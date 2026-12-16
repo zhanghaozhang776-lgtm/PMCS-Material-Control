@@ -65,6 +65,8 @@
 
     const staleSources = (dataHealth?.sources || []).filter((s) => s.is_stale);
     const missingMdm = dataHealth?.missing_mdm || { rows: 0, distinct_codes: 0 };
+    const stockMissingMdm = dataHealth?.stock_missing_mdm || { rows: 0, distinct_codes: 0 };
+    const hasAnyMissingMdm = missingMdm.distinct_codes > 0 || stockMissingMdm.distinct_codes > 0;
     const fmtStaleAge = (s) => {
       if (s.hours_ago === null || s.hours_ago === undefined) return "从未同步";
       const h = Number(s.hours_ago);
@@ -77,9 +79,12 @@
             <div><b>数据源过期预警：</b>${staleSources.map((s) => `《${esc(s.label)}》${esc(fmtStaleAge(s))}${s.ingested_at ? `（最近：${esc(s.ingested_at.slice(0, 16))}）` : ""}`).join("；")}</div>
           </div>`
         : "",
-      missingMdm.distinct_codes > 0
+      hasAnyMissingMdm
         ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 14px;border-radius:var(--radius-xl);background:var(--color-background-secondary-default);border:1px solid var(--color-separator-border);font-size:12.5px;">
-            <div><b>主数据映射核查：</b>当前 SAP 领料记录中有 <b>${fmt(missingMdm.rows)}</b> 行（涉及 <b>${fmt(missingMdm.distinct_codes)}</b> 个 SAP 编码）缺失主数据图号映射。</div>
+            <div><b>主数据映射核查：</b>${[
+              stockMissingMdm.distinct_codes > 0 ? `库存快照有 <b>${fmt(stockMissingMdm.distinct_codes)}</b> 个 SAP 编码缺 MDM 映射` : "",
+              missingMdm.distinct_codes > 0 ? `领料记录有 <b>${fmt(missingMdm.distinct_codes)}</b> 个 SAP 编码（${fmt(missingMdm.rows)} 行）缺映射` : "",
+            ].filter(Boolean).join("；")}。</div>
             <button type="button" class="btn btn-xs btn-tonal" id="sync-export-missing-mdm">${ICONS.download}<span>导出缺映射清单 (.xlsx)</span></button>
           </div>`
         : "",

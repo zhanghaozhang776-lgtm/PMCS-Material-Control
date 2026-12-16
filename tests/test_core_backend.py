@@ -218,7 +218,7 @@ class TestPMCSCoreBackend(unittest.TestCase):
             wb = openpyxl.Workbook()
             ws = wb.active
             ws.title = "SAP Inventory"
-            ws.append(["物料", "内控料号", "库存地点", "库存地点描述", "货位", "非限制使用的", "基本计量单位"])
+            ws.append(["物料", "内控编码", "存储地点", "仓储地点的描述", "库存仓位", "非限制使用的库存", "基本计量单位"])
             ws.append(["MAT_KEPT", "D_KEPT", "1001", "主仓", "A1", 8, "EA"])
             xl = self.tmp_dir / "summary_zero_test.xlsx"
             wb.save(xl)
@@ -308,6 +308,78 @@ class TestPMCSCoreBackend(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 429)
         ns["_clear_login_failures"](key)
         ns["_check_login_rate_limit"](key)
+
+    def test_06_process_optimizations_sap_guard_age_and_variance_offset(self):
+        class _FakeHTTPExc(Exception):
+            def __init__(self, status_code, detail=""):
+                super().__init__(str(detail))
+                self.status_code = status_code
+                self.detail = detail
+
+        from datetime import datetime as _dt, timedelta as _td
+        from typing import Optional as _Opt
+        ns = _extract_main_functions(
+            {"_ensure_applicant_sap_cred_for_dispatch", "_calc_unposted_age_days"},
+            {"HTTPException": _FakeHTTPExc, "datetime": _dt, "Optional": _Opt},
+        )
+        ensure_sap = ns["_ensure_applicant_sap_cred_for_dispatch"]
+        calc_age = ns["_calc_unposted_age_days"]
+
+        # 1. Unbound user MUST be blocked in production (rpa_test_allow_default_sap_login=False)
+        with db_mod.db_write() as conn:
+            conn.execute(
+                "INSERT INTO sys_user (id, username, password_hash, real_name, role, sap_username, sap_password_enc, is_active, created_at, updated_at) "
+                "VALUES (10, 'u_unbound', 'x', '未绑用户', 'DESIGNER', '', '', 1, '2026-12-16 09:00:00', '2026-12-16 09:00:00')"
+            )
+            conn.execute(
+                "INSERT INTO sys_user (id, username, password_hash, real_name, role, sap_username, sap_password_enc, is_active, created_at, updated_at) "
+                "VALUES (11, 'u_bound', 'x', '已绑用户', 'DESIGNER', '3300PP999', 'enc_ok', 1, '2026-12-16 09:00:00', '2026-12-16 09:00:00')"
+            )
+            with self.assertRaises(_FakeHTTPExc) as ctx:
+                ensure_sap(conn, 10, {"rpa_test_allow_default_sap_login": False})
+            self.assertEqual(ctx.exception.status_code, 400)
+            self.assertEqual(ctx.exception.detail.get("code"), "MISSING_SAP_CRED")
+            # Bound user passes
+            ensure_sap(conn, 11, {"rpa_test_allow_default_sap_login": False})
+            # Test override flag passes
+            ensure_sap(conn, 10, {"rpa_test_allow_default_sap_login": True})
+
+        # 2. Unposted age calculation
+        d40 = (_dt.now() - _td(days=40)).strftime("%Y.%m.%d")
+        d10 = (_dt.now() - _td(days=10)).strftime("%Y-%m-%d")
+        self.assertGreaterEqual(calc_age(d40), 39)
+        self.assertGreaterEqual(calc_age(d10), 9)
+        self.assertIsNone(calc_age(""))
+
+        # 3. SAP posted offset prevents false-positive stock_variance_alert
+        if importlib.util.find_spec("pandas") and importlib.util.find_spec("openpyxl"):
+            import openpyxl
+            import server.services.importer as imp_mod
+            with db_mod.db_write() as conn:
+                conn.execute(
+                    "INSERT INTO sap_stock_snapshot (sap_code, design_code, storage_loc, sap_qty, prev_sap_qty, unit, synced_at) "
+                    "VALUES ('MAT_POSTED', 'D_POST', '1001', 10.0, 10.0, 'EA', '2026-12-15 18:00:00')"
+                )
+            wb = openpyxl.Workbook()
+            ws_inv = wb.active
+            ws_inv.title = "SAP Inventory"
+            ws_inv.append(["物料", "内控编码", "存储地点", "仓储地点的描述", "库存仓位", "非限制使用的库存", "基本计量单位"])
+            ws_inv.append(["MAT_POSTED", "D_POST", "1001", "主仓", "A1", 6, "EA"])
+            ws_pk = wb.create_sheet(title="SAP Picking")
+            ws_pk.append(["领料单号", "领料单行项目", "订单编号", "订单描述", "审批状态", "过账发货", "删除标识", "关闭状态", "申请人姓名", "申请部门名称", "创建者", "存储地点", "物料编号", "物料描述", "领料数量", "领料单过账数量", "单位", "移动类型", "物料凭证", "创建日期", "过账日期", "抬头备注"])
+            ws_pk.append(["L999", "1", "100097593", "DESC", "批准", "X", "", "", "张三", "产品部", "U1", "1001", "MAT_POSTED", "Bolt", 4, 4, "EA", "261", "DOC1", "2026.12.16", "2026.12.16", ""])
+            xl = self.tmp_dir / "summary_offset_test.xlsx"
+            wb.save(xl)
+            res = imp_mod.import_material_summary_workbook(xl, force=False)
+            self.assertEqual(res.get("variance_alerts"), 0)
+            with db_mod.db_read() as conn:
+                cnt = conn.execute("SELECT COUNT(*) FROM stock_variance_alert WHERE sap_code='MAT_POSTED'").fetchone()[0]
+                self.assertEqual(cnt, 0)
+
+        # 4. Endpoint presence checks in main.py
+        main_src = (ROOT / "server" / "main.py").read_text(encoding="utf-8")
+        for ep in ("/api/picking/unposted/export", "/api/alerts/variance/batch-resolve", "/api/borrows/my-approved", "stock_missing_mdm"):
+            self.assertIn(ep, main_src)
 
 
 if __name__ == "__main__":

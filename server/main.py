@@ -1561,6 +1561,14 @@ def _compute_data_health(conn, cfg: dict | None = None) -> dict:
         WHERE m.sap_code IS NULL AND COALESCE(s.sap_code, '') != ''
         """
     ).fetchone()
+    stock_mdm_row = conn.execute(
+        """
+        SELECT COUNT(*) AS row_cnt, COUNT(DISTINCT s.sap_code) AS code_cnt
+        FROM sap_stock_snapshot s
+        LEFT JOIN mdm_material_map m ON m.sap_code = s.sap_code
+        WHERE m.sap_code IS NULL AND COALESCE(s.sap_code, '') != ''
+        """
+    ).fetchone()
     return {
         "stale_threshold_hours": threshold_h,
         "has_stale": any(s["is_stale"] for s in sources),
@@ -1568,6 +1576,10 @@ def _compute_data_health(conn, cfg: dict | None = None) -> dict:
         "missing_mdm": {
             "rows": int(mdm_row["row_cnt"] or 0) if mdm_row else 0,
             "distinct_codes": int(mdm_row["code_cnt"] or 0) if mdm_row else 0,
+        },
+        "stock_missing_mdm": {
+            "rows": int(stock_mdm_row["row_cnt"] or 0) if stock_mdm_row else 0,
+            "distinct_codes": int(stock_mdm_row["code_cnt"] or 0) if stock_mdm_row else 0,
         },
     }
 
@@ -2533,6 +2545,27 @@ def _create_single_permit_in_conn(
     return {"ok": True, "permit_no": row_key, "flow_no": fno, "sap_code": sap_code}
 
 
+def _ensure_applicant_sap_cred_for_dispatch(conn, applicant_id: int, cfg: dict) -> None:
+    """推入 SAP 自动提单队列前校验提料人是否已绑定个人 SAP 账号与密码（正式环境严禁无凭证入队空跑失败）"""
+    if bool(cfg.get("rpa_test_allow_default_sap_login", False)):
+        return
+    u_row = conn.execute(
+        "SELECT username, real_name, sap_username, sap_password_enc FROM sys_user WHERE id = ?",
+        (int(applicant_id),),
+    ).fetchone()
+    has_u = bool(u_row and (u_row["sap_username"] or "").strip())
+    has_p = bool(u_row and (u_row["sap_password_enc"] or "").strip())
+    if not (has_u and has_p):
+        who = (u_row["real_name"] or u_row["username"]) if u_row else str(applicant_id)
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "MISSING_SAP_CRED",
+                "message": f"账号「{who}」尚未绑定个人 SAP 账号与密码，无法推入 SAP 自动提单队列。请先点击左下角个人卡片 → 绑定个人 SAP 凭证，或点击「仅创建（暂不执行 SAP）」先保存草稿。",
+            },
+        )
+
+
 @app.post("/api/permits/apply")
 def apply_issue_permit(req: PermitApplyReq, user: dict = Depends(require_module("picking"))):
     proj = req.project_code.strip()
@@ -2546,6 +2579,8 @@ def apply_issue_permit(req: PermitApplyReq, user: dict = Depends(require_module(
     cfg = load_config()
     init_st = "QUEUED" if req.auto_dispatch_sap else "DRAFT"
     with db_write() as conn:
+        if req.auto_dispatch_sap:
+            _ensure_applicant_sap_cred_for_dispatch(conn, int(user["id"]), cfg)
         res = _create_single_permit_in_conn(conn, req, user, cfg, ts, create_queue=req.auto_dispatch_sap, initial_status=init_st)
         if res.get("error_type") == "UNPOSTED":
             raise HTTPException(
@@ -2617,6 +2652,8 @@ def batch_apply_permits(req: BatchPermitReq, user: dict = Depends(require_module
     quota_errors = []
 
     with db_write() as conn:
+        if req.auto_dispatch_sap:
+            _ensure_applicant_sap_cred_for_dispatch(conn, int(user["id"]), cfg)
         # Pass 1: Pre-check all rows cleanly (按 (sap_code, storage_loc) 统一累计本项目预留与公共池消耗，防同批跨项目/多行超领与瀑布漂移)
         rem_own_by_proj: dict[tuple[str, str, str], float] = {}
         rem_free_by_mat: dict[tuple[str, str], float] = {}
@@ -2778,6 +2815,7 @@ def dispatch_batch_to_sap(batch_id: str, user: dict = Depends(require_module("pi
                 raise HTTPException(status_code=400, detail="推入 SAP 前库存复检不足，已阻断：\n" + "\n".join(stock_errors[:8]))
 
             applicant_id = int(rows[0]["applicant_id"] or user["id"])
+            _ensure_applicant_sap_cred_for_dispatch(conn, applicant_id, load_config())
             conn.execute(
                 "UPDATE issue_permit SET status='QUEUED', updated_at=? WHERE rpa_batch_id=? AND status='DRAFT'",
                 (ts, batch_id),
@@ -4698,6 +4736,22 @@ def list_borrows(status: str = "", user: dict = Depends(require_module("borrows"
     return {"items": [dict(r) for r in rows]}
 
 
+@app.get("/api/borrows/my-approved")
+def list_my_approved_borrows(days: int = 14, user: dict = Depends(require_any_module("picking", "borrows"))):
+    """供申请人（含设计人员）查看近期已获批的跨项目借调，支持一键带参新建领料单"""
+    since = (datetime.now() - timedelta(days=max(1, min(90, int(days))))).strftime("%Y-%m-%d %H:%M:%S")
+    with db_read() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM borrow_request
+            WHERE applicant_id = ? AND status = 'APPROVED' AND updated_at >= ?
+            ORDER BY updated_at DESC LIMIT 20
+            """,
+            (int(user["id"]), since),
+        ).fetchall()
+    return {"items": [dict(r) for r in rows]}
+
+
 class BorrowReviewReq(BaseModel):
     action: str  # APPROVE / REJECT
     approve_note: str = ""
@@ -4792,35 +4846,125 @@ def review_borrow(bid: int, req: BorrowReviewReq, admin: dict = Depends(require_
 
 
 # ==================== Picking & Audit & Variance ====================
-@app.get("/api/picking/unposted")
-def list_unposted_picking(storage_loc: str = "ALL", q: str = "", user: dict = Depends(require_module("unposted"))):
-    with db_read() as conn:
-        sql = """
-            SELECT p.*, COALESCE(m.design_code, '') AS design_code, COALESCE(m.material_name, p.material_desc) AS master_name
-            FROM sap_picking_records p
-            LEFT JOIN mdm_material_map m ON p.sap_code = m.sap_code
-            WHERE p.is_unposted_active = 1
-        """
-        params = []
-        if storage_loc and storage_loc != "ALL":
-            sql += " AND p.storage_loc = ?"
-            params.append(storage_loc)
-        if q.strip():
-            like = f"%{q.strip()}%"
-            sql += " AND (p.sap_code LIKE ? OR m.design_code LIKE ? OR p.pick_no LIKE ? OR p.applicant_name LIKE ? OR p.material_desc LIKE ? OR p.order_no LIKE ?)"
-            params.extend([like, like, like, like, like, like])
-        sql += " ORDER BY p.create_date DESC"
-        rows = conn.execute(sql, params).fetchall()
+def _calc_unposted_age_days(create_date_str: str) -> Optional[int]:
+    s = (create_date_str or "").strip().replace(".", "-").replace("/", "-")[:10]
+    if not s or len(s) < 8:
+        return None
+    try:
+        dt = datetime.strptime(s, "%Y-%m-%d").date()
+        return max(0, (datetime.now().date() - dt).days)
+    except Exception:
+        return None
+
+
+def _query_unposted_picking_items(conn, storage_loc: str = "ALL", q: str = "", min_age_days: int = 0) -> tuple[list[dict], dict]:
+    sql = """
+        SELECT p.*, COALESCE(m.design_code, '') AS design_code, COALESCE(m.material_name, p.material_desc) AS master_name
+        FROM sap_picking_records p
+        LEFT JOIN mdm_material_map m ON p.sap_code = m.sap_code
+        WHERE p.is_unposted_active = 1
+    """
+    params = []
+    if storage_loc and storage_loc != "ALL":
+        sql += " AND p.storage_loc = ?"
+        params.append(storage_loc)
+    if q.strip():
+        like = f"%{q.strip()}%"
+        sql += " AND (p.sap_code LIKE ? OR m.design_code LIKE ? OR p.pick_no LIKE ? OR p.applicant_name LIKE ? OR p.material_desc LIKE ? OR p.order_no LIKE ?)"
+        params.extend([like, like, like, like, like, like])
+    sql += " ORDER BY p.create_date ASC, p.pick_no ASC"
+    rows = conn.execute(sql, params).fetchall()
     pdf_set = _existing_pdf_set()
-    items = []
+    all_items = []
     for r in rows:
         d = dict(r)
         d["has_pdf"] = (d.get("pick_no") or "").strip().upper() in pdf_set
         st_v = (d.get("approval_status") or "").strip()
         pf_v = (d.get("posted_flag") or "").strip().upper()
         d["can_export_pdf"] = bool(st_v == "批准" or st_v.upper() == "APPROVED" or pf_v == "X")
-        items.append(d)
-    return {"items": items}
+        age_d = _calc_unposted_age_days(d.get("create_date") or "")
+        d["age_days"] = age_d
+        d["age_level"] = "critical" if (age_d is not None and age_d >= 30) else ("warn" if (age_d is not None and age_d >= 7) else "normal")
+        all_items.append(d)
+    summary = {
+        "total": len(all_items),
+        "over_7d": sum(1 for x in all_items if (x["age_days"] or 0) >= 7),
+        "over_30d": sum(1 for x in all_items if (x["age_days"] or 0) >= 30),
+        "total_qty": round(sum(float(x.get("pick_qty") or 0) for x in all_items), 4),
+    }
+    min_d = max(0, int(min_age_days or 0))
+    filtered = [x for x in all_items if (x["age_days"] is not None and x["age_days"] >= min_d)] if min_d > 0 else all_items
+    return filtered, summary
+
+
+@app.get("/api/picking/unposted")
+def list_unposted_picking(
+    storage_loc: str = "ALL",
+    q: str = "",
+    min_age_days: int = 0,
+    user: dict = Depends(require_module("unposted")),
+):
+    with db_read() as conn:
+        items, summary = _query_unposted_picking_items(conn, storage_loc=storage_loc, q=q, min_age_days=min_age_days)
+    return {"items": items, "summary": summary}
+
+
+@app.get("/api/picking/unposted/export")
+def export_unposted_picking_excel(
+    storage_loc: str = "ALL",
+    q: str = "",
+    min_age_days: int = 0,
+    user: dict = Depends(require_any_module("unposted", "sap-picking")),
+):
+    """一键导出未过账卡单催办清单 (.xlsx)，含卡单账龄与超期分层"""
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from urllib.parse import quote
+
+    with db_read() as conn:
+        items, _ = _query_unposted_picking_items(conn, storage_loc=storage_loc, q=q, min_age_days=min_age_days)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "未过账卡单催办清单"
+    headers = ["超期等级", "卡单天数", "SAP领料单号", "审批状态", "申请人", "申请部门", "物料编码", "SAP物料号", "物料描述", "库位", "领料数量", "生产订单", "创建日期"]
+    ws.append(headers)
+    h_fill = PatternFill(start_color="B91C1C", end_color="B91C1C", fill_type="solid")
+    h_font = Font(color="FFFFFF", bold=True)
+    for col_idx in range(1, len(headers) + 1):
+        c = ws.cell(row=1, column=col_idx)
+        c.fill = h_fill
+        c.font = h_font
+        c.alignment = Alignment(horizontal="center", vertical="center")
+    lvl_cn = {"critical": "超30天(严重)", "warn": "超7天(预警)", "normal": "7天内"}
+    for it in items:
+        ws.append([
+            lvl_cn.get(it.get("age_level"), "7天内"),
+            it.get("age_days") if it.get("age_days") is not None else "",
+            _sanitize_excel_cell(it.get("pick_no") or ""),
+            _sanitize_excel_cell(it.get("approval_status") or ""),
+            _sanitize_excel_cell(it.get("applicant_name") or ""),
+            _sanitize_excel_cell(it.get("applicant_dept") or ""),
+            _sanitize_excel_cell(it.get("design_code") or ""),
+            _sanitize_excel_cell(it.get("sap_code") or ""),
+            _sanitize_excel_cell(it.get("master_name") or it.get("material_desc") or ""),
+            _sanitize_excel_cell(it.get("storage_loc") or ""),
+            float(it.get("pick_qty") or 0),
+            _sanitize_excel_cell(it.get("order_no") or ""),
+            _sanitize_excel_cell(it.get("create_date") or ""),
+        ])
+    for col_idx, width in enumerate((15, 10, 18, 12, 12, 16, 22, 18, 36, 8, 10, 14, 14), start=1):
+        ws.column_dimensions[openpyxl.utils.get_column_letter(col_idx)].width = width
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    tag = f"_超{min_age_days}天" if min_age_days > 0 else ""
+    fname = f"SAP未过账卡单催办清单{tag}_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}"},
+    )
 
 
 @app.get("/api/sap-picking/records")
@@ -5137,12 +5281,37 @@ class ResolveAlertReq(BaseModel):
     handled_note: str = "已核查"
 
 
+class BatchResolveAlertReq(BaseModel):
+    ids: list[int]
+    handled_note: str = "已批量核查销警"
+
+
+@app.post("/api/alerts/variance/batch-resolve")
+def batch_resolve_variance_alerts(req: BatchResolveAlertReq, admin: dict = Depends(require_admin)):
+    clean_ids = sorted({int(x) for x in (req.ids or []) if int(x) > 0})
+    if not clean_ids:
+        raise HTTPException(status_code=400, detail="请至少选择一条未处理预警")
+    note = (req.handled_note or "").strip() or "已批量核查销警"
+    ph = ",".join("?" * len(clean_ids))
+    with db_write() as conn:
+        cur = conn.execute(
+            f"UPDATE stock_variance_alert SET alert_status='RESOLVED', handled_note=? WHERE id IN ({ph}) AND alert_status='OPEN'",
+            [note] + clean_ids,
+        )
+        _record_admin_audit(
+            conn, admin, "VARIANCE_BATCH_RESOLVE", clean_ids[:50], "",
+            f"批量核查销警 {cur.rowcount} 条（说明={note}）",
+        )
+    return {"ok": True, "resolved_count": cur.rowcount}
+
+
 @app.post("/api/alerts/variance/{aid}/resolve")
 def resolve_variance_alert(aid: int, req: ResolveAlertReq, admin: dict = Depends(require_admin)):
     with db_write() as conn:
         cur = conn.execute("UPDATE stock_variance_alert SET alert_status='RESOLVED', handled_note=? WHERE id=?", (req.handled_note, aid))
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="库存异常预警记录不存在")
+        _record_admin_audit(conn, admin, "VARIANCE_RESOLVE", aid, "", f"核查销警（说明={req.handled_note}）")
     return {"ok": True}
 
 
@@ -5337,7 +5506,7 @@ def ingest_logs(user: dict = Depends(require_module("sync"))):
 
 @app.get("/api/data/missing-mdm/export")
 def export_missing_mdm_excel(user: dict = Depends(require_module("sync"))):
-    """导出 SAP 领料记录中缺失 mdm_material_map 主数据映射的 SAP 编码清单 (.xlsx)"""
+    """导出缺失 mdm_material_map 主数据映射的 SAP 编码清单 (.xlsx)：含领料记录与库存快照双 Sheet"""
     import openpyxl
     from openpyxl.styles import Alignment, Font, PatternFill
 
@@ -5357,14 +5526,50 @@ def export_missing_mdm_excel(user: dict = Depends(require_module("sync"))):
             ORDER BY record_cnt DESC, s.sap_code ASC
             """
         ).fetchall()
+        stock_rows = conn.execute(
+            """
+            SELECT s.sap_code,
+                   MAX(COALESCE(s.design_code, '')) AS design_code,
+                   GROUP_CONCAT(DISTINCT s.storage_loc) AS storage_locs,
+                   ROUND(SUM(s.sap_qty), 4) AS total_qty,
+                   MAX(COALESCE(s.unit, '')) AS unit,
+                   MAX(COALESCE(s.synced_at, '')) AS synced_at
+            FROM sap_stock_snapshot s
+            LEFT JOIN mdm_material_map m ON m.sap_code = s.sap_code
+            WHERE m.sap_code IS NULL AND COALESCE(s.sap_code, '') != ''
+            GROUP BY s.sap_code
+            ORDER BY total_qty DESC, s.sap_code ASC
+            """
+        ).fetchall()
 
     wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "缺失主数据映射清单"
-    headers = ["SAP物料编码", "SAP领料描述", "出现领料行数", "库位", "最近关联领料单号", "最近领料日期"]
-    ws.append(headers)
     h_fill = PatternFill(start_color="1D4ED8", end_color="1D4ED8", fill_type="solid")
     h_font = Font(color="FFFFFF", bold=True)
+
+    ws_stk = wb.active
+    ws_stk.title = "库存缺主数据映射清单"
+    stk_headers = ["SAP物料编码", "库存快照图号", "分布库位", "当前库存合计", "单位", "最近同步时间"]
+    ws_stk.append(stk_headers)
+    for col_idx in range(1, len(stk_headers) + 1):
+        cell = ws_stk.cell(row=1, column=col_idx)
+        cell.fill = h_fill
+        cell.font = h_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    for r in stock_rows:
+        ws_stk.append([
+            _sanitize_excel_cell(r["sap_code"] or ""),
+            _sanitize_excel_cell(r["design_code"] or ""),
+            _sanitize_excel_cell(r["storage_locs"] or ""),
+            float(r["total_qty"] or 0),
+            _sanitize_excel_cell(r["unit"] or ""),
+            _sanitize_excel_cell(r["synced_at"] or ""),
+        ])
+    for col_idx, width in enumerate((22, 24, 14, 14, 8, 20), start=1):
+        ws_stk.column_dimensions[openpyxl.utils.get_column_letter(col_idx)].width = width
+
+    ws = wb.create_sheet(title="领料缺主数据映射清单")
+    headers = ["SAP物料编码", "SAP领料描述", "出现领料行数", "库位", "最近关联领料单号", "最近领料日期"]
+    ws.append(headers)
     for col_idx in range(1, len(headers) + 1):
         cell = ws.cell(row=1, column=col_idx)
         cell.fill = h_fill
@@ -5372,12 +5577,12 @@ def export_missing_mdm_excel(user: dict = Depends(require_module("sync"))):
         cell.alignment = Alignment(horizontal="center", vertical="center")
     for r in rows:
         ws.append([
-            r["sap_code"],
-            r["material_desc"],
+            _sanitize_excel_cell(r["sap_code"] or ""),
+            _sanitize_excel_cell(r["material_desc"] or ""),
             int(r["record_cnt"] or 0),
-            r["storage_loc"],
-            r["latest_pick_no"],
-            r["latest_create_date"],
+            _sanitize_excel_cell(r["storage_loc"] or ""),
+            _sanitize_excel_cell(r["latest_pick_no"] or ""),
+            _sanitize_excel_cell(r["latest_create_date"] or ""),
         ])
     for col_idx, width in enumerate((22, 42, 14, 10, 18, 16), start=1):
         ws.column_dimensions[openpyxl.utils.get_column_letter(col_idx)].width = width

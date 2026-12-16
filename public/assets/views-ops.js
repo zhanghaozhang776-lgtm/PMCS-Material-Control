@@ -425,7 +425,7 @@
         : state.pickProject && state.pickProject !== "ALL"
         ? state.pickProject
         : projects[0] || "HB";
-    const defLoc = getConcreteLoc(state.storageLoc);
+    const defLoc = getConcreteLoc(opts.storageLoc || state.storageLoc);
     const plants = state.sapDefaults?.plants?.length ? state.sapDefaults.plants : ["3300"];
     const defPlant = state.sapDefaults?.default_plant || plants[0] || "3300";
     const mvTypes = state.sapDefaults?.editable_movement_types?.length
@@ -458,16 +458,26 @@
     if (opts.initialMaterial) {
       const norm = normalizeMaterialForFlow(opts.initialMaterial);
       if (norm && norm.sap_code) {
+        const initQty = Number(opts.initialQty || 0);
         flowLines.push({
           ...norm,
-          req_qty: norm.max_for_project > 0 ? Math.min(1, norm.max_for_project) : 1,
+          req_qty: initQty > 0 ? initQty : (norm.max_for_project > 0 ? Math.min(1, norm.max_for_project) : 1),
           batch_no: "",
-          remark: "",
+          remark: opts.initialRemark || "",
         });
       }
     }
 
+    const userHasSapCred = Boolean((state.user?.sap_username || "").trim() && state.user?.has_sap_pwd);
+    const sapCredWarnHtml = userHasSapCred
+      ? ""
+      : `<div id="nf-sap-cred-warn" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 12px;margin-bottom:12px;border-radius:var(--radius-lg);background:var(--color-status-yellow-bg);border:1px solid rgba(217,119,6,0.34);color:var(--color-status-yellow-fg);font-size:12.5px;">
+           <div><b>尚未绑定个人 SAP 凭证：</b>当前仅可点击「仅创建（暂不执行 SAP）」保存草稿；自动推入 SAP 提单需先绑定本人 SAP 账号与密码。</div>
+           <button type="button" class="btn btn-xs btn-primary" id="nf-bind-sap-btn">立即绑定 SAP 凭证</button>
+         </div>`;
+
     const bodyHtml = `
+      ${sapCredWarnHtml}
       <div class="sap-grid">
         <label class="field">
           <span>领用项目 <b>*</b></span>
@@ -580,6 +590,12 @@
         <button type="button" class="btn btn-primary" id="nf-submit">提交并执行 SAP</button>`,
     });
     if (!m) return;
+    if ($("#nf-bind-sap-btn")) {
+      $("#nf-bind-sap-btn").onclick = () => {
+        closeModal();
+        if (typeof PMCS.openSapCredModal === "function") PMCS.openSapCredModal();
+      };
+    }
 
     function syncSpecialFields() {
       const sp = $("#nf-sp").value;
@@ -970,6 +986,11 @@
         return;
       }
 
+      if (autoDispatchSap && !((state.user?.sap_username || "").trim() && state.user?.has_sap_pwd)) {
+        toast("尚未绑定个人 SAP 账号与密码，无法自动推入 SAP；请先绑定 SAP 凭证或点击「仅创建（暂不执行 SAP）」", "warn");
+        return;
+      }
+
       const submitBtn = $("#nf-submit");
       const draftBtn = $("#nf-save-draft");
       if (submitBtn) submitBtn.disabled = true;
@@ -1017,6 +1038,8 @@
           });
           renderFlowLines();
           toast(err.message || "存在 SAP 未过账卡单，请勾选确认后提交", "warn");
+        } else if (err.payload && err.payload.code === "MISSING_SAP_CRED") {
+          toast(err.message || "尚未绑定个人 SAP 凭证，请先绑定后再自动推送 SAP", "warn");
         } else {
           toast(err.message, "error");
         }
@@ -1585,6 +1608,8 @@
         </div>
       </div>
 
+      <div id="pf-borrow-notice"></div>
+
       <div class="toolbar">
         <select id="pf-status" style="min-width:150px;">
           <option value="ALL">全部状态</option>
@@ -2068,6 +2093,38 @@
     };
 
     await loadData();
+
+    // 若当前用户近期有已批准的特批借调，顶部提示并支持一键带参新建领料单
+    try {
+      const mbRes = await api("/api/borrows/my-approved?days=14");
+      const mbList = mbRes.items || [];
+      const noticeEl = $("#pf-borrow-notice");
+      if (noticeEl && mbList.length) {
+        const latest = mbList[0];
+        noticeEl.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 14px;margin-bottom:12px;border-radius:var(--radius-xl);background:var(--color-status-green-bg,rgba(22,163,74,0.08));border:1px solid rgba(22,163,74,0.28);font-size:12.5px;">
+            <div><b>特批借调已批准：</b>您近 14 天有 <b>${mbList.length}</b> 笔借调已获批（最新：${esc(latest.from_project)} → <b>${esc(latest.to_project)}</b> · <span class="mono">${esc(latest.design_code || latest.sap_code)}</span> × ${fmt(latest.req_qty)}），额度已划入项目预留。</div>
+            <button type="button" class="btn btn-xs btn-primary" id="pf-borrow-pick-btn">按最新借调去领料</button>
+          </div>`;
+        const bPickBtn = $("#pf-borrow-pick-btn");
+        if (bPickBtn) {
+          bPickBtn.onclick = async () => {
+            try {
+              const det = await api(`/api/materials/detail?code=${encodeURIComponent(latest.sap_code)}&storage_loc=${encodeURIComponent(latest.storage_loc || "1001")}&project_code=${encodeURIComponent(latest.to_project || "")}`);
+              await openPickingFlowModal(loadData, {
+                projectCode: latest.to_project,
+                storageLoc: latest.storage_loc || "1001",
+                initialMaterial: det,
+                initialQty: Number(latest.req_qty || 1),
+                initialRemark: `特批借调#${latest.id}(${latest.from_project}→${latest.to_project})`,
+              });
+            } catch (e) {
+              toast(e.message || "加载物料详情失败", "error");
+            }
+          };
+        }
+      }
+    } catch (_) {}
   }
 
   // ==================== 5. Reservations View + Modals + Logs Drawer ====================
@@ -2617,11 +2674,18 @@
       const panel = $("#sp-panel");
       if (!panel) return;
       let curQ = "";
+      let curMinAge = 0;
       panel.innerHTML = `
         <div class="toolbar">
+          <select id="unp-age" style="min-width:130px;">
+            <option value="0">全部账龄</option>
+            <option value="7">超 7 天（预警）</option>
+            <option value="30">超 30 天（僵尸单）</option>
+          </select>
           <div id="unp-sf-slot"></div>
           <button type="button" class="btn btn-sm btn-tonal" id="unp-go">查询</button>
           <button type="button" class="btn btn-sm" id="unp-reset">重置</button>
+          <button type="button" class="btn btn-sm" id="unp-export" style="margin-left:auto;">${ICONS.download}<span>导出催办清单 (.xlsx)</span></button>
         </div>
         <div id="unp-summary" class="chart-chips" style="margin:0 0 12px;"></div>
         <div id="unp-dt"></div>`;
@@ -2636,25 +2700,29 @@
       let dt = null;
       async function loadUnposted() {
         curQ = (sf ? sf.getValue() : curQ).trim();
+        curMinAge = Number($("#unp-age")?.value || 0);
         const res = await api(
-          `/api/picking/unposted?storage_loc=${encodeURIComponent(state.storageLoc)}&q=${encodeURIComponent(curQ)}`
+          `/api/picking/unposted?storage_loc=${encodeURIComponent(state.storageLoc)}&q=${encodeURIComponent(curQ)}&min_age_days=${curMinAge}`
         );
         const items = res.items || [];
+        const sm = res.summary || { total: items.length, over_7d: 0, over_30d: 0 };
 
         const byUser = new Map();
         items.forEach((r) => {
           const k = r.applicant_name || "未填写";
           byUser.set(k, (byUser.get(k) || 0) + 1);
         });
-        const topUsers = Array.from(byUser.entries()).sort((a, b) => b[1] - a[1]).slice(0, 5);
+        const topUsers = Array.from(byUser.entries()).sort((a, b) => b[1] - a[1]).slice(0, 4);
         const sumEl = $("#unp-summary");
         if (sumEl) {
           sumEl.innerHTML =
-            `<div class="chart-chip"><div class="chart-chip-lbl"><span class="sq" style="background:var(--a-red);"></span>活跃未过账卡单</div><b>${items.length} 条</b></div>` +
+            `<div class="chart-chip"><div class="chart-chip-lbl"><span class="sq" style="background:var(--a-red);"></span>活跃卡单</div><b>${sm.total} 条</b></div>` +
+            `<div class="chart-chip"><div class="chart-chip-lbl"><span class="sq" style="background:#dc2626;"></span>超 30 天</div><b style="color:var(--color-text-error-primary);">${sm.over_30d || 0} 条</b></div>` +
+            `<div class="chart-chip"><div class="chart-chip-lbl"><span class="sq" style="background:var(--a-amber);"></span>超 7 天</div><b>${sm.over_7d || 0} 条</b></div>` +
             topUsers
               .map(
                 ([u, cnt]) =>
-                  `<div class="chart-chip"><div class="chart-chip-lbl"><span class="sq" style="background:var(--a-amber);"></span>${esc(u)}</div><b>${cnt} 单</b></div>`
+                  `<div class="chart-chip"><div class="chart-chip-lbl"><span class="sq" style="background:var(--a-blue,#2563eb);"></span>${esc(u)}</div><b>${cnt} 单</b></div>`
               )
               .join("");
         }
@@ -2675,7 +2743,7 @@
                 label: "物料编码",
                 render: (r) =>
                   CellStack(esc(r.design_code || r.sap_code), esc(r.sap_code), {
-                    maxWidth: "158px",
+                    maxWidth: "152px",
                     mono: true,
                     subMono: true,
                     title: `${r.design_code || ""} / ${r.sap_code || ""}`,
@@ -2684,17 +2752,28 @@
               {
                 key: "master_name",
                 label: "物料描述",
-                render: (r) => CellTrunc(r.master_name || r.material_desc || "-", { maxWidth: "190px" }),
+                render: (r) => CellTrunc(r.master_name || r.material_desc || "-", { maxWidth: "175px" }),
               },
               { key: "storage_loc", label: "库位", render: (r) => Chip(r.storage_loc || "-", "neutral", "caption") },
               { key: "pick_qty", label: "数量", thClass: "col-num", tdClass: "num", sortVal: (r) => Number(r.pick_qty || 0), render: (r) => `<span class="num ${Number(r.pick_qty || 0) === 0 ? "num-zero" : "num-red"}">${fmt(r.pick_qty)}</span>` },
-              { key: "applicant_name", label: "申请人", render: (r) => CellTrunc(r.applicant_name || "-", { maxWidth: "100px" }) },
+              { key: "applicant_name", label: "申请人", render: (r) => CellTrunc(r.applicant_name || "-", { maxWidth: "88px" }) },
               {
                 key: "approval_status",
                 label: "审批状态",
                 render: (r) => Chip(r.approval_status || "待审批", String(r.approval_status || "").includes("批准") ? "lime" : "yellow", "caption"),
               },
-              { key: "order_no", label: "生产订单", render: (r) => CellTrunc(r.order_no || "-", { maxWidth: "115px", mono: true }) },
+              {
+                key: "age_days",
+                label: "账龄",
+                sortVal: (r) => Number(r.age_days ?? -1),
+                filterVal: (r) => (r.age_level === "critical" ? "超30天" : r.age_level === "warn" ? "超7天" : "7天内"),
+                render: (r) => {
+                  const d = r.age_days;
+                  if (d === null || d === undefined) return `<span class="muted">-</span>`;
+                  const tone = r.age_level === "critical" ? "rose" : r.age_level === "warn" ? "yellow" : "neutral";
+                  return Chip(`${d}天`, tone, "caption", `创建于 ${r.create_date || "-"}`);
+                },
+              },
               { key: "create_date", label: "创建日期", render: (r) => `<span class="muted tabular-nums" style="font-size:12px;">${esc(r.create_date || "-")}</span>` },
               {
                 key: "_ops",
@@ -2721,11 +2800,22 @@
       }
 
       $("#unp-go").onclick = loadUnposted;
+      $("#unp-age").onchange = loadUnposted;
       $("#unp-reset").onclick = () => {
         if (sf) sf.setValue("");
         curQ = "";
+        curMinAge = 0;
+        if ($("#unp-age")) $("#unp-age").value = "0";
         if (dt) dt.clearColFilters({ silent: true });
         loadUnposted();
+      };
+      $("#unp-export").onclick = async () => {
+        const btn = $("#unp-export");
+        await withButtonLock(btn, async () => {
+          const qs = `storage_loc=${encodeURIComponent(state.storageLoc)}&q=${encodeURIComponent((sf ? sf.getValue() : curQ).trim())}&min_age_days=${Number($("#unp-age")?.value || 0)}`;
+          await PMCS.downloadAuthedFile(`/api/picking/unposted/export?${qs}`, "SAP未过账卡单催办清单.xlsx");
+          toast("已导出未过账卡单催办清单", "ok");
+        }, "导出中…");
       };
       await loadUnposted();
     }
@@ -3187,6 +3277,7 @@
               render: (r) => `
                 <div class="row-ops">
                   ${isAdmin() && r.status === "PENDING" ? `<button type="button" class="btn btn-xs btn-tonal" data-bact="APPROVE" data-bid="${r.id}">批准</button>` : ""}
+                  ${r.status === "APPROVED" && hasPerm("picking") ? `<button type="button" class="btn btn-xs btn-tonal" data-b-pick="${r.id}">去领料</button>` : ""}
                   <button type="button" class="btn-icon-sm" data-b-view="${r.id}" data-tip="查看借调详情">${ICONS.eye}</button>
                   ${isAdmin() && r.status === "PENDING" ? `<button type="button" class="btn-icon-sm" data-b-more="${r.id}" data-tip="更多操作">${ICONS.more}</button>` : ""}
                 </div>`,
@@ -3249,13 +3340,40 @@
                   isAdmin() && row.status === "PENDING"
                     ? `<button type="button" class="btn btn-sm" id="dr-b-rej" style="color:var(--color-text-error-primary);">驳回</button>
                        <button type="button" class="btn btn-sm btn-primary" id="dr-b-ok">批准借调</button>`
+                    : row.status === "APPROVED" && hasPerm("picking")
+                    ? `<button type="button" class="btn btn-sm btn-primary" id="dr-b-pick">按此借调新建领料单</button>`
                     : "",
               });
               const okBtn = $("#dr-b-ok");
               const rejBtn = $("#dr-b-rej");
+              const pickBtn = $("#dr-b-pick");
               if (okBtn) okBtn.onclick = () => reviewBorrow(row, "APPROVE", okBtn);
               if (rejBtn) rejBtn.onclick = () => reviewBorrow(row, "REJECT", rejBtn);
+              if (pickBtn) pickBtn.onclick = () => openPickingForBorrow(row);
             };
+            const openPickingForBorrow = async (row) => {
+              try {
+                const det = await api(
+                  `/api/materials/detail?code=${encodeURIComponent(row.sap_code)}&storage_loc=${encodeURIComponent(row.storage_loc || "1001")}&project_code=${encodeURIComponent(row.to_project || "")}`
+                );
+                closeDrawer();
+                await openPickingFlowModal(() => { if (PMCS.navigate) PMCS.navigate("picking"); }, {
+                  projectCode: row.to_project,
+                  storageLoc: row.storage_loc || "1001",
+                  initialMaterial: det,
+                  initialQty: Number(row.req_qty || 1),
+                  initialRemark: `特批借调#${row.id}(${row.from_project}→${row.to_project})`,
+                });
+              } catch (err) {
+                toast(err.message || "打开领料单失败", "error");
+              }
+            };
+            bodyEl.querySelectorAll("[data-b-pick]").forEach((btn) => {
+              btn.onclick = () => {
+                const row = curItems.find((x) => String(x.id) === btn.dataset.bPick);
+                if (row) openPickingForBorrow(row);
+              };
+            });
             bodyEl.querySelectorAll("[data-b-view]").forEach((el) => {
               el.onclick = () => {
                 const row = curItems.find((x) => String(x.id) === el.dataset.bView);
@@ -3390,9 +3508,67 @@
       if (!panel) return;
 
       if (activeTab === "variance") {
-        mountDataTable(panel, {
+        const openAlerts = alerts.filter((a) => a.alert_status === "OPEN");
+        let selectedIds = new Set();
+        panel.innerHTML = `
+          ${
+            isAdmin() && openAlerts.length
+              ? `<div class="toolbar" style="margin-bottom:10px;justify-content:space-between;">
+                   <span class="muted" style="font-size:12.5px;">当前有 <b>${openAlerts.length}</b> 条未处理库存异动预警，勾选后可批量核查销警</span>
+                   <div style="display:flex;gap:8px;align-items:center;">
+                     <button type="button" class="btn btn-sm btn-tonal" id="au-batch-sel" disabled>批量销警选中 (0)</button>
+                     <button type="button" class="btn btn-sm" id="au-batch-all">全部未处理一键销警 (${openAlerts.length})</button>
+                   </div>
+                 </div>`
+              : ""
+          }
+          <div id="au-var-dt"></div>`;
+        const doBatchResolve = async (ids, label) => {
+          const openTargetIds = ids.filter((id) => openAlerts.some((a) => Number(a.id) === Number(id)));
+          if (!openTargetIds.length) {
+            toast("所选记录中没有未处理预警", "warn");
+            return;
+          }
+          const note = await openPromptModal({
+            title: "批量核查销警",
+            message: `确认将 ${label}（共 ${openTargetIds.length} 条未处理预警）标记为已核查？`,
+            label: "核查处理说明",
+            defaultValue: "已核实为正常 SAP 发料/盘点差异",
+            required: true,
+            confirmText: "确认批量销警",
+          });
+          if (note === null) return;
+          try {
+            const res = await api("/api/alerts/variance/batch-resolve", {
+              method: "POST",
+              body: { ids: openTargetIds, handled_note: note },
+            });
+            toast(`已批量销警 ${res.resolved_count ?? openTargetIds.length} 条预警`, "ok");
+            if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+            await fetchAll();
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        };
+        if ($("#au-batch-sel")) {
+          $("#au-batch-sel").onclick = () => doBatchResolve(Array.from(selectedIds).map(Number), "已勾选预警");
+        }
+        if ($("#au-batch-all")) {
+          $("#au-batch-all").onclick = () => doBatchResolve(openAlerts.map((a) => Number(a.id)), "全部未处理预警");
+        }
+        mountDataTable($("#au-var-dt"), {
           stateKey: "audit_variance",
           pageSize: 20,
+          selectable: isAdmin(),
+          onSelectionChange: (selSet) => {
+            selectedIds = new Set(selSet || []);
+            const openSelCnt = Array.from(selectedIds).filter((id) => openAlerts.some((a) => String(a.id) === String(id))).length;
+            const bSel = $("#au-batch-sel");
+            if (bSel) {
+              bSel.disabled = openSelCnt === 0;
+              bSel.textContent = `批量销警选中 (${openSelCnt})`;
+            }
+          },
           totalLabel: "异常减量预警",
           searchPlaceholder: "搜索物料编码 / 名称 / 库位…",
           searchKeys: ["design_code", "sap_code", "material_name", "storage_loc", "handled_note"],

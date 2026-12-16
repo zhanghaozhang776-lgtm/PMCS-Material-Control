@@ -242,6 +242,27 @@ def import_material_summary_workbook(path: Path, force: bool = False) -> dict:
             stats["sheets"].append("AI-Material Data")
 
         if agg is not None:
+            # 用同批次 SAP Picking 中已过账（posted_flag='X'）记录对冲合理发料减量，大幅降低异动预警误报
+            sap_posted_by_key: dict[tuple[str, str], list[tuple[str, float]]] = {}
+            if pick_rows:
+                for pr in pick_rows:
+                    if pr[5] == "X":  # posted_flag
+                        p_loc = pr[11] or "1001"
+                        p_sap = pr[12] or ""
+                        p_qty = float(pr[15] or pr[14] or 0)
+                        p_date = str(pr[20] or pr[19] or "").strip().replace(".", "-").replace("/", "-")[:10]
+                        if p_sap and p_qty > 0:
+                            sap_posted_by_key.setdefault((p_sap, p_loc), []).append((p_date, p_qty))
+
+            def _sap_posted_since(sap_c: str, sloc: str, since_ts: str) -> float:
+                since_day = str(since_ts or "")[:10]
+                if not since_day:
+                    return 0.0
+                return round(
+                    sum(q for d, q in sap_posted_by_key.get((sap_c, sloc), []) if d and d >= since_day),
+                    4,
+                )
+
             old_rows = conn.execute("SELECT sap_code, storage_loc, sap_qty, synced_at FROM sap_stock_snapshot").fetchall()
             old_map = {(x["sap_code"], x["storage_loc"]): (float(x["sap_qty"] or 0), x["synced_at"]) for x in old_rows}
             prev_pos_cnt = sum(1 for v in old_map.values() if v[0] > 0)
@@ -255,15 +276,16 @@ def import_material_summary_workbook(path: Path, force: bool = False) -> dict:
                 prev_sync = old_map.get((sap_code, loc), (info["qty"], None))[1]
 
                 if prev_sync and info["qty"] < prev_qty:
-                    cur_issued = conn.execute(
+                    cur_issued = float(conn.execute(
                         """
                         SELECT COALESCE(SUM(req_qty), 0) AS q
                         FROM issue_permit
                         WHERE sap_code = ? AND storage_loc = ? AND status = 'SUCCESS' AND updated_at >= ?
                         """,
                         (sap_code, loc, prev_sync),
-                    ).fetchone()["q"]
-                    unexplained = round((prev_qty - cur_issued) - info["qty"], 4)
+                    ).fetchone()["q"] or 0)
+                    explained = max(cur_issued, _sap_posted_since(sap_code, loc, prev_sync))
+                    unexplained = round((prev_qty - explained) - info["qty"], 4)
                     if unexplained > 0.0001:
                         conn.execute(
                             """
@@ -271,7 +293,7 @@ def import_material_summary_workbook(path: Path, force: bool = False) -> dict:
                                 sap_code, storage_loc, prev_qty, platform_issued_qty, curr_qty, unexplained_drop, alert_status, detected_at
                             ) VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?)
                             """,
-                            (sap_code, loc, prev_qty, cur_issued, info["qty"], unexplained, ts),
+                            (sap_code, loc, prev_qty, explained, info["qty"], unexplained, ts),
                         )
                         alerts_added += 1
 
@@ -299,15 +321,16 @@ def import_material_summary_workbook(path: Path, force: bool = False) -> dict:
                 if (sap_code, loc) in agg or prev_qty <= 0:
                     continue
                 if prev_sync:
-                    cur_issued = conn.execute(
+                    cur_issued = float(conn.execute(
                         """
                         SELECT COALESCE(SUM(req_qty), 0) AS q
                         FROM issue_permit
                         WHERE sap_code = ? AND storage_loc = ? AND status = 'SUCCESS' AND updated_at >= ?
                         """,
                         (sap_code, loc, prev_sync),
-                    ).fetchone()["q"]
-                    unexplained = round((prev_qty - cur_issued) - 0.0, 4)
+                    ).fetchone()["q"] or 0)
+                    explained = max(cur_issued, _sap_posted_since(sap_code, loc, prev_sync))
+                    unexplained = round((prev_qty - explained) - 0.0, 4)
                     if unexplained > 0.0001:
                         conn.execute(
                             """
@@ -315,7 +338,7 @@ def import_material_summary_workbook(path: Path, force: bool = False) -> dict:
                                 sap_code, storage_loc, prev_qty, platform_issued_qty, curr_qty, unexplained_drop, alert_status, detected_at
                             ) VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?)
                             """,
-                            (sap_code, loc, prev_qty, cur_issued, 0.0, unexplained, ts),
+                            (sap_code, loc, prev_qty, explained, 0.0, unexplained, ts),
                         )
                         alerts_added += 1
                 conn.execute(

@@ -63,7 +63,7 @@
             count: hasPerm("unposted") ? state.kpi.unposted_picking || 0 : 0,
             danger: true,
           },
-          { id: "borrows", label: "特批借调审批", ic: ICONS.borrows, perm: "borrows", count: state.kpi.pending_borrow || 0 },
+          { id: "borrows", label: "特批借调审批", ic: ICONS.borrows, perm: "borrows", count: state.kpi.pending_borrow || 0, danger: (state.kpi.pending_borrow || 0) > 0 },
           {
             id: "audit",
             label: "领料留痕与预警",
