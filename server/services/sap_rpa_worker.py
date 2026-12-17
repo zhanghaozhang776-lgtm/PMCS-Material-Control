@@ -984,6 +984,103 @@ def _select_sap_logon_system(logon_hwnd: int, sys_name: str, target_tag: str = "
     return sys_name or "默认系统"
 
 
+def _handle_multi_logon_dialog(ml_hwnd: int, target_tag: str = "") -> bool:
+    """
+    处理 SAP「多次登录许可证信息」弹窗：
+    - 严格选择第 2 项「继续此登录，但是不结束系统中的其他任何登录。」（绝不误选第 1 项踢掉其他电脑，也绝不按 {DOWN} 误跳到第 3 项「终止此次登录」）；
+    - 点击确认（优先 {ENTER} / Win32 绿色对勾按钮），并确认弹窗已关闭。
+    """
+    if not wa.is_window_alive(ml_hwnd):
+        return False
+    _rpa_log("检测到「多次登录许可证信息」弹窗，准备选择「继续此登录（不结束其他登录）」并确认", target=target_tag)
+    wa.focus_window(ml_hwnd)
+    wa.bring_to_front(ml_hwnd)
+    time.sleep(0.30)
+
+    try:
+        img, (wl, wt, wr, wb) = wa.capture_window_pil(ml_hwnd)
+        items = ocr.ocr_image(img)
+        radio2 = None
+        # 优先精确匹配第 2 项的独有关键字（严格排除第 1 项「并结束」与第 3 项「终止」）
+        for kw in ("但是不结束", "不结束系统", "不结束", "withoutending"):
+            for it in items:
+                txt = (it.get("text") or "").replace(" ", "").lower()
+                if kw in txt and "并结束" not in txt and "终止" not in txt:
+                    radio2 = it
+                    break
+            if radio2:
+                break
+        # 次选：若出现两条含「继续此登录」的选项，按纵坐标排序选第 2 条（下方那条即为不结束其他登录）
+        if not radio2:
+            cands = [
+                it for it in items
+                if ("继续此登录" in (it.get("text") or "").replace(" ", "") or "continuewith" in (it.get("text") or "").replace(" ", "").lower())
+                and "终止" not in (it.get("text") or "")
+            ]
+            cands.sort(key=lambda x: x["cy"])
+            if len(cands) >= 2:
+                radio2 = cands[1]
+        if radio2:
+            # 点在该行偏左位置（兼顾单选圆圈与文字）
+            click_x = wl + max(14, int(radio2["x1"]) + 16)
+            click_y = wt + int(radio2["cy"])
+            wa.click(click_x, click_y)
+            _rpa_log(f"已点选「继续此登录，但是不结束其他登录」({click_x},{click_y})", target=target_tag)
+            time.sleep(0.30)
+        else:
+            # SAP 多次登录弹窗默认即选中第 2 项，未识别到文字时绝不按 {DOWN}（避免误选第 3 项终止登录）
+            _rpa_log("OCR 未匹配到第 2 项文本，保持 SAP 默认选中项（继续此登录但不结束其他登录）直接确认", target=target_tag)
+    except Exception as e:
+        _rpa_log(f"多次登录弹窗识别异常({e})，尝试保持默认选中直接确认", target=target_tag)
+
+    # 确认：1) 先试回车确认（最稳且不会误点红叉）；2) 若弹窗未关则点击左下/右下绿色对勾按钮
+    if wa.is_window_alive(ml_hwnd):
+        wa.focus_window(ml_hwnd)
+        time.sleep(0.15)
+        wa.send_keys("{ENTER}")
+        for _ in range(10):
+            if not wa.is_window_alive(ml_hwnd):
+                _rpa_log("「多次登录」弹窗已回车确认关闭", target=target_tag)
+                return True
+            time.sleep(0.15)
+
+    # 兜底：若回车未关，尝试 Win32 首个底部按钮（绿色对勾在红叉左侧）或底部右侧绿色对勾坐标
+    if wa.is_window_alive(ml_hwnd):
+        clicked_ok = False
+        try:
+            _, (wl_w, wt_w, wr_w, wb_w) = wa.capture_window_pil(ml_hwnd)
+        except Exception:
+            wl_w = wt_w = wr_w = wb_w = 0
+        try:
+            from pywinauto import Desktop
+            dlg = Desktop(backend="win32").window(handle=ml_hwnd)
+            btns = []
+            for c in dlg.descendants():
+                if c.class_name() == "Button":
+                    r = c.rectangle()
+                    if r.width() > 8 and r.height() > 8 and (wb_w <= 0 or r.top > wb_w - 80):
+                        btns.append((c, r.left))
+            if btns:
+                btns.sort(key=lambda x: x[1])
+                btns[0][0].click_input()
+                clicked_ok = True
+        except Exception:
+            pass
+        if not clicked_ok and (wr_w - wl_w) > 150 and (wb_w - wt_w) > 100:
+            try:
+                # 截图确认：底部栏右下角两个小图标为 [绿色对勾✓] [红叉✗]，绿色对勾位于右下角偏左约 (wr-42, wb-20)
+                wa.click(wr_w - 42, wb_w - 20)
+            except Exception:
+                pass
+        for _ in range(10):
+            if not wa.is_window_alive(ml_hwnd):
+                _rpa_log("「多次登录」弹窗已点击绿色对勾确认关闭", target=target_tag)
+                return True
+            time.sleep(0.15)
+
+    return not wa.is_window_alive(ml_hwnd)
+
+
 def _login_sap_account(sap_username: str, sap_password: str, cfg: dict, target_tag: str = "") -> int:
     """严格注销旧会话并以指定 SAP 账号密码登录，返回主窗口 hwnd"""
     if wa.is_locked():
@@ -1091,38 +1188,59 @@ def _login_sap_account(sap_username: str, sap_password: str, cfg: dict, target_t
     wa.send_keys("{ENTER}")
     time.sleep(1.5)
 
-    # 6. 处理“多次登录 / 许可证信息”弹窗（选择“继续此登录，不终止其它登录”）
-    for _ in range(8):
+    # 6 & 7. 统一轮询等待主界面就绪，并在整个等待窗口期内随时捕获「多次登录 / 许可证信息」弹窗
+    #        （避免 SAP 响应慢于 1.5s 时跳过弹窗检测导致卡死在登录界面超时）
+    main_win = None
+    ml_handled_cnt = 0
+    for tick in range(50):
         _check_stop()
+        # (a) 优先检测是否弹出「多次登录许可证信息」独立弹窗（覆盖慢弹出与连续弹出）
         ml = None
-        for w in wa.sap_windows():
-            if any(k in w.title for k in MULTI_LOGON_TITLES):
+        for w in wa.sap_windows(min_w=120, min_h=80, include_minimized=False):
+            if any(k in (w.title or "") for k in MULTI_LOGON_TITLES):
                 ml = w
                 break
         if ml:
-            _rpa_log("检测到「多次登录」弹窗，选择继续此登录", target=target_tag)
-            wa.focus_window(ml.hwnd)
-            try:
-                _click_ocr_text(ml.hwnd, "继续此登录", timeout=3)
-            except Exception:
-                wa.send_keys("{DOWN}")
-            time.sleep(0.2)
-            wa.send_keys("{ENTER}")
-            time.sleep(1.2)
-        else:
-            break
+            _handle_multi_logon_dialog(ml.hwnd, target_tag=target_tag)
+            ml_handled_cnt += 1
+            time.sleep(0.8)
+            continue
 
-    # 7. 等待主界面稳定（轻松访问 / Easy Access / 用户菜单）
-    main_win = None
-    for _ in range(30):
-        _check_stop()
+        # (b) 兜底：若 2.5s 后仍停留在纯 "SAP" 登录窗且未发现独立弹窗，用 OCR 检查是否内嵌了多次登录提示
+        if tick >= 5 and tick % 4 == 1 and wa.is_window_alive(login_win.hwnd):
+            try:
+                limg, (lwl, lwt, _, _) = wa.capture_window_pil(login_win.hwnd)
+                litems = ocr.ocr_image(limg)
+                lfull = "".join((x.get("text") or "").replace(" ", "") for x in litems)
+                if "多次登录" in lfull or "不结束系统中的其他" in lfull:
+                    _rpa_log("在登录主窗内检测到内嵌「多次登录」提示，自动点选继续此登录（不结束其他登录）", target=target_tag)
+                    r2 = next(
+                        (
+                            x for x in litems
+                            if any(k in (x.get("text") or "").replace(" ", "") for k in ("但是不结束", "不结束系统", "不结束"))
+                            and "并结束" not in (x.get("text") or "")
+                        ),
+                        None,
+                    )
+                    wa.focus_window(login_win.hwnd)
+                    if r2:
+                        wa.click(lwl + max(14, int(r2["x1"]) + 16), lwt + int(r2["cy"]))
+                        time.sleep(0.25)
+                    wa.send_keys("{ENTER}")
+                    ml_handled_cnt += 1
+                    time.sleep(1.0)
+                    continue
+            except Exception:
+                pass
+
+        # (c) 检查是否已进入主界面（轻松访问 / Easy Access / 用户菜单）
         for w in wa.sap_windows(min_w=240, min_h=150, include_minimized=False):
             if any(t in w.title for t in ("轻松访问", "Easy Access", "用户菜单")):
                 main_win = w
                 break
         if main_win:
             break
-        # 若有非 Logon、非弹窗且标题不再是纯 "SAP" 的主窗口也视为成功
+        # 若有非 Logon、非多次登录弹窗且标题不再是纯 "SAP" 的主窗口也视为成功
         for w in wa.sap_windows(min_w=240, min_h=150, include_minimized=False):
             if "SAP Logon" not in w.title and not any(k in w.title for k in MULTI_LOGON_TITLES) and w.title.strip() not in ("", "SAP"):
                 main_win = w
@@ -1131,7 +1249,7 @@ def _login_sap_account(sap_username: str, sap_password: str, cfg: dict, target_t
             break
         time.sleep(0.5)
     if not main_win:
-        raise RuntimeError(f"SAP 账号「{sap_username}」登录失败（请检查账号密码是否正确或账号是否被锁定）")
+        raise RuntimeError(f"SAP 账号「{sap_username}」登录失败（请检查账号密码是否正确、账号是否被锁定或多次登录弹窗是否阻塞）")
 
     wa.focus_window(main_win.hwnd, maximize=True)
     wa.wait_still(main_win.hwnd, stable_sec=0.8, timeout=15)
@@ -1150,6 +1268,9 @@ def _dismiss_stray_sap_dialogs(main_hwnd: int, target_tag: str = ""):
             break
         if not found:
             break
+        if any(k in (found.title or "") for k in MULTI_LOGON_TITLES):
+            _handle_multi_logon_dialog(found.hwnd, target_tag=target_tag)
+            continue
         _rpa_log(f"检测到残留 SAP 弹窗「{found.title}」，正在自动关闭", target=target_tag)
         try:
             wa.focus_window(found.hwnd)
