@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS sys_user (
     org_unit_code TEXT DEFAULT '',
     org_unit_name TEXT DEFAULT '',
     company_code TEXT DEFAULT '3300',
+    can_print_all_permits INTEGER NOT NULL DEFAULT 0,
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -412,6 +413,7 @@ def init_db():
             ("org_unit_code", "TEXT DEFAULT ''"),
             ("org_unit_name", "TEXT DEFAULT ''"),
             ("company_code", "TEXT DEFAULT '3300'"),
+            ("can_print_all_permits", "INTEGER NOT NULL DEFAULT 0"),
         ]:
             if col not in user_cols:
                 conn.execute(f"ALTER TABLE sys_user ADD COLUMN {col} {col_def}")

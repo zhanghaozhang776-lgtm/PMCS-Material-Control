@@ -438,7 +438,7 @@ def get_current_user(authorization: Optional[str] = Header(default=None)) -> dic
         raise HTTPException(status_code=401, detail="请先登录")
     with db_read() as conn:
         u = conn.execute(
-            "SELECT id, username, real_name, dept, role, sap_username, sap_client, is_active, password_hash, (sap_password_enc != '') AS has_sap_pwd FROM sys_user WHERE id = ?",
+            "SELECT id, username, real_name, dept, role, sap_username, sap_client, is_active, COALESCE(can_print_all_permits, 0) AS can_print_all_permits, password_hash, (sap_password_enc != '') AS has_sap_pwd FROM sys_user WHERE id = ?",
             (payload["uid"],),
         ).fetchone()
         if not u or not u["is_active"]:
@@ -458,11 +458,20 @@ def require_admin(user: dict = Depends(get_current_user)) -> dict:
     return user
 
 
+def _effective_user_permissions(user: dict) -> list[str]:
+    perms = list(get_role_permissions(user["role"]))
+    if int(user.get("can_print_all_permits") or 0) == 1:
+        for extra_m in ("picking", "sap-picking"):
+            if extra_m not in perms:
+                perms.append(extra_m)
+    return perms
+
+
 def require_module(mod: str):
     def _checker(user: dict = Depends(get_current_user)) -> dict:
         if user["role"] in ("ENGINEER_ADMIN", "ADMIN"):
             return user
-        perms = get_role_permissions(user["role"])
+        perms = _effective_user_permissions(user)
         if mod not in perms:
             raise HTTPException(status_code=403, detail=f"当前角色无权访问模块：{mod}")
         return user
@@ -473,7 +482,7 @@ def require_any_module(*mods: str):
     def _checker(user: dict = Depends(get_current_user)) -> dict:
         if user["role"] in ("ENGINEER_ADMIN", "ADMIN"):
             return user
-        perms = get_role_permissions(user["role"])
+        perms = _effective_user_permissions(user)
         if not any(m in perms for m in mods):
             raise HTTPException(status_code=403, detail="当前角色无权访问该物料接口")
         return user
@@ -709,7 +718,8 @@ def login(req: LoginReq, request: Request):
                 "sap_username": u["sap_username"],
                 "sap_client": u["sap_client"],
                 "has_sap_pwd": bool(u["sap_password_enc"]),
-                "permissions": get_role_permissions(u["role"]),
+                "can_print_all_permits": int(u["can_print_all_permits"] or 0),
+                "permissions": _effective_user_permissions(dict(u)),
             },
         }
 
@@ -717,7 +727,7 @@ def login(req: LoginReq, request: Request):
 @app.get("/api/auth/me")
 def me(user: dict = Depends(get_current_user)):
     u = dict(user)
-    u["permissions"] = get_role_permissions(u["role"])
+    u["permissions"] = _effective_user_permissions(u)
     return {"user": u}
 
 
@@ -780,6 +790,7 @@ def list_users(user: dict = Depends(require_admin)):
         rows = conn.execute(
             """
             SELECT id, username, real_name, dept, role, sap_username, sap_client, is_active,
+                   COALESCE(can_print_all_permits, 0) AS can_print_all_permits,
                    sap_applicant_id, hr_user_id, sap_dept_code, org_unit_code, org_unit_name, company_code,
                    (COALESCE(sap_password_enc, '') != '') AS has_sap_pwd, created_at, updated_at
             FROM sys_user ORDER BY id ASC
@@ -803,6 +814,7 @@ class UserCreateReq(BaseModel):
     org_unit_code: str = ""
     org_unit_name: str = ""
     company_code: str = "3300"
+    can_print_all_permits: int = 0
 
 
 @app.post("/api/admin/users")
@@ -853,14 +865,15 @@ def create_user(req: UserCreateReq, admin: dict = Depends(require_admin)):
                 INSERT INTO sys_user (
                     username, password_hash, real_name, dept, role, sap_username, sap_password_enc, sap_client,
                     sap_applicant_id, hr_user_id, sap_dept_code, org_unit_code, org_unit_name, company_code,
-                    is_active, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    can_print_all_permits, is_active, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     uname, hash_login_password(raw_pwd), rname, req.dept.strip(),
                     req.role, sap_user, enc, req.sap_client.strip() or "800",
                     req.sap_applicant_id.strip(), hr_id, req.sap_dept_code.strip(),
                     req.org_unit_code.strip(), req.org_unit_name.strip(), req.company_code.strip() or "3300",
+                    1 if int(req.can_print_all_permits or 0) else 0,
                     ts, ts,
                 ),
             )
@@ -1259,6 +1272,7 @@ class UserToggleReq(BaseModel):
     org_unit_code: Optional[str] = None
     org_unit_name: Optional[str] = None
     company_code: Optional[str] = None
+    can_print_all_permits: Optional[int] = None
 
 
 UserUpdateReq = UserToggleReq
@@ -1357,6 +1371,17 @@ def update_user(uid: int, req: UserToggleReq, admin: dict = Depends(require_admi
             val = getattr(req, fld, None)
             if val is not None:
                 conn.execute(f"UPDATE sys_user SET {fld}=?, updated_at=? WHERE id=?", (val.strip(), ts, uid))
+        if req.can_print_all_permits is not None:
+            v_print = 1 if int(req.can_print_all_permits) else 0
+            conn.execute("UPDATE sys_user SET can_print_all_permits=?, updated_at=? WHERE id=?", (v_print, ts, uid))
+            _record_admin_audit(
+                conn,
+                admin,
+                "USER_PRINT_ALL_PERM",
+                [uid],
+                [str(target["username"])],
+                f"{'开启' if v_print else '关闭'}跨人查看并打印全员领料单 PDF/纸质单权限",
+            )
     return {"ok": True}
 
 
@@ -3312,7 +3337,7 @@ def list_permits(status: str = "", project_code: str = "", q: str = "", limit: i
     with db_read() as conn:
         where_sql = "WHERE 1=1"
         params = []
-        if str(user.get("role") or "").upper() == "DESIGNER":
+        if str(user.get("role") or "").upper() == "DESIGNER" and not int(user.get("can_print_all_permits") or 0):
             where_sql += " AND p.applicant_id = ?"
             params.append(int(user["id"]))
         if status and status != "ALL":
@@ -3426,7 +3451,11 @@ def view_permit_pdf(permit_no: str, user: dict = Depends(get_current_user)):
             ).fetchone()
         if not p:
             raise HTTPException(status_code=404, detail="流程单不存在")
-        if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") and int(p["applicant_id"] or 0) != int(user["id"]):
+        if (
+            user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE")
+            and not int(user.get("can_print_all_permits") or 0)
+            and int(p["applicant_id"] or 0) != int(user["id"])
+        ):
             detail_msg = "仅可查看或操作本人提交的领料单" if str(user.get("role") or "").upper() == "DESIGNER" else "无权查看他人领料单 PDF"
             raise HTTPException(status_code=403, detail=detail_msg)
         rel = (p["sap_pdf_path"] or "").strip()
@@ -3492,8 +3521,13 @@ def _is_remote_robot_online() -> bool:
 def _check_pick_no_access(user: dict, safe_no: str, perms: list[str]) -> None:
     role = str(user.get("role") or "").upper()
     uid = int(user.get("id") or 0)
-    # 凡拥有「SAP 领料与卡单」(sap-picking) / 「未过账卡单」(unposted) 权限或管理员/仓管，均可查看/导出/打印列表里任意已批准领料单
-    if role in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") or "sap-picking" in perms or "unposted" in perms:
+    # 凡管理员/仓管、单独开启「代打全员领料单」权限的专员、或拥有「SAP 领料与卡单」(sap-picking) 权限的角色，均可查看/导出/打印列表里任意已批准领料单
+    if (
+        role in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE")
+        or int(user.get("can_print_all_permits") or 0) == 1
+        or "sap-picking" in perms
+        or "unposted" in perms
+    ):
         return
     if role == "DESIGNER":
         real_name = str(user.get("real_name") or "").strip()
@@ -3534,7 +3568,7 @@ def view_sap_picking_pdf(
     user: dict = Depends(get_current_user),
 ):
     """在线预览或直接导出任意 SAP 领料单号（含历史领料单/未过账卡单/新提流程单）的 PDF"""
-    perms = get_role_permissions(user["role"])
+    perms = _effective_user_permissions(user)
     if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") and not any(m in perms for m in ("sap-picking", "unposted", "picking")):
         raise HTTPException(status_code=403, detail="当前角色无权查看 SAP 领料单 PDF")
     safe_no = _sanitize_pick_no(pick_no)
@@ -3635,7 +3669,7 @@ def trigger_sap_picking_pdf_fetch(
     user: dict = Depends(get_current_user),
 ):
     """一键按领料单号调起 SAP（优先通知在线独立助手，否则本机执行）查询并导出领料单 PDF（仅审批通过后允许导出）"""
-    perms = get_role_permissions(user["role"])
+    perms = _effective_user_permissions(user)
     if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") and not any(m in perms for m in ("sap-picking", "unposted", "picking")):
         raise HTTPException(status_code=403, detail="当前角色无权触发 SAP 领料单导出")
     safe_no = _sanitize_pick_no(pick_no)
@@ -3740,7 +3774,7 @@ def trigger_sap_picking_pdf_fetch(
 @app.get("/api/sap-picking/fetch-pdf/{pick_no}/status")
 def get_sap_picking_pdf_status(pick_no: str, user: dict = Depends(get_current_user)):
     """查询指定领料单号 PDF 的导出状态"""
-    perms = get_role_permissions(user["role"])
+    perms = _effective_user_permissions(user)
     if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") and not any(m in perms for m in ("sap-picking", "unposted", "picking")):
         raise HTTPException(status_code=403, detail="当前角色无权查询 SAP 领料单 PDF 状态")
     safe_no = _sanitize_pick_no(pick_no)
@@ -3778,7 +3812,7 @@ def trigger_sap_picking_paper_print(
     user: dict = Depends(get_current_user),
 ):
     """手动触发将已批准领料单发送至远端 SAP 助手连接的实体打印机打印纸质单（方式 B：有缓存 PDF 3秒直打，无缓存先拉 PDF 再直打）"""
-    perms = get_role_permissions(user["role"])
+    perms = _effective_user_permissions(user)
     if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") and not any(m in perms for m in ("sap-picking", "unposted", "picking")):
         raise HTTPException(status_code=403, detail="当前角色无权触发领料单打印")
     safe_no = _sanitize_pick_no(pick_no)
@@ -3846,7 +3880,7 @@ def trigger_sap_picking_paper_print(
 @app.get("/api/sap-picking/print-paper/{pick_no}/status")
 def get_sap_picking_paper_print_status(pick_no: str, user: dict = Depends(get_current_user)):
     """查询指定领料单号纸质打印状态"""
-    perms = get_role_permissions(user["role"])
+    perms = _effective_user_permissions(user)
     if user["role"] not in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") and not any(m in perms for m in ("sap-picking", "unposted", "picking")):
         raise HTTPException(status_code=403, detail="当前角色无权查询打印状态")
     safe_no = _sanitize_pick_no(pick_no)

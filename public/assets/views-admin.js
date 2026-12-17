@@ -975,6 +975,10 @@
                 <span>${isEdit ? "PMCS 平台登录密码（已设置 · 不可查看，留空不变）" : "PMCS 平台登录密码 <b>*</b>"}</span>
                 <input type="password" id="ue-pwd" value="" placeholder="${isEdit ? "已安全加密，不可查看；如需重设请直接输入新密码" : "请自定义平台登录密码（至少 4 位）"}" autocomplete="new-password">
               </label>
+              <label class="check full" style="margin-top:4px;">
+                <input type="checkbox" id="ue-print-all" ${Number(u?.can_print_all_permits) ? "checked" : ""}>
+                <span>允许查看并打印其他人提交的领料单 PDF / 纸质单（专职打单领料权限，不可作废或执行他人草稿）</span>
+              </label>
             </div>
           </div>
 
@@ -1089,6 +1093,7 @@
               company_code: $("#ue-comp").value.trim() || "3300",
               org_unit_code: $("#ue-org-code").value.trim(),
               org_unit_name: $("#ue-org-name").value.trim(),
+              can_print_all_permits: $("#ue-print-all")?.checked ? 1 : 0,
             };
             if (pwdVal) body.reset_password = pwdVal;
             if (sapPwd) body.sap_password = sapPwd;
@@ -1123,6 +1128,7 @@
                 company_code: $("#ue-comp").value.trim() || "3300",
                 org_unit_code: $("#ue-org-code").value.trim(),
                 org_unit_name: $("#ue-org-name").value.trim(),
+                can_print_all_permits: $("#ue-print-all")?.checked ? 1 : 0,
               },
             });
             toast("账号创建成功", "ok");
@@ -1307,13 +1313,16 @@
         {
           key: "role",
           label: "角色",
-          filterVal: (r) => ROLE_LABEL[r.role] || r.role,
-          render: (r) =>
-            Chip(
-              ROLE_LABEL[r.role] || r.role,
-              r.role === "ENGINEER_ADMIN" || r.role === "ADMIN" ? "purple" : "blue",
-              "caption"
-            ),
+          filterVal: (r) => (ROLE_LABEL[r.role] || r.role) + (Number(r.can_print_all_permits) ? " · 代打全员单" : ""),
+          render: (r) => `
+            <div class="cell-tags">
+              ${Chip(
+                ROLE_LABEL[r.role] || r.role,
+                r.role === "ENGINEER_ADMIN" || r.role === "ADMIN" ? "purple" : "blue",
+                "caption"
+              )}
+              ${Number(r.can_print_all_permits) ? Chip("代打全员单", "lime", "caption") : ""}
+            </div>`,
         },
         {
           key: "sap_username",
@@ -1438,8 +1447,22 @@
                 toast(e.message, "error");
               }
             };
+            const doTogglePrintAll = async () => {
+              const nextVal = Number(u.can_print_all_permits) ? 0 : 1;
+              try {
+                await api(`/api/admin/users/${u.id}`, {
+                  method: "PUT",
+                  body: { can_print_all_permits: nextVal },
+                });
+                toast(`已为「${u.real_name || u.username}」${nextVal ? "开启" : "关闭"}查看/打印全员领料单权限`, "ok");
+                users();
+              } catch (e) {
+                toast(e.message, "error");
+              }
+            };
             openRowActionMenu(btn, [
               { label: "编辑绑定信息", icon: ICONS.edit, onClick: () => openUserEditor(u) },
+              { label: Number(u.can_print_all_permits) ? "关闭代打全员领料单权限" : "开启代打全员领料单权限", icon: ICONS.printer || ICONS.fileText, onClick: doTogglePrintAll },
               { label: "重置登录密码", icon: ICONS.refresh, onClick: () => doResetPwd(u) },
               { sep: true },
               { label: u.is_active ? "停用账号" : "启用账号", icon: u.is_active ? ICONS.x : ICONS.check, danger: !!u.is_active, disabled: disableDeactivate, onClick: () => doToggleActive(u) },
