@@ -3492,16 +3492,23 @@ def _is_remote_robot_online() -> bool:
 def _check_pick_no_access(user: dict, safe_no: str, perms: list[str]) -> None:
     role = str(user.get("role") or "").upper()
     uid = int(user.get("id") or 0)
+    # 凡拥有「SAP 领料与卡单」(sap-picking) / 「未过账卡单」(unposted) 权限或管理员/仓管，均可查看/导出/打印列表里任意已批准领料单
+    if role in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") or "sap-picking" in perms or "unposted" in perms:
+        return
     if role == "DESIGNER":
+        real_name = str(user.get("real_name") or "").strip()
         with db_read() as conn:
             row = conn.execute(
                 "SELECT p.applicant_id FROM issue_permit p WHERE p.sap_pick_no = ? AND p.applicant_id = ? LIMIT 1",
                 (safe_no, uid),
             ).fetchone()
+            if not row and real_name:
+                row = conn.execute(
+                    "SELECT id FROM sap_picking_records WHERE pick_no = ? AND TRIM(COALESCE(applicant_name, '')) = ? LIMIT 1",
+                    (safe_no, real_name),
+                ).fetchone()
         if not row:
             raise HTTPException(status_code=403, detail="仅可查看或操作本人提交的领料单")
-        return
-    if role in ("ENGINEER_ADMIN", "ADMIN", "WAREHOUSE") or "sap-picking" in perms or "unposted" in perms:
         return
     uname = str(user.get("username") or "").strip().lower()
     with db_read() as conn:
