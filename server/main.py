@@ -1655,6 +1655,30 @@ def _compute_data_health(conn, cfg: dict | None = None) -> dict:
     }
 
 
+def _build_sap_defaults_and_reserved(conn, cfg: dict) -> tuple[dict, list[str], list[str]]:
+    reserved_projects = [r["project_code"] for r in conn.execute(
+        "SELECT DISTINCT project_code FROM project_reservation WHERE project_code != '' AND remaining_qty > 0 ORDER BY project_code"
+    ).fetchall()]
+    recent_orders = [dict(r) for r in conn.execute(
+        "SELECT order_no, MAX(order_desc) AS order_desc, COUNT(*) AS cnt FROM sap_picking_records WHERE order_no != '' GROUP BY order_no ORDER BY cnt DESC LIMIT 12"
+    ).fetchall()]
+    picking_projects = cfg.get("picking_projects") or reserved_projects or ["HB", "FB"]
+    plants = cfg.get("plants") or [cfg.get("default_plant", "3300")]
+    picking_orders = cfg.get("picking_orders") or [{"order_no": o["order_no"], "desc": o["order_desc"], "project_code": ""} for o in recent_orders]
+    sap_defaults = {
+        "default_plant": cfg.get("default_plant", "3300"),
+        "default_storage_loc": cfg.get("default_storage_loc", "1001"),
+        "plants": plants,
+        "picking_projects": picking_projects,
+        "picking_orders": picking_orders,
+        "default_movement_type": cfg.get("default_movement_type", "261"),
+        "editable_movement_types": cfg.get("editable_movement_types", ["261", "201", "221", "311"]),
+        "allow_edit_movement_type": cfg.get("allow_edit_movement_type", True),
+        "recent_orders": recent_orders,
+    }
+    return sap_defaults, picking_projects, reserved_projects
+
+
 @app.get("/api/dashboard/summary")
 def dashboard_summary(storage_loc: str = "1001", user: dict = Depends(require_module("dashboard"))):
     with db_read() as conn:
@@ -1740,27 +1764,13 @@ def dashboard_summary(storage_loc: str = "1001", user: dict = Depends(require_mo
         ).fetchall()]
         recent_logs = [dict(r) for r in conn.execute("SELECT * FROM file_ingest_log ORDER BY id DESC LIMIT 6").fetchall()]
 
-        recent_orders = [dict(r) for r in conn.execute(
-            "SELECT order_no, MAX(order_desc) AS order_desc, COUNT(*) AS cnt FROM sap_picking_records WHERE order_no != '' GROUP BY order_no ORDER BY cnt DESC LIMIT 12"
-        ).fetchall()]
         cfg = load_config()
+        sap_defaults, picking_projects, reserved_projects = _build_sap_defaults_and_reserved(conn, cfg)
         data_health = _compute_data_health(conn, cfg)
 
-    picking_projects = cfg.get("picking_projects") or reserved_projects or ["HB", "FB", "FB-运动台"]
-    plants = cfg.get("plants") or [cfg.get("default_plant", "3300")]
-    picking_orders = cfg.get("picking_orders") or [{"order_no": o["order_no"], "desc": o["order_desc"], "project_code": ""} for o in recent_orders]
     return {
         "data_health": data_health,
-        "sap_defaults": {
-            "default_plant": cfg.get("default_plant", "3300"),
-            "plants": plants,
-            "picking_projects": picking_projects,
-            "picking_orders": picking_orders,
-            "default_movement_type": cfg.get("default_movement_type", "261"),
-            "editable_movement_types": cfg.get("editable_movement_types", ["261", "201", "221", "311"]),
-            "allow_edit_movement_type": cfg.get("allow_edit_movement_type", True),
-            "recent_orders": recent_orders,
-        },
+        "sap_defaults": sap_defaults,
         "reserved_projects": reserved_projects,
         "kpi": {
             "material_count": mat_cnt,
@@ -6162,20 +6172,34 @@ def get_backups(admin: dict = Depends(require_admin)):
 @app.get("/api/config")
 def get_app_config(user: dict = Depends(get_current_user)):
     cfg = load_config()
+    with db_read() as conn:
+        sap_defaults, picking_projects, reserved_projects = _build_sap_defaults_and_reserved(conn, cfg)
     is_admin = user.get("role") in ("ENGINEER_ADMIN", "ADMIN")
     if is_admin:
         cfg["rpa_sync_key"] = _ensure_rpa_sync_key()
         cfg["has_rpa_poll_pwd"] = bool(cfg.get("rpa_poll_sap_password_enc"))
         safe_cfg = {k: v for k, v in cfg.items() if k != "rpa_poll_sap_password_enc"}
-        return {"config": safe_cfg}
+        return {
+            "config": safe_cfg,
+            "sap_defaults": sap_defaults,
+            "projects": picking_projects,
+            "reserved_projects": reserved_projects,
+        }
     public_keys = (
-        "default_storage_loc", "default_plant", "default_movement_type",
+        "default_storage_loc", "default_plant", "plants",
+        "picking_projects", "picking_orders",
+        "default_movement_type", "editable_movement_types", "allow_edit_movement_type",
         "rpa_enabled", "rpa_tcode", "rpa_poll_interval_min",
         "sync_enabled", "sync_schedule_mode", "sync_window_start", "sync_window_end",
         "sync_daily_times", "sync_interval_minutes", "permit_expire_hours",
     )
     safe_cfg = {k: cfg.get(k) for k in public_keys if k in cfg}
-    return {"config": safe_cfg}
+    return {
+        "config": safe_cfg,
+        "sap_defaults": sap_defaults,
+        "projects": picking_projects,
+        "reserved_projects": reserved_projects,
+    }
 
 
 class UpdateConfigReq(BaseModel):

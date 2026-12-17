@@ -282,14 +282,56 @@
   }
 
   // ==================== Metadata & Router ====================
-  async function refreshShellMeta() {
-    if (!state.user || !hasPerm("dashboard")) return;
+  function _applySapDictPayload(d) {
+    if (!d || typeof d !== "object") return;
+    const cfg = d.config && typeof d.config === "object" ? d.config : null;
+    const sd = d.sap_defaults && typeof d.sap_defaults === "object" ? d.sap_defaults : null;
+    const merged = Object.assign({}, state.sapDefaults);
+    if (cfg) {
+      if (cfg.default_plant) merged.default_plant = cfg.default_plant;
+      if (cfg.default_storage_loc) merged.default_storage_loc = cfg.default_storage_loc;
+      if (Array.isArray(cfg.plants)) merged.plants = cfg.plants.slice();
+      if (Array.isArray(cfg.picking_projects)) merged.picking_projects = cfg.picking_projects.slice();
+      if (Array.isArray(cfg.picking_orders)) merged.picking_orders = cfg.picking_orders.slice();
+      if (cfg.default_movement_type) merged.default_movement_type = cfg.default_movement_type;
+      if (Array.isArray(cfg.editable_movement_types)) merged.editable_movement_types = cfg.editable_movement_types.slice();
+      if (cfg.allow_edit_movement_type !== undefined) merged.allow_edit_movement_type = cfg.allow_edit_movement_type;
+    }
+    if (sd) {
+      Object.assign(merged, sd);
+    }
+    state.sapDefaults = merged;
+    if (Array.isArray(merged.picking_projects) && merged.picking_projects.length) {
+      state.projects = merged.picking_projects.slice();
+    } else if (Array.isArray(d.projects) && d.projects.length) {
+      state.projects = d.projects.slice();
+    }
+    if (Array.isArray(d.reserved_projects)) {
+      state.reservedProjects = d.reserved_projects.slice();
+    }
+    if (state.projects.length && (!state.pickProject || !state.projects.includes(state.pickProject))) {
+      state.pickProject = state.projects[0];
+    }
+  }
+
+  async function syncSapConfig() {
+    if (!state.user) return;
     try {
-      const d = await api(`/api/dashboard/summary?storage_loc=${encodeURIComponent(state.storageLoc)}`);
-      if (d.kpi) state.kpi = d.kpi;
-      if (Array.isArray(d.projects) && d.projects.length) state.projects = d.projects;
-      if (Array.isArray(d.reserved_projects)) state.reservedProjects = d.reserved_projects;
-      if (d.sap_defaults) state.sapDefaults = Object.assign({}, state.sapDefaults, d.sap_defaults);
+      const d = await api("/api/config");
+      _applySapDictPayload(d);
+    } catch (_) {}
+  }
+
+  async function refreshShellMeta() {
+    if (!state.user) return;
+    try {
+      if (hasPerm("dashboard")) {
+        const d = await api(`/api/dashboard/summary?storage_loc=${encodeURIComponent(state.storageLoc)}`);
+        if (d.kpi) state.kpi = d.kpi;
+        _applySapDictPayload(d);
+      } else {
+        await syncSapConfig();
+      }
       renderNav();
       syncTopbarBell();
     } catch (_) {}
@@ -532,6 +574,7 @@
     renderTopbar,
     syncGlobalLocBar,
     syncTopbarBell,
+    syncSapConfig,
     refreshShellMeta,
     openHelpModal,
     openSapCredModal,

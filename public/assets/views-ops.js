@@ -142,13 +142,16 @@
   }
 
   function getProjectChoices() {
+    const configured = (state.sapDefaults?.picking_projects || []).filter((x) => x && x !== "ALL");
+    if (configured.length) {
+      return Array.from(new Set(configured));
+    }
     const set = new Set([
-      ...(state.sapDefaults?.picking_projects || []),
       ...(state.projects || []),
       ...(state.reservedProjects || []),
     ]);
     const list = Array.from(set).filter((x) => x && x !== "ALL");
-    return list.length ? list : ["HB", "FB", "FB-运动台"];
+    return list.length ? list : ["HB", "FB"];
   }
 
   function normalizeMaterialForFlow(raw) {
@@ -418,13 +421,17 @@
 
   // ==================== 2. Unified Picking Flow Modal ====================
   async function openPickingFlowModal(onDone, opts = {}) {
+    if (PMCS.syncSapConfig) {
+      await PMCS.syncSapConfig();
+    }
     const projects = getProjectChoices();
-    const defProj =
+    const rawDefProj =
       opts.projectCode && opts.projectCode !== "ALL"
         ? opts.projectCode
         : state.pickProject && state.pickProject !== "ALL"
         ? state.pickProject
         : projects[0] || "HB";
+    const defProj = projects.includes(rawDefProj) ? rawDefProj : (projects[0] || rawDefProj || "HB");
     const defLoc = getConcreteLoc(opts.storageLoc || state.storageLoc);
     const plants = state.sapDefaults?.plants?.length ? state.sapDefaults.plants : ["3300"];
     const defPlant = state.sapDefaults?.default_plant || plants[0] || "3300";
@@ -1091,12 +1098,9 @@
     const main = $("#main");
     if (!main) return;
 
-    // 始终拉取「项目预留调控」里实际设置了预留的项目清单，避免下拉框里出现无预留项目
-    if (hasPerm("dashboard") && (!Array.isArray(state.reservedProjects) || !state.reservedProjects.length)) {
-      try {
-        const meta = await api(`/api/dashboard/summary?storage_loc=${encodeURIComponent(state.storageLoc)}`);
-        if (Array.isArray(meta.reserved_projects)) state.reservedProjects = meta.reserved_projects;
-      } catch (_) {}
+    // 始终拉取最新的基础字典与「项目预留调控」项目清单（所有角色含设计师均可实时同步）
+    if (PMCS.syncSapConfig) {
+      await PMCS.syncSapConfig();
     }
 
     const pref = getViewPref("view_inventory", {});
@@ -1609,6 +1613,9 @@
     const main = $("#main");
     if (!main) return;
 
+    if (PMCS.syncSapConfig) {
+      await PMCS.syncSapConfig();
+    }
     const projects = getProjectChoices();
     const expanded = new Set();
     let curStatus = "ALL";

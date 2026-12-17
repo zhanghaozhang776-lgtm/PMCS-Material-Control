@@ -79,18 +79,19 @@
     user: null,
     route: ((location.hash || "#dashboard").replace(/^#/, "") || "dashboard"),
     storageLoc: "1001",
-    projects: ["HB", "FB", "FB-运动台"],
+    projects: [],
     reservedProjects: [],
     kpi: {},
-    pickProject: "HB",
+    pickProject: "",
     pickQuery: "",
     pickOnlyStock: true,
     pickOnlyUnposted: false,
     batchCart: new Map(),
     sapDefaults: {
       default_plant: "3300",
+      default_storage_loc: "1001",
       plants: ["3300"],
-      picking_projects: ["HB", "FB", "FB-运动台"],
+      picking_projects: [],
       picking_orders: [],
       default_movement_type: "261",
       editable_movement_types: ["261", "201", "221", "311"],
@@ -928,6 +929,18 @@
     state.kpi = null;
     state.projects = [];
     state.reservedProjects = [];
+    state.pickProject = "";
+    state.sapDefaults = {
+      default_plant: "3300",
+      default_storage_loc: "1001",
+      plants: ["3300"],
+      picking_projects: [],
+      picking_orders: [],
+      default_movement_type: "261",
+      editable_movement_types: ["261", "201", "221", "311"],
+      allow_edit_movement_type: true,
+      recent_orders: [],
+    };
     state.viewPrefs = {};
     state.storageLoc = "1001";
     state.pickQuery = "";
