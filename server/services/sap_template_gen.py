@@ -42,7 +42,8 @@ def _normalize_mv(val) -> int:
 
 def _normalize_qty(val):
     q = float(val or 0)
-    return int(q) if abs(q - round(q)) < 1e-6 else round(q, 4)
+    # 对齐 SAP MENGE (DEC 13,3) 精度上限：整数输出 int，小数最多保留 3 位
+    return int(round(q)) if abs(q - round(q)) < 1e-6 else round(q, 3)
 
 
 _EXCEL_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
@@ -101,6 +102,13 @@ def generate_unplanned_picking_excel(
         row2_styles = [None] * 19
 
     for idx, p in enumerate(permits, start=2):
+        flow_tag_id = str(p.get("rpa_batch_id") or p.get("permit_no") or "").strip().split("#")[0]
+        raw_remark = str(p.get("remark") or "").strip()
+        pmcs_tag = f"[PMCS:{flow_tag_id}]" if flow_tag_id else ""
+        if pmcs_tag and pmcs_tag not in raw_remark:
+            merged_remark = f"{raw_remark} {pmcs_tag}".strip() if raw_remark else pmcs_tag
+        else:
+            merged_remark = raw_remark
         row_vals = [
             _normalize_mv(p.get("movement_type", "261")),
             str(p.get("special_stock") or "").strip().upper() or None,
@@ -120,7 +128,7 @@ def generate_unplanned_picking_excel(
             str(p.get("sales_order") or "").strip() or None,
             str(p.get("sales_order_item") or "").strip() or None,
             str(p.get("wbs_element") or "").strip() or None,
-            str(p.get("remark") or "").strip() or None,
+            merged_remark or None,
         ]
         for col_idx, val in enumerate(row_vals, start=1):
             cell = ws.cell(idx, col_idx, value=_sanitize_excel_cell(val))

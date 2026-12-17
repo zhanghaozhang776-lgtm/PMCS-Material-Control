@@ -20,7 +20,9 @@ def get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(str(DB_PATH), timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA busy_timeout=15000;")
+    conn.execute("PRAGMA cache_size=-32000;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
     conn.execute("PRAGMA foreign_keys=ON;")
     return conn
 
@@ -246,6 +248,8 @@ CREATE TABLE IF NOT EXISTS issue_permit (
     sap_pdf_path TEXT DEFAULT '',
     sap_pdf_synced_at TEXT DEFAULT '',
     rpa_batch_id TEXT DEFAULT '',
+    creation_attempted INTEGER NOT NULL DEFAULT 0,
+    client_request_id TEXT DEFAULT '',
     expire_at TEXT DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -269,6 +273,9 @@ CREATE TABLE IF NOT EXISTS sap_rpa_queue (
     pdf_path TEXT DEFAULT '',
     excel_path TEXT DEFAULT '',
     retry_count INTEGER NOT NULL DEFAULT 0,
+    creation_attempted INTEGER NOT NULL DEFAULT 0,
+    claimed_by TEXT DEFAULT '',
+    claimed_at TEXT DEFAULT '',
     step_msg TEXT DEFAULT '',
     error_msg TEXT DEFAULT '',
     created_at TEXT NOT NULL,
@@ -392,6 +399,8 @@ def init_db():
             ("sap_pdf_path", "TEXT DEFAULT ''"),
             ("sap_pdf_synced_at", "TEXT DEFAULT ''"),
             ("rpa_batch_id", "TEXT DEFAULT ''"),
+            ("creation_attempted", "INTEGER NOT NULL DEFAULT 0"),
+            ("client_request_id", "TEXT DEFAULT ''"),
         ]:
             if col not in existing_cols:
                 conn.execute(f"ALTER TABLE issue_permit ADD COLUMN {col} {col_def}")
@@ -415,6 +424,9 @@ def init_db():
             ("pdf_path", "TEXT DEFAULT ''"),
             ("excel_path", "TEXT DEFAULT ''"),
             ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("creation_attempted", "INTEGER NOT NULL DEFAULT 0"),
+            ("claimed_by", "TEXT DEFAULT ''"),
+            ("claimed_at", "TEXT DEFAULT ''"),
             ("step_msg", "TEXT DEFAULT ''"),
             ("updated_at", "TEXT DEFAULT ''"),
         ]:

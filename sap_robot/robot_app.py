@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -169,26 +170,40 @@ def _pmcs_upload_approval(sap_pick_no: str, approval_status: str, pdf_path: Path
 
 def _report_progress(task_id: str, permit_nos: list[str], status: str = "", step_msg: str = "",
                      sap_pick_no: str = "", sap_approval_status: str = "", error_msg: str = "",
-                     screenshot_path: Path | None = None):
+                     screenshot_path: Path | None = None, creation_attempted: bool | None = None,
+                     require_ok: bool = False):
     b64 = ""
     if screenshot_path and screenshot_path.exists():
         try:
             b64 = base64.b64encode(screenshot_path.read_bytes()).decode("ascii")
         except Exception:
             pass
-    try:
-        _pmcs_req("POST", "/api/robot-sync/report-progress", {
-            "task_id": task_id,
-            "permit_nos": permit_nos,
-            "status": status,
-            "step_msg": step_msg,
-            "sap_pick_no": sap_pick_no,
-            "sap_approval_status": sap_approval_status,
-            "error_msg": error_msg,
-            "debug_screenshot_b64": b64,
-        })
-    except Exception as e:
-        worker._rpa_log(f"状态回传 PMCS 失败: {e}", target=",".join(permit_nos[:2]), level="ERROR")
+    payload = {
+        "task_id": task_id,
+        "permit_nos": permit_nos,
+        "status": status,
+        "step_msg": step_msg,
+        "sap_pick_no": sap_pick_no,
+        "sap_approval_status": sap_approval_status,
+        "error_msg": error_msg,
+        "debug_screenshot_b64": b64,
+    }
+    if creation_attempted is not None:
+        payload["creation_attempted"] = bool(creation_attempted)
+    max_tries = 3 if (require_ok or sap_pick_no or status in ("WAIT_APPROVAL", "FAILED")) else 1
+    last_err = None
+    for i in range(max_tries):
+        try:
+            _pmcs_req("POST", "/api/robot-sync/report-progress", payload, timeout=12.0)
+            return True
+        except Exception as e:
+            last_err = e
+            if i + 1 < max_tries:
+                time.sleep(0.8 * (i + 1))
+    worker._rpa_log(f"状态回传 PMCS 失败(重试{max_tries}次): {last_err}", target=",".join(permit_nos[:2]), level="ERROR")
+    if require_ok:
+        raise RuntimeError(f"点击创建前无法向主平台登记防重状态（已安全中止，未点击创建）：{last_err}")
+    return False
 
 
 def sync_once_with_pmcs() -> dict:
@@ -269,7 +284,11 @@ def run_standalone_create_queue(run_lock_held: bool = False, start_signal: dict 
             on_stop=_trigger_emergency_stop,
         ).start()
 
-        resp = _pmcs_req("GET", "/api/robot-sync/pending-create", timeout=10.0)
+        resp = _pmcs_req(
+            "GET",
+            f"/api/robot-sync/pending-create?machine={urllib.parse.quote(socket.gethostname())}",
+            timeout=10.0,
+        )
         batches = resp.get("batches") or []
         if not batches:
             worker._RPA_STATUS["last_result"] = "当前无待提单任务"
@@ -299,11 +318,19 @@ def run_standalone_create_queue(run_lock_held: bool = False, start_signal: dict 
                 worker._rpa_log(step_txt, target=target)
                 _report_progress(task_id, permit_nos, status="RUNNING", step_msg=step_txt)
 
+            def _on_before_create():
+                _report_progress(
+                    task_id, permit_nos, status="RUNNING",
+                    step_msg="步骤 5/7：即将点击 SAP「创建领料单」（已登记防重锁）",
+                    creation_attempted=True, require_ok=True,
+                )
+
             def _on_pick(pno_val: str):
                 _report_progress(
                     task_id, permit_nos, status="RUNNING",
                     step_msg=f"已获取单号 {pno_val}，准备提交 OA 审批",
                     sap_pick_no=pno_val, sap_approval_status="已建单待提审",
+                    creation_attempted=True,
                 )
 
             # 校验提料人绑定
@@ -331,6 +358,7 @@ def run_standalone_create_queue(run_lock_held: bool = False, start_signal: dict 
                     session=session,
                     on_step=_step,
                     on_pick_no=_on_pick,
+                    on_before_create=_on_before_create,
                 )
                 _report_progress(
                     task_id, permit_nos, status="WAIT_APPROVAL",
@@ -1902,6 +1930,38 @@ def _print_pdf_to_physical_printer(pdf_path: Path, printer_name: str, copies: in
     if "pdf" in resolved_printer.lower() or "xps" in resolved_printer.lower() or "onenote" in resolved_printer.lower():
         raise RuntimeError(f"实体纸质打印机不能配置为虚拟打印机「{resolved_printer}」，请选择真实物理打印机")
 
+    # 打印前硬件状态自检：脱机 / 缺纸 / 卡纸 / 错误 / 暂停时立即拦截回报前端，避免静默假成功
+    try:
+        import win32print
+        h_prn = win32print.OpenPrinter(resolved_printer)
+        try:
+            pinfo = win32print.GetPrinter(h_prn, 2)
+            st_flags = int(pinfo.get("Status") or 0)
+            attr_flags = int(pinfo.get("Attributes") or 0)
+            fault_bits = [
+                (0x00000080, "脱机(Offline)"),
+                (0x00000002, "打印机错误(Error)"),
+                (0x00000010, "缺纸(PaperOut)"),
+                (0x00000008, "卡纸(PaperJam)"),
+                (0x00000001, "已暂停(Paused)"),
+                (0x00001000, "不可用(NotAvailable)"),
+                (0x00400000, "前盖打开(DoorOpen)"),
+                (0x00040000, "缺碳粉(NoToner)"),
+            ]
+            faults = [label for bit, label in fault_bits if st_flags & bit]
+            if (attr_flags & 0x00000400) and "脱机(Offline)" not in faults:
+                faults.append("脱机(WorkOffline)")
+            if faults:
+                raise RuntimeError(
+                    f"实体打印机「{resolved_printer}」当前状态异常：{'、'.join(faults)}，请检查电源/USB线/纸盒后重试"
+                )
+        finally:
+            win32print.ClosePrinter(h_prn)
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+
     n_copies = max(1, min(5, int(copies or 1)))
     # 主方案：WinRT 300-DPI 渲染 + Win32 GDI 直投打印机假脱机
     gdi_err = ""
@@ -2131,8 +2191,11 @@ def run_standalone_paper_print(run_lock_held: bool = False):
         _RUN_LOCK.release()
 
 
+_CONSEC_ONDEMAND_RUNS = 0
+
+
 def _heartbeat_loop():
-    global _LAST_POLL_TS, _MANUAL_STOP_PAUSED
+    global _LAST_POLL_TS, _MANUAL_STOP_PAUSED, _CONSEC_ONDEMAND_RUNS
     while True:
         try:
             res = sync_once_with_pmcs()
@@ -2143,6 +2206,7 @@ def _heartbeat_loop():
                 ondemand_ts = float(hb.get("ondemand_latest_ts", 0) or 0)
                 paper_cnt = int(hb.get("paper_print_count", 0) or 0)
                 paper_ts = float(hb.get("paper_print_latest_ts", 0) or 0)
+                queued_create_cnt = int(hb.get("queued_create_count", 0) or 0)
                 # 用户紧急停止后暂停自动拉单；仅当用户在停止之后新点了「导出查看」或「打印纸质单」才自动恢复
                 if _MANUAL_STOP_PAUSED:
                     if paper_cnt > 0 and paper_ts > _MANUAL_STOP_TS:
@@ -2154,10 +2218,16 @@ def _heartbeat_loop():
                 else:
                     if paper_cnt > 0:
                         threading.Thread(target=run_standalone_paper_print, daemon=True).start()
+                    elif cfg.get("auto_pull") and queued_create_cnt > 0 and _CONSEC_ONDEMAND_RUNS >= 2:
+                        # 防饿死调度：连续执行 2 次按需 PDF 后，若有待建单队列则优先切回建单
+                        _CONSEC_ONDEMAND_RUNS = 0
+                        threading.Thread(target=run_standalone_create_queue, daemon=True).start()
                     elif ondemand_cnt > 0:
+                        _CONSEC_ONDEMAND_RUNS += 1
                         threading.Thread(target=run_standalone_ondemand_pdf, daemon=True).start()
                     elif cfg.get("auto_pull"):
-                        if hb.get("queued_create_count", 0) > 0:
+                        if queued_create_cnt > 0:
+                            _CONSEC_ONDEMAND_RUNS = 0
                             threading.Thread(target=run_standalone_create_queue, daemon=True).start()
                         elif hb.get("pending_poll_count", 0) > 0:
                             interval_min = max(2, int(cfg.get("poll_interval_min", 15)))

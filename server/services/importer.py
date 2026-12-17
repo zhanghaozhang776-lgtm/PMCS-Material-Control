@@ -89,8 +89,12 @@ def _already_ingested(md5: str) -> bool:
         return row is not None
 
 
-def import_material_summary_workbook(path: Path, force: bool = False) -> dict:
-    """导入《物料数据汇总.xlsx》：AI-Material Data / SAP Inventory / SAP Picking"""
+def import_material_summary_workbook(path: Path, force: bool = False, bypass_circuit_breaker: bool = False) -> dict:
+    """
+    导入《物料数据汇总.xlsx》：AI-Material Data / SAP Inventory / SAP Picking
+    - force=True：仅跳过同文件 MD5 去重（用于人工重新上传/强制重扫），**不绕过熔断保护**；
+    - bypass_circuit_breaker=True：仅在人工显式确认覆盖残缺表时才绕过断崖熔断。
+    """
     md5 = file_md5(path)
     if not force and _already_ingested(md5):
         return {"skipped": True, "reason": "文件内容未变化(MD5一致)", "file": path.name}
@@ -215,6 +219,16 @@ def import_material_summary_workbook(path: Path, force: bool = False) -> dict:
     alerts_added = 0
     with db_write() as conn:
         if rows_to_insert is not None:
+            new_sap_set = {r[0] for r in rows_to_insert if r[0]}
+            prev_mdm_cnt = int(conn.execute("SELECT COUNT(*) FROM mdm_material_map").fetchone()[0] or 0)
+            _check_import_circuit_breaker(
+                "主数据映射表(mdm_material_map / AI-Material Data)",
+                prev_mdm_cnt,
+                len(new_sap_set),
+                force=bypass_circuit_breaker,
+                min_prev=100,
+                max_drop_ratio=0.80,
+            )
             conn.executemany(
                 """
                 INSERT INTO mdm_material_map (
@@ -237,11 +251,42 @@ def import_material_summary_workbook(path: Path, force: bool = False) -> dict:
                 """,
                 rows_to_insert,
             )
+            # 1) 编码升级清理：若某物料原先无 MDM 码（旧行 sap_code=design_code, mdm_code=''），现已获得正式 MDM 码，立即清除旧兜底行
+            upgraded_old_saps = [
+                (r[1],) for r in rows_to_insert
+                if r[2] and r[1] and r[2] != r[1] and r[1] not in new_sap_set
+            ]
+            if upgraded_old_saps:
+                conn.executemany(
+                    "DELETE FROM mdm_material_map WHERE sap_code = ? AND COALESCE(mdm_code, '') = ''",
+                    upgraded_old_saps,
+                )
+            # 2) 全量快照同步清理：以 AI-Material Data 为唯一权威主数据，清除已从源表删改移除的过期映射行
+            cleaned_stale = 0
+            if new_sap_set:
+                conn.execute("CREATE TEMP TABLE IF NOT EXISTS _tmp_ai_mdm_saps (sap_code TEXT PRIMARY KEY)")
+                conn.execute("DELETE FROM _tmp_ai_mdm_saps")
+                conn.executemany(
+                    "INSERT OR IGNORE INTO _tmp_ai_mdm_saps (sap_code) VALUES (?)",
+                    [(sc,) for sc in new_sap_set],
+                )
+                cur_del = conn.execute(
+                    "DELETE FROM mdm_material_map WHERE sap_code NOT IN (SELECT sap_code FROM _tmp_ai_mdm_saps)"
+                )
+                cleaned_stale = int(cur_del.rowcount or 0)
+                conn.execute("DROP TABLE IF EXISTS _tmp_ai_mdm_saps")
             stats["material_rows"] = len(rows_to_insert)
+            stats["material_cleaned"] = cleaned_stale
             stats["missing_mdm"] = missing_mdm
             stats["sheets"].append("AI-Material Data")
 
         if agg is not None:
+            # 编码以 AI-Material Data 为唯一权威源：用 mdm_material_map 的 design_code 覆盖 SAP 侧可能存在的垃圾内控码
+            mdm_design_by_sap = {
+                str(r["sap_code"]): str(r["design_code"] or "")
+                for r in conn.execute("SELECT sap_code, design_code FROM mdm_material_map WHERE design_code != ''").fetchall()
+            }
+
             # 用同批次 SAP Picking 中已过账（posted_flag='X'）记录对冲合理发料减量，大幅降低异动预警误报
             sap_posted_by_key: dict[tuple[str, str], list[tuple[str, float]]] = {}
             if pick_rows:
@@ -263,93 +308,102 @@ def import_material_summary_workbook(path: Path, force: bool = False) -> dict:
                     4,
                 )
 
+            # 一次性批量预拉平台已核销放行单，彻底消除 12,891 行循环内逐条 SELECT 导致的长事务锁库
+            issued_by_key: dict[tuple[str, str], list[tuple[str, float]]] = {}
+            for ir in conn.execute(
+                "SELECT sap_code, storage_loc, req_qty, updated_at FROM issue_permit WHERE status = 'SUCCESS'"
+            ).fetchall():
+                issued_by_key.setdefault((ir["sap_code"], ir["storage_loc"]), []).append(
+                    (str(ir["updated_at"] or ""), float(ir["req_qty"] or 0))
+                )
+
+            def _platform_issued_since(sap_c: str, sloc: str, since_ts: str) -> float:
+                if not since_ts:
+                    return 0.0
+                return round(
+                    sum(q for u_ts, q in issued_by_key.get((sap_c, sloc), []) if u_ts >= since_ts),
+                    4,
+                )
+
             old_rows = conn.execute("SELECT sap_code, storage_loc, sap_qty, synced_at FROM sap_stock_snapshot").fetchall()
             old_map = {(x["sap_code"], x["storage_loc"]): (float(x["sap_qty"] or 0), x["synced_at"]) for x in old_rows}
             prev_pos_cnt = sum(1 for v in old_map.values() if v[0] > 0)
             new_pos_cnt = sum(1 for info in agg.values() if float(info["qty"] or 0) > 0)
             _check_import_circuit_breaker(
-                "SAP库存快照(sap_stock_snapshot)", prev_pos_cnt, new_pos_cnt, force=force, min_prev=100, max_drop_ratio=0.80
+                "SAP库存快照(sap_stock_snapshot)", prev_pos_cnt, new_pos_cnt, force=bypass_circuit_breaker, min_prev=100, max_drop_ratio=0.80
             )
 
+            stock_upsert_rows = []
+            variance_insert_rows = []
             for (sap_code, loc), info in agg.items():
                 prev_qty = old_map.get((sap_code, loc), (info["qty"], None))[0]
                 prev_sync = old_map.get((sap_code, loc), (info["qty"], None))[1]
 
                 if prev_sync and info["qty"] < prev_qty:
-                    cur_issued = float(conn.execute(
-                        """
-                        SELECT COALESCE(SUM(req_qty), 0) AS q
-                        FROM issue_permit
-                        WHERE sap_code = ? AND storage_loc = ? AND status = 'SUCCESS' AND updated_at >= ?
-                        """,
-                        (sap_code, loc, prev_sync),
-                    ).fetchone()["q"] or 0)
+                    cur_issued = _platform_issued_since(sap_code, loc, prev_sync)
                     explained = max(cur_issued, _sap_posted_since(sap_code, loc, prev_sync))
                     unexplained = round((prev_qty - explained) - info["qty"], 4)
                     if unexplained > 0.0001:
-                        conn.execute(
-                            """
-                            INSERT INTO stock_variance_alert (
-                                sap_code, storage_loc, prev_qty, platform_issued_qty, curr_qty, unexplained_drop, alert_status, detected_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?)
-                            """,
-                            (sap_code, loc, prev_qty, explained, info["qty"], unexplained, ts),
-                        )
+                        variance_insert_rows.append((sap_code, loc, prev_qty, explained, info["qty"], unexplained, ts))
                         alerts_added += 1
 
-                conn.execute(
-                    """
-                    INSERT INTO sap_stock_snapshot (
-                        sap_code, design_code, storage_loc, storage_desc, bin_loc, sap_qty, prev_sap_qty, unit, source_file, synced_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(sap_code, storage_loc) DO UPDATE SET
-                        design_code = excluded.design_code,
-                        storage_desc = excluded.storage_desc,
-                        bin_loc = excluded.bin_loc,
-                        prev_sap_qty = sap_stock_snapshot.sap_qty,
-                        sap_qty = excluded.sap_qty,
-                        unit = excluded.unit,
-                        source_file = excluded.source_file,
-                        synced_at = excluded.synced_at
-                    """,
-                    (sap_code, info["design_code"], loc, info["storage_desc"], info["bin_loc"], info["qty"], prev_qty, info["unit"], path.name, ts),
+                # 以 AI-Material Data 内控编码为主，压制 SAP 库存表中的垃圾内控编码
+                auth_design_code = mdm_design_by_sap.get(sap_code) or info["design_code"]
+                stock_upsert_rows.append(
+                    (sap_code, auth_design_code, loc, info["storage_desc"], info["bin_loc"], info["qty"], prev_qty, info["unit"], path.name, ts)
                 )
 
+            conn.executemany(
+                """
+                INSERT INTO sap_stock_snapshot (
+                    sap_code, design_code, storage_loc, storage_desc, bin_loc, sap_qty, prev_sap_qty, unit, source_file, synced_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(sap_code, storage_loc) DO UPDATE SET
+                    design_code = excluded.design_code,
+                    storage_desc = excluded.storage_desc,
+                    bin_loc = excluded.bin_loc,
+                    prev_sap_qty = sap_stock_snapshot.sap_qty,
+                    sap_qty = excluded.sap_qty,
+                    unit = excluded.unit,
+                    source_file = excluded.source_file,
+                    synced_at = excluded.synced_at
+                """,
+                stock_upsert_rows,
+            )
+
             # 清零归零保护：上次有正库存、本次 SAP 导出中已消失的料号，必须显式归零，杜绝假库存残留
-            zeroed_rows = 0
+            zeroed_keys = []
             for (sap_code, loc), (prev_qty, prev_sync) in old_map.items():
                 if (sap_code, loc) in agg or prev_qty <= 0:
                     continue
                 if prev_sync:
-                    cur_issued = float(conn.execute(
-                        """
-                        SELECT COALESCE(SUM(req_qty), 0) AS q
-                        FROM issue_permit
-                        WHERE sap_code = ? AND storage_loc = ? AND status = 'SUCCESS' AND updated_at >= ?
-                        """,
-                        (sap_code, loc, prev_sync),
-                    ).fetchone()["q"] or 0)
+                    cur_issued = _platform_issued_since(sap_code, loc, prev_sync)
                     explained = max(cur_issued, _sap_posted_since(sap_code, loc, prev_sync))
                     unexplained = round((prev_qty - explained) - 0.0, 4)
                     if unexplained > 0.0001:
-                        conn.execute(
-                            """
-                            INSERT INTO stock_variance_alert (
-                                sap_code, storage_loc, prev_qty, platform_issued_qty, curr_qty, unexplained_drop, alert_status, detected_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?)
-                            """,
-                            (sap_code, loc, prev_qty, explained, 0.0, unexplained, ts),
-                        )
+                        variance_insert_rows.append((sap_code, loc, prev_qty, explained, 0.0, unexplained, ts))
                         alerts_added += 1
-                conn.execute(
+                zeroed_keys.append((path.name, ts, sap_code, loc))
+
+            if zeroed_keys:
+                conn.executemany(
                     """
                     UPDATE sap_stock_snapshot
                     SET prev_sap_qty = sap_qty, sap_qty = 0, source_file = ?, synced_at = ?
                     WHERE sap_code = ? AND storage_loc = ?
                     """,
-                    (path.name, ts, sap_code, loc),
+                    zeroed_keys,
                 )
-                zeroed_rows += 1
+            if variance_insert_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO stock_variance_alert (
+                        sap_code, storage_loc, prev_qty, platform_issued_qty, curr_qty, unexplained_drop, alert_status, detected_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?)
+                    """,
+                    variance_insert_rows,
+                )
+            zeroed_rows = len(zeroed_keys)
 
             stats["inventory_rows"] = len(agg)
             stats["inventory_zeroed"] = zeroed_rows
@@ -359,7 +413,7 @@ def import_material_summary_workbook(path: Path, force: bool = False) -> dict:
         if pick_rows is not None:
             prev_pick_cnt = int(conn.execute("SELECT COUNT(*) FROM sap_picking_records").fetchone()[0] or 0)
             _check_import_circuit_breaker(
-                "SAP领料快照(sap_picking_records)", prev_pick_cnt, len(pick_rows), force=force, min_prev=100, max_drop_ratio=0.80
+                "SAP领料快照(sap_picking_records)", prev_pick_cnt, len(pick_rows), force=bypass_circuit_breaker, min_prev=100, max_drop_ratio=0.80
             )
             conn.execute("DELETE FROM sap_picking_records")
             conn.executemany(
@@ -396,8 +450,8 @@ def import_material_summary_workbook(path: Path, force: bool = False) -> dict:
     return stats
 
 
-def import_purchase_list_workbook(path: Path, force: bool = False) -> dict:
-    """导入《采购清单_*.xlsx》：严格按 AF 列(索引31)剔除 已取消 和 已入库"""
+def import_purchase_list_workbook(path: Path, force: bool = False, bypass_circuit_breaker: bool = False) -> dict:
+    """导入《采购清单_*.xlsx》：严格按 AF 列(索引31)剔除 已取消 和 已入库；编码优先以 AI-Material Data 为主"""
     md5 = file_md5(path)
     if not force and _already_ingested(md5):
         return {"skipped": True, "reason": "文件内容未变化(MD5一致)", "file": path.name}
@@ -409,9 +463,20 @@ def import_purchase_list_workbook(path: Path, force: bool = False) -> dict:
     df = pd.read_excel(path, sheet_name=sheet_name, dtype=str)
     ts = now_str()
 
-    # 构建 design_code -> sap_code 兜底映射
+    # 构建 AI-Material Data 权威映射（大小写归一，优先取带正式 MDM 码的映射）
     with db_read() as conn:
-        dmap = {r["design_code"]: r["sap_code"] for r in conn.execute("SELECT design_code, sap_code FROM mdm_material_map WHERE design_code != ''").fetchall()}
+        dmap: dict[str, str] = {}
+        for r in conn.execute(
+            """
+            SELECT design_code, sap_code, mdm_code
+            FROM mdm_material_map
+            WHERE design_code != ''
+            ORDER BY CASE WHEN COALESCE(mdm_code, '') != '' THEN 1 ELSE 0 END ASC
+            """
+        ).fetchall():
+            dc_key = str(r["design_code"] or "").strip().upper()
+            if dc_key:
+                dmap[dc_key] = str(r["sap_code"] or "").strip()
 
     po_rows = []
     excluded_received = 0
@@ -426,10 +491,11 @@ def import_purchase_list_workbook(path: Path, force: bool = False) -> dict:
             excluded_cancelled += 1
             continue
 
-        sap_code = clean_str(r.get("SAP料号"))
+        raw_sap_code = clean_str(r.get("SAP料号"))
         design_code = clean_str(r.get("内控料号"))
-        if not sap_code and design_code:
-            sap_code = dmap.get(design_code, design_code)
+        # 核心编码优先级：以 AI-Material Data 映射为唯一权威，压制采购表/SAP 侧可能存在的错误/垃圾料号
+        ai_sap = dmap.get(design_code.upper(), "") if design_code else ""
+        sap_code = ai_sap or raw_sap_code or design_code
         if not sap_code:
             if af_val == "已入库":
                 excluded_received += 1
@@ -441,7 +507,7 @@ def import_purchase_list_workbook(path: Path, force: bool = False) -> dict:
                 excluded_received += 1
             continue
 
-        proj_val = clean_str(r.get("项目"))
+        proj_val = clean_str(r.get("项目")).upper()
         oa_val = clean_str(r.get("OA申请号"))
 
         if af_val == "已入库":
@@ -454,8 +520,8 @@ def import_purchase_list_workbook(path: Path, force: bool = False) -> dict:
             continue
 
         po_rows.append((
-            clean_str(r.get("项目")),
-            clean_str(r.get("OA申请号")),
+            proj_val,
+            oa_val,
             design_code,
             sap_code,
             clean_str(r.get("物料名称")),
@@ -481,7 +547,7 @@ def import_purchase_list_workbook(path: Path, force: bool = False) -> dict:
     with db_write() as conn:
         prev_po_cnt = int(conn.execute("SELECT COUNT(*) FROM sap_po_open").fetchone()[0] or 0)
         _check_import_circuit_breaker(
-            "采购在途清单(sap_po_open)", prev_po_cnt, len(po_rows), force=force, min_prev=50, max_drop_ratio=0.80
+            "采购在途清单(sap_po_open)", prev_po_cnt, len(po_rows), force=bypass_circuit_breaker, min_prev=50, max_drop_ratio=0.80
         )
         # 按 (oa_no, sap_code, project_code) 细粒度快照上一期在途，避免同期新下单抵消总量差值导致漏锁
         prev_open_by_oa = {}
@@ -606,7 +672,7 @@ def import_purchase_list_workbook(path: Path, force: bool = False) -> dict:
     }
 
 
-def detect_and_import_excel(path: Path, force: bool = False) -> dict:
+def detect_and_import_excel(path: Path, force: bool = False, bypass_circuit_breaker: bool = False) -> dict:
     if not wait_file_ready(path):
         return {"error": f"文件被占用或为空: {path.name}"}
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
@@ -614,9 +680,9 @@ def detect_and_import_excel(path: Path, force: bool = False) -> dict:
     wb.close()
 
     if any(s in sheets for s in ("AI-Material Data", "SAP Inventory", "SAP Picking")):
-        return import_material_summary_workbook(path, force=force)
+        return import_material_summary_workbook(path, force=force, bypass_circuit_breaker=bypass_circuit_breaker)
     if "采购清单" in sheets or "采购" in path.name:
-        return import_purchase_list_workbook(path, force=force)
+        return import_purchase_list_workbook(path, force=force, bypass_circuit_breaker=bypass_circuit_breaker)
     return {"error": f"无法识别的 Excel 模版: {path.name} (工作表: {sheets})"}
 
 

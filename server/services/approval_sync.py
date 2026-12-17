@@ -15,11 +15,13 @@
   由独立助手进 SAP 只做「全选 → 打印 → 存 PDF」这一件事。
 """
 import logging
+import re
 from collections import defaultdict
 
 from ..database import db_read, db_write, now_str
 
 logger = logging.getLogger("pmcs.approval_sync")
+_PMCS_FLOW_RE = re.compile(r"\[PMCS:([A-Za-z0-9_-]+)\]")
 
 # Excel「审批状态」→ PMCS 内部状态
 # 批准：Excel 已确认审批通过，进入"等待助手拉取 PDF"
@@ -46,7 +48,8 @@ def _aggregate_by_pick_no(conn) -> dict[str, dict]:
     """
     rows = conn.execute(
         """
-        SELECT pick_no, approval_status, posted_flag, deleted_flag, closed_flag, material_doc
+        SELECT pick_no, approval_status, posted_flag, deleted_flag, closed_flag, material_doc,
+               sap_code, storage_loc, pick_qty, posted_qty, header_remark
         FROM sap_picking_records
         WHERE pick_no != ''
         """
@@ -87,12 +90,27 @@ def _aggregate_by_pick_no(conn) -> dict[str, dict]:
             ((r.get("material_doc") or "").strip() for r in non_deleted if (r.get("material_doc") or "").strip()),
             "",
         )
+        # 按 (sap_code, storage_loc) 聚合实际过账数量 posted_qty，防止部分过账时多扣项目预留
+        posted_qty_by_item: dict[tuple[str, str], float] = {}
+        flow_tags: set[str] = set()
+        for r in non_deleted:
+            if (r.get("posted_flag") or "").strip().upper() == "X":
+                k_item = (str(r.get("sap_code") or "").strip(), str(r.get("storage_loc") or "").strip())
+                pq = float(r.get("posted_qty") or 0)
+                if pq > 0:
+                    posted_qty_by_item[k_item] = round(posted_qty_by_item.get(k_item, 0.0) + pq, 4)
+            hr = str(r.get("header_remark") or "")
+            for m_tag in _PMCS_FLOW_RE.findall(hr):
+                if m_tag:
+                    flow_tags.add(m_tag.strip())
         result[pick_no] = {
             "status": agg_status,
             "all_posted": all_posted,
             "all_deleted": all_deleted,
             "all_closed": all_closed,
             "material_doc": mat_doc or pick_no,
+            "posted_qty_by_item": posted_qty_by_item,
+            "flow_tags": flow_tags,
         }
     return result
 
@@ -122,6 +140,21 @@ def sync_approval_from_picking_records() -> dict:
 
     with db_read() as conn:
         by_pick = _aggregate_by_pick_no(conn)
+        flow_to_pick: dict[str, str] = {}
+        for pno_k, pinfo in by_pick.items():
+            for ft in pinfo.get("flow_tags") or ():
+                flow_to_pick[ft] = pno_k
+        unclaimed_permits = [
+            dict(r) for r in conn.execute(
+                """
+                SELECT permit_no, rpa_batch_id
+                FROM issue_permit
+                WHERE COALESCE(sap_pick_no, '') = ''
+                  AND rpa_batch_id != ''
+                  AND status IN ('QUEUED', 'RUNNING', 'FAILED', 'MANUAL_VERIFY')
+                """
+            ).fetchall()
+        ] if flow_to_pick else []
         permits = [
             dict(r) for r in conn.execute(
                 f"""
@@ -140,6 +173,38 @@ def sync_approval_from_picking_records() -> dict:
         return stats
 
     with db_write() as conn:
+        # [优先 0] 反向认领：对已点击创建但 OCR 漏认/回调超时导致无单号的悬疑单，通过抬头备注 [PMCS:FL...] 自动认领真实 SAP 单号！
+        claimed_pnos: set[str] = set()
+        for up in unclaimed_permits:
+            bid_u = (up.get("rpa_batch_id") or "").strip()
+            matched_pno = flow_to_pick.get(bid_u, "")
+            if not matched_pno:
+                continue
+            conn.execute(
+                "UPDATE issue_permit SET sap_pick_no=?, sap_doc_no=?, updated_at=? WHERE permit_no=? AND COALESCE(sap_pick_no,'')=''",
+                (matched_pno, matched_pno, ts, up["permit_no"]),
+            )
+            conn.execute(
+                "UPDATE sap_rpa_queue SET sap_pick_no=?, sap_doc_no=?, updated_at=? WHERE (permit_no=? OR batch_id=?) AND COALESCE(sap_pick_no,'')=''",
+                (matched_pno, matched_pno, ts, up["permit_no"], bid_u),
+            )
+            claimed_pnos.add(up["permit_no"])
+        if claimed_pnos:
+            ph_c = ",".join("?" for _ in claimed_pnos)
+            extra_claimed = [
+                dict(r) for r in conn.execute(
+                    f"""
+                    SELECT permit_no, rpa_batch_id, project_code, sap_code, storage_loc, req_qty,
+                           sap_pick_no, sap_approval_status, sap_pdf_path, sap_doc_no, status
+                    FROM issue_permit
+                    WHERE permit_no IN ({ph_c})
+                      AND status NOT IN ({",".join("?" for _ in _SKIP_PERMIT_STATUS)})
+                    """,
+                    list(claimed_pnos) + list(_SKIP_PERMIT_STATUS),
+                ).fetchall()
+            ]
+            permits.extend(extra_claimed)
+            stats["reverse_claimed"] = len(claimed_pnos)
         for p in permits:
             stats["checked"] += 1
             pick_no = (p["sap_pick_no"] or "").strip()
@@ -217,11 +282,19 @@ def sync_approval_from_picking_records() -> dict:
                     (final_doc, ts, ts, p["permit_no"], pick_no, batch_id, batch_id),
                 )
                 resv = conn.execute(
-                    "SELECT * FROM project_reservation WHERE project_code=? AND sap_code=? AND storage_loc=?",
+                    "SELECT * FROM project_reservation WHERE UPPER(project_code)=UPPER(?) AND sap_code=? AND storage_loc=?",
                     (p["project_code"], p["sap_code"], p["storage_loc"]),
                 ).fetchone()
                 if resv and float(resv["remaining_qty"]) > 0:
-                    deduct = min(float(resv["remaining_qty"]), float(p["req_qty"] or 0))
+                    # 优先按 SAP 实际过账数量 posted_qty 核减预留，避免部分发料时按申请量多扣项目预留
+                    posted_map = info.get("posted_qty_by_item") or {}
+                    actual_posted = float(
+                        posted_map.get((str(p["sap_code"] or "").strip(), str(p["storage_loc"] or "").strip()), 0.0)
+                        or 0.0
+                    )
+                    req_q = float(p["req_qty"] or 0)
+                    deduct_base = min(req_q, actual_posted) if actual_posted > 0 else req_q
+                    deduct = min(float(resv["remaining_qty"]), deduct_base)
                     if deduct > 0:
                         new_cons = round(float(resv["consumed_qty"]) + deduct, 4)
                         new_rem = max(0.0, round(float(resv["target_qty"]) - new_cons, 4))
@@ -236,7 +309,7 @@ def sync_approval_from_picking_records() -> dict:
                             (
                                 p["project_code"], p["sap_code"], p["storage_loc"],
                                 "领料核减", float(resv["remaining_qty"]), new_rem,
-                                f"SAP过账自动核销:{pick_no}/{p['permit_no']}", "系统自动核销", ts,
+                                f"SAP过账自动核销:{pick_no}/{p['permit_no']}(实发{deduct})", "系统自动核销", ts,
                             ),
                         )
                 stats["updated"] += 1
@@ -321,8 +394,8 @@ def sync_approval_from_picking_records() -> dict:
                 })
                 continue
 
-            # [优先 4] 半成功自动纠偏：此前因超时/异常被标为 FAILED，但 SAP 快照已证实该领料单真实存在且处于有效审批中
-            if (p.get("status") or "") == "FAILED":
+            # [优先 4] 半成功自动纠偏：此前因超时/异常被标为 FAILED / MANUAL_VERIFY，但 SAP 快照已证实该领料单真实存在且处于有效审批中
+            if (p.get("status") or "") in ("FAILED", "MANUAL_VERIFY"):
                 healed_app = "批准" if (p["sap_pdf_path"] or "").strip() else new_status
                 healed_msg = "SAP 快照已核实领料单存在，自动恢复审批跟踪"
                 conn.execute(
@@ -334,7 +407,7 @@ def sync_approval_from_picking_records() -> dict:
                     UPDATE issue_audit_trail
                     SET exec_status='QUEUED'
                     WHERE permit_no IN (?, ?) AND sap_code=? AND storage_loc=?
-                      AND exec_status = 'FAILED'
+                      AND exec_status IN ('FAILED', 'MANUAL_VERIFY')
                     """,
                     (p["permit_no"], batch_id or p["permit_no"], p["sap_code"], p["storage_loc"]),
                 )
@@ -343,7 +416,7 @@ def sync_approval_from_picking_records() -> dict:
                     UPDATE sap_rpa_queue
                     SET status='WAIT_APPROVAL', approval_status=?, step_msg=?, error_msg='', updated_at=?
                     WHERE (permit_no=? OR sap_pick_no=? OR (? != '' AND batch_id=?))
-                      AND status = 'FAILED'
+                      AND status IN ('FAILED', 'MANUAL_VERIFY')
                     """,
                     (healed_app, healed_msg, ts, p["permit_no"], pick_no, batch_id, batch_id),
                 )

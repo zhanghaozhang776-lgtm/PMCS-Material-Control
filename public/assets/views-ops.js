@@ -971,9 +971,21 @@
         toast("特殊库存 Q 必须填写 WBS 元素", "error");
         return;
       }
+      const INT_UNITS = new Set(["个","件","台","套","根","条","包","卷","箱","张","片","把","块","支","瓶","桶","盒","袋","副","对","组","只","粒","颗","PCS","PC","EA","SET","UNIT","ST","PCE"]);
       for (let i = 0; i < flowLines.length; i++) {
-        if (!(Number(flowLines[i].req_qty) > 0)) {
+        const qNum = Number(flowLines[i].req_qty);
+        if (!(qNum > 0)) {
           toast(`第 ${i + 1} 行领料数量必须大于 0`, "error");
+          return;
+        }
+        const uStr = String(flowLines[i].unit || "").trim();
+        if (INT_UNITS.has(uStr) || INT_UNITS.has(uStr.toUpperCase())) {
+          if (Math.abs(qNum - Math.round(qNum)) > 1e-6) {
+            toast(`第 ${i + 1} 行计量单位「${uStr}」不允许小数，请输入整数`, "error");
+            return;
+          }
+        } else if (Math.abs(qNum * 1000 - Math.round(qNum * 1000)) > 1e-5) {
+          toast(`第 ${i + 1} 行领料数量最多支持 3 位小数（SAP 精度限制）`, "error");
           return;
         }
       }
@@ -997,10 +1009,11 @@
       if (draftBtn) draftBtn.disabled = true;
       if (autoDispatchSap && submitBtn) submitBtn.textContent = "提交中…";
       if (!autoDispatchSap && draftBtn) draftBtn.textContent = "保存中…";
+      const clientReqId = `REQ_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       try {
         const itemsPayload = flowLines.map((l) => ({
           project_code: proj,
-          code: l.design_code || l.sap_code,
+          code: l.sap_code || l.design_code,
           storage_loc: loc,
           req_qty: Number(l.req_qty),
           movement_type: mv,
@@ -1020,7 +1033,12 @@
 
         const res = await api("/api/permits/batch-apply", {
           method: "POST",
-          body: { items: itemsPayload, unposted_warning_ack: ackChecked, auto_dispatch_sap: autoDispatchSap },
+          body: {
+            items: itemsPayload,
+            unposted_warning_ack: ackChecked,
+            auto_dispatch_sap: autoDispatchSap,
+            client_request_id: clientReqId,
+          },
         });
         if (autoDispatchSap) {
           toast(`已生成领料流程单 ${res.flow_no}（共 ${res.count} 项物料）并推入 SAP 队列`, "ok");
@@ -1031,7 +1049,9 @@
         if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
         if (typeof onDone === "function") await onDone();
       } catch (err) {
-        if (err.status === 409 && err.payload && err.payload.warnings) {
+        if (err.status === 409 && err.payload && err.payload.code === "DUPLICATE_SUBMIT") {
+          toast(err.message || "5 分钟内已提交过相同领料单，已防重拦截，请先核实原单状态", "warn");
+        } else if (err.status === 409 && err.payload && err.payload.warnings) {
           err.payload.warnings.forEach((w) => {
             const target = flowLines.find((l) => l.sap_code === w.sap_code);
             if (target) target.unposted_cnt = Math.max(1, (w.records || []).length);

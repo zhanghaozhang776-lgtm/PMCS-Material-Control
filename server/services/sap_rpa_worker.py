@@ -2215,6 +2215,7 @@ def run_create_pick_sap_flow(
     session: dict | None = None,
     on_step=None,
     on_pick_no=None,
+    on_before_create=None,
 ) -> str:
     """
     主平台(8000) 与 独立助手(8010) 共享的阶段一 SAP 建单核心执行引擎：
@@ -2368,7 +2369,9 @@ def run_create_pick_sap_flow(
                 arch.snap(f"{pfx}05a_before_select_all", hwnd=hwnd, note="点击「全选」前")
                 _click_select_all_and_verify(hwnd, target_tag=target_tag)
                 arch.snap(f"{pfx}05b_after_select_all", hwnd=hwnd, note="点击「全选」后（核查勾选列）")
-                # 标记已进入创建领料单动作：此后绝不自动重试，彻底杜绝重复建单！
+                # 标记已进入创建领料单动作：先通知主平台持久化 creation_attempted=1，此后绝不自动重试，彻底杜绝重复建单！
+                if on_before_create:
+                    on_before_create()
                 creation_attempted = True
                 _click_ocr_text(
                     hwnd, "创建领料单", exact=True, timeout=10, max_y_ratio=0.45,
