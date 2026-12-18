@@ -21,7 +21,7 @@ def get_conn() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA busy_timeout=15000;")
-    conn.execute("PRAGMA cache_size=-32000;")
+    conn.execute("PRAGMA cache_size=-64000;")
     conn.execute("PRAGMA temp_store=MEMORY;")
     conn.execute("PRAGMA foreign_keys=ON;")
     return conn
@@ -451,3 +451,18 @@ def init_db():
                 """,
                 ("designer1", hash_login_password("123456"), "张工(示例设计师)", "键合研发部", "DESIGNER", "3300MM001", "800", ts, ts),
             )
+        # 性能加速索引（部分索引与覆盖索引，万级~十万级数据保持毫秒级查询，零业务变更）
+        for idx_sql in (
+            "CREATE INDEX IF NOT EXISTS idx_permit_active_lock ON issue_permit(sap_code, storage_loc, req_qty) WHERE status IN ('DRAFT','LOCKED','QUEUED','RUNNING','MANUAL_VERIFY')",
+            "CREATE INDEX IF NOT EXISTS idx_permit_applicant_created ON issue_permit(applicant_id, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_permit_status_created ON issue_permit(status, created_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_rpa_queue_active ON sap_rpa_queue(status, id) WHERE status IN ('QUEUED','PENDING','CLAIMED','RUNNING')",
+            "CREATE INDEX IF NOT EXISTS idx_pick_sap_loc_unposted ON sap_picking_records(sap_code, storage_loc, pick_qty) WHERE is_unposted_active = 1",
+            "CREATE INDEX IF NOT EXISTS idx_pick_no_flags ON sap_picking_records(pick_no, deleted_flag, posted_flag, closed_flag, approval_status)",
+            "CREATE INDEX IF NOT EXISTS idx_pick_loc_posted ON sap_picking_records(storage_loc, posted_flag)",
+            "CREATE INDEX IF NOT EXISTS idx_resv_active_lookup ON project_reservation(sap_code, storage_loc, project_code, remaining_qty, priority) WHERE remaining_qty > 0",
+            "CREATE INDEX IF NOT EXISTS idx_po_sap_qty ON sap_po_open(sap_code, open_qty)",
+            "CREATE INDEX IF NOT EXISTS idx_stock_loc_sap_qty ON sap_stock_snapshot(storage_loc, sap_code, sap_qty)",
+        ):
+            conn.execute(idx_sql)
+        conn.execute("PRAGMA optimize;")

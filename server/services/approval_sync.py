@@ -37,7 +37,11 @@ STATUS_WAITING_EXCEL = "等待Excel确认"
 _SKIP_PERMIT_STATUS = ("CANCELLED", "EXPIRED", "SUCCESS")
 
 
-def _aggregate_by_pick_no(conn) -> dict[str, dict]:
+def _aggregate_by_pick_no(
+    conn,
+    target_pick_nos: set[str] | None = None,
+    include_pmcs_tagged: bool = True,
+) -> dict[str, dict]:
     """
     把同一领料单号的多行明细聚合成审批、删除/关闭与过账摘要：
     - all_posted：所有未删除明细均已标 posted_flag='X' → True（SAP 已过账发料，可自动核销）。
@@ -46,14 +50,43 @@ def _aggregate_by_pick_no(conn) -> dict[str, dict]:
     - status：任一有效行包含「拒绝」→ 拒绝；全部批准 → 待打印PDF；否则准备中。
     - material_doc：提取 SAP 过账物料凭证号（若无则回退单号）。
     """
-    rows = conn.execute(
-        """
-        SELECT pick_no, approval_status, posted_flag, deleted_flag, closed_flag, material_doc,
-               sap_code, storage_loc, pick_qty, posted_qty, header_remark
-        FROM sap_picking_records
-        WHERE pick_no != ''
-        """
-    ).fetchall()
+    pick_filter: set[str] = {p.strip() for p in (target_pick_nos or set()) if p and p.strip()}
+    if target_pick_nos is not None:
+        if include_pmcs_tagged:
+            tag_rows = conn.execute(
+                "SELECT DISTINCT pick_no FROM sap_picking_records WHERE pick_no != '' AND header_remark LIKE '%[PMCS:%'"
+            ).fetchall()
+            for tr in tag_rows:
+                tp = (tr["pick_no"] or "").strip()
+                if tp:
+                    pick_filter.add(tp)
+        if not pick_filter:
+            return {}
+        rows = []
+        p_list = sorted(pick_filter)
+        for i in range(0, len(p_list), 500):
+            chunk = p_list[i : i + 500]
+            ph = ",".join("?" for _ in chunk)
+            rows.extend(
+                conn.execute(
+                    f"""
+                    SELECT pick_no, approval_status, posted_flag, deleted_flag, closed_flag, material_doc,
+                           sap_code, storage_loc, pick_qty, posted_qty, header_remark
+                    FROM sap_picking_records
+                    WHERE pick_no IN ({ph})
+                    """,
+                    chunk,
+                ).fetchall()
+            )
+    else:
+        rows = conn.execute(
+            """
+            SELECT pick_no, approval_status, posted_flag, deleted_flag, closed_flag, material_doc,
+                   sap_code, storage_loc, pick_qty, posted_qty, header_remark
+            FROM sap_picking_records
+            WHERE pick_no != ''
+            """
+        ).fetchall()
 
     grouped: dict[str, list[dict]] = defaultdict(list)
     for r in rows:
@@ -139,11 +172,6 @@ def sync_approval_from_picking_records() -> dict:
     }
 
     with db_read() as conn:
-        by_pick = _aggregate_by_pick_no(conn)
-        flow_to_pick: dict[str, str] = {}
-        for pno_k, pinfo in by_pick.items():
-            for ft in pinfo.get("flow_tags") or ():
-                flow_to_pick[ft] = pno_k
         unclaimed_permits = [
             dict(r) for r in conn.execute(
                 """
@@ -154,7 +182,7 @@ def sync_approval_from_picking_records() -> dict:
                   AND status IN ('QUEUED', 'RUNNING', 'FAILED', 'MANUAL_VERIFY')
                 """
             ).fetchall()
-        ] if flow_to_pick else []
+        ]
         permits = [
             dict(r) for r in conn.execute(
                 f"""
@@ -168,6 +196,16 @@ def sync_approval_from_picking_records() -> dict:
                 _SKIP_PERMIT_STATUS,
             ).fetchall()
         ]
+        if not permits and not unclaimed_permits:
+            return stats
+        target_pnos = {(p["sap_pick_no"] or "").strip() for p in permits if (p["sap_pick_no"] or "").strip()}
+        by_pick = _aggregate_by_pick_no(conn, target_pick_nos=target_pnos, include_pmcs_tagged=bool(unclaimed_permits))
+        flow_to_pick: dict[str, str] = {}
+        for pno_k, pinfo in by_pick.items():
+            for ft in pinfo.get("flow_tags") or ():
+                flow_to_pick[ft] = pno_k
+        if not flow_to_pick:
+            unclaimed_permits = []
 
     if not by_pick:
         return stats

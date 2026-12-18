@@ -422,7 +422,7 @@
   // ==================== 2. Unified Picking Flow Modal ====================
   async function openPickingFlowModal(onDone, opts = {}) {
     if (PMCS.syncSapConfig) {
-      await PMCS.syncSapConfig();
+      await PMCS.syncSapConfig({ force: true });
     }
     const projects = getProjectChoices();
     const rawDefProj =
@@ -2083,7 +2083,9 @@
       });
     }
 
+    let pfReqSeq = 0;
     async function loadData() {
+      const mySeq = ++pfReqSeq;
       curStatus = $("#pf-status").value;
       curProj = $("#pf-proj").value;
       curQ = (sf ? sf.getValue() : curQ).trim();
@@ -2097,10 +2099,12 @@
       });
       try {
         const res = await api(`/api/permits?${qs.toString()}`);
+        if (mySeq !== pfReqSeq) return;
         allFlows = groupPermitsIntoFlows(res.items || []);
         page = 1;
         renderFlowsTable();
       } catch (err) {
+        if (mySeq !== pfReqSeq) return;
         toast(err.message || "加载领料单列表失败", "error");
       }
     }
@@ -2124,39 +2128,41 @@
       loadData();
     };
 
-    await loadData();
-
-    // 若当前用户近期有已批准的特批借调，顶部提示并支持一键带参新建领料单
-    try {
-      const mbRes = await api("/api/borrows/my-approved?days=14");
-      const mbList = mbRes.items || [];
-      const noticeEl = $("#pf-borrow-notice");
-      if (noticeEl && mbList.length) {
-        const latest = mbList[0];
-        noticeEl.innerHTML = `
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 14px;margin-bottom:12px;border-radius:var(--radius-xl);background:var(--color-status-green-bg,rgba(22,163,74,0.08));border:1px solid rgba(22,163,74,0.28);font-size:12.5px;">
-            <div><b>特批借调已批准：</b>您近 14 天有 <b>${mbList.length}</b> 笔借调已获批（最新：${esc(latest.from_project)} → <b>${esc(latest.to_project)}</b> · <span class="mono">${esc(latest.design_code || latest.sap_code)}</span> × ${fmt(latest.req_qty)}），额度已划入项目预留。</div>
-            <button type="button" class="btn btn-xs btn-primary" id="pf-borrow-pick-btn">按最新借调去领料</button>
-          </div>`;
-        const bPickBtn = $("#pf-borrow-pick-btn");
-        if (bPickBtn) {
-          bPickBtn.onclick = async () => {
-            try {
-              const det = await api(`/api/materials/${encodeURIComponent(latest.sap_code)}/detail?storage_loc=${encodeURIComponent(latest.storage_loc || "1001")}&project_code=${encodeURIComponent(latest.to_project || "")}`);
-              await openPickingFlowModal(loadData, {
-                projectCode: latest.to_project,
-                storageLoc: latest.storage_loc || "1001",
-                initialMaterial: det,
-                initialQty: Number(latest.req_qty || 1),
-                initialRemark: `特批借调#${latest.id}(${latest.from_project}→${latest.to_project})`,
-              });
-            } catch (e) {
-              toast(e.message || "加载物料详情失败", "error");
-            }
-          };
+    // 并行加载领料单列表与近期已批准特批借调提示，消除串行等待
+    const loadApprovedBorrowNotice = async () => {
+      try {
+        const mbRes = await api("/api/borrows/my-approved?days=14");
+        const mbList = mbRes.items || [];
+        const noticeEl = $("#pf-borrow-notice");
+        if (noticeEl && mbList.length) {
+          const latest = mbList[0];
+          noticeEl.innerHTML = `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 14px;margin-bottom:12px;border-radius:var(--radius-xl);background:var(--color-status-green-bg,rgba(22,163,74,0.08));border:1px solid rgba(22,163,74,0.28);font-size:12.5px;">
+              <div><b>特批借调已批准：</b>您近 14 天有 <b>${mbList.length}</b> 笔借调已获批（最新：${esc(latest.from_project)} → <b>${esc(latest.to_project)}</b> · <span class="mono">${esc(latest.design_code || latest.sap_code)}</span> × ${fmt(latest.req_qty)}），额度已划入项目预留。</div>
+              <button type="button" class="btn btn-xs btn-primary" id="pf-borrow-pick-btn">按最新借调去领料</button>
+            </div>`;
+          const bPickBtn = $("#pf-borrow-pick-btn");
+          if (bPickBtn) {
+            bPickBtn.onclick = async () => {
+              try {
+                const det = await api(`/api/materials/${encodeURIComponent(latest.sap_code)}/detail?storage_loc=${encodeURIComponent(latest.storage_loc || "1001")}&project_code=${encodeURIComponent(latest.to_project || "")}`);
+                await openPickingFlowModal(loadData, {
+                  projectCode: latest.to_project,
+                  storageLoc: latest.storage_loc || "1001",
+                  initialMaterial: det,
+                  initialQty: Number(latest.req_qty || 1),
+                  initialRemark: `特批借调#${latest.id}(${latest.from_project}→${latest.to_project})`,
+                });
+              } catch (e) {
+                toast(e.message || "加载物料详情失败", "error");
+              }
+            };
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    };
+
+    await Promise.all([loadData(), loadApprovedBorrowNotice()]);
   }
 
   // ==================== 5. Reservations View + Modals + Logs Drawer ====================

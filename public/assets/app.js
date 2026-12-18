@@ -314,12 +314,35 @@
     }
   }
 
-  async function syncSapConfig() {
+  let _sapCfgTs = 0;
+  let _sapCfgUser = "";
+  let _sapCfgInflight = null;
+
+  async function syncSapConfig(opts = {}) {
     if (!state.user) return;
+    const uname = String(state.user.username || "");
+    const force = !!(opts && opts.force);
+    const nowMs = Date.now();
+    if (!force && _sapCfgUser === uname && nowMs - _sapCfgTs < 5000) {
+      return;
+    }
+    if (_sapCfgInflight && _sapCfgUser === uname && !force) {
+      return _sapCfgInflight;
+    }
+    const req = (async () => {
+      try {
+        const d = await api("/api/config");
+        _applySapDictPayload(d);
+        _sapCfgTs = Date.now();
+        _sapCfgUser = uname;
+      } catch (_) {}
+    })();
+    _sapCfgInflight = req;
     try {
-      const d = await api("/api/config");
-      _applySapDictPayload(d);
-    } catch (_) {}
+      await req;
+    } finally {
+      if (_sapCfgInflight === req) _sapCfgInflight = null;
+    }
   }
 
   async function refreshShellMeta() {
@@ -329,8 +352,10 @@
         const d = await api(`/api/dashboard/summary?storage_loc=${encodeURIComponent(state.storageLoc)}`);
         if (d.kpi) state.kpi = d.kpi;
         _applySapDictPayload(d);
+        _sapCfgTs = Date.now();
+        _sapCfgUser = String(state.user.username || "");
       } else {
-        await syncSapConfig();
+        await syncSapConfig({ force: true });
       }
       renderNav();
       syncTopbarBell();

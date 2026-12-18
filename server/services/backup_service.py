@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 import os
@@ -15,16 +16,29 @@ logger = logging.getLogger("pmcs.backup")
 CONFIG_PATH = BASE_DIR / "config" / "app_config.json"
 SECRET_KEY_PATH = BASE_DIR / "config" / "secret.key"
 _CFG_LOCK = threading.Lock()
+_CFG_CACHE_SIG: tuple | None = None
+_CFG_CACHE_DATA: dict = {}
 
 
 def load_config() -> dict:
+    global _CFG_CACHE_SIG, _CFG_CACHE_DATA
     with _CFG_LOCK:
-        if CONFIG_PATH.exists():
-            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        return {}
+        if not CONFIG_PATH.exists():
+            _CFG_CACHE_SIG = None
+            _CFG_CACHE_DATA = {}
+            return {}
+        st = CONFIG_PATH.stat()
+        sig = (str(CONFIG_PATH), st.st_mtime_ns, st.st_size)
+        if _CFG_CACHE_SIG == sig:
+            return copy.deepcopy(_CFG_CACHE_DATA)
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        _CFG_CACHE_SIG = sig
+        _CFG_CACHE_DATA = data
+        return copy.deepcopy(data)
 
 
 def save_config(cfg: dict):
+    global _CFG_CACHE_SIG, _CFG_CACHE_DATA
     with _CFG_LOCK:
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         tmp = CONFIG_PATH.with_suffix(".json.tmp")
@@ -34,6 +48,13 @@ def save_config(cfg: dict):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, CONFIG_PATH)
+        try:
+            st = CONFIG_PATH.stat()
+            _CFG_CACHE_SIG = (str(CONFIG_PATH), st.st_mtime_ns, st.st_size)
+            _CFG_CACHE_DATA = copy.deepcopy(cfg)
+        except Exception:
+            _CFG_CACHE_SIG = None
+            _CFG_CACHE_DATA = {}
 
 
 def perform_hot_backup(reason: str = "manual") -> dict:

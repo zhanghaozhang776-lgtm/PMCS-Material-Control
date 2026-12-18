@@ -31,6 +31,7 @@ from .crypto_utils import (
     verify_login_password,
     verify_session_token,
 )
+from . import database as _db_mod
 from .database import BASE_DIR, db_read, db_write, init_db, now_str
 from .services.sap_template_gen import generate_unplanned_picking_excel
 from .services.sap_rpa_worker import (
@@ -1655,13 +1656,43 @@ def _compute_data_health(conn, cfg: dict | None = None) -> dict:
     }
 
 
+_SNAPSHOT_CACHE_LOCK = threading.Lock()
+_SNAPSHOT_CACHE: dict[tuple, tuple[float, object]] = {}
+
+
+def _get_snapshot_cached(conn, cache_key: tuple, builder, ttl_sec: float = 30.0):
+    """零过期风险的快照聚合缓存：以 (DB路径, file_ingest_log最大ID, key) 为键，数据一导入即刻自动失效"""
+    try:
+        ingest_row = conn.execute("SELECT COALESCE(MAX(id), 0) AS mx FROM file_ingest_log").fetchone()
+        ingest_id = int(ingest_row["mx"] or 0) if ingest_row else 0
+    except Exception:
+        ingest_id = 0
+    full_key = (str(_db_mod.DB_PATH), ingest_id, cache_key)
+    now_t = time.monotonic()
+    with _SNAPSHOT_CACHE_LOCK:
+        hit = _SNAPSHOT_CACHE.get(full_key)
+        if hit is not None and (now_t - hit[0]) <= ttl_sec:
+            return hit[1]
+    val = builder()
+    with _SNAPSHOT_CACHE_LOCK:
+        if len(_SNAPSHOT_CACHE) > 64:
+            _SNAPSHOT_CACHE.clear()
+        _SNAPSHOT_CACHE[full_key] = (now_t, val)
+    return val
+
+
 def _build_sap_defaults_and_reserved(conn, cfg: dict) -> tuple[dict, list[str], list[str]]:
     reserved_projects = [r["project_code"] for r in conn.execute(
         "SELECT DISTINCT project_code FROM project_reservation WHERE project_code != '' AND remaining_qty > 0 ORDER BY project_code"
     ).fetchall()]
-    recent_orders = [dict(r) for r in conn.execute(
-        "SELECT order_no, MAX(order_desc) AS order_desc, COUNT(*) AS cnt FROM sap_picking_records WHERE order_no != '' GROUP BY order_no ORDER BY cnt DESC LIMIT 12"
-    ).fetchall()]
+    recent_orders = _get_snapshot_cached(
+        conn,
+        ("recent_orders",),
+        lambda: [dict(r) for r in conn.execute(
+            "SELECT order_no, MAX(order_desc) AS order_desc, COUNT(*) AS cnt FROM sap_picking_records WHERE order_no != '' GROUP BY order_no ORDER BY cnt DESC LIMIT 12"
+        ).fetchall()],
+        ttl_sec=60.0,
+    )
     picking_projects = cfg.get("picking_projects") or reserved_projects or ["HB", "FB"]
     plants = cfg.get("plants") or [cfg.get("default_plant", "3300")]
     picking_orders = cfg.get("picking_orders") or [{"order_no": o["order_no"], "desc": o["order_desc"], "project_code": ""} for o in recent_orders]
@@ -1999,19 +2030,21 @@ def search_materials(
                 LIMIT ? OFFSET ?
             """
             rows = conn.execute(sql, [storage_loc] + join_params + where_params + [eff_ps, offset]).fetchall()
-            pt_rows = conn.execute(
-                "SELECT COALESCE(NULLIF(part_type, ''), '(空白)') AS v, COUNT(*) AS c FROM mdm_material_map GROUP BY v ORDER BY c DESC, v ASC"
-            ).fetchall()
-            part_types = [r["v"] for r in pt_rows if r["v"] != "(空白)"]
-            all_mat_cnt = sum(int(r["c"]) for r in pt_rows)
-            unp_yes = conn.execute(
-                "SELECT COUNT(DISTINCT sap_code) AS c FROM sap_picking_records WHERE (? = 'ALL' OR storage_loc = ?) AND is_unposted_active = 1",
-                (storage_loc, storage_loc),
-            ).fetchone()["c"]
-            facets = {
-                "part_type": [[r["v"], int(r["c"])] for r in pt_rows],
-                "unposted_cnt": [["无", max(0, all_mat_cnt - int(unp_yes))], ["有卡单", int(unp_yes)]],
-            }
+            def _load_mat_facets():
+                pt_rows = conn.execute(
+                    "SELECT COALESCE(NULLIF(part_type, ''), '(空白)') AS v, COUNT(*) AS c FROM mdm_material_map GROUP BY v ORDER BY c DESC, v ASC"
+                ).fetchall()
+                p_types = [r["v"] for r in pt_rows if r["v"] != "(空白)"]
+                all_cnt = sum(int(r["c"]) for r in pt_rows)
+                u_yes = conn.execute(
+                    "SELECT COUNT(DISTINCT sap_code) AS c FROM sap_picking_records WHERE (? = 'ALL' OR storage_loc = ?) AND is_unposted_active = 1",
+                    (storage_loc, storage_loc),
+                ).fetchone()["c"]
+                return p_types, {
+                    "part_type": [[r["v"], int(r["c"])] for r in pt_rows],
+                    "unposted_cnt": [["无", max(0, all_cnt - int(u_yes))], ["有卡单", int(u_yes)]],
+                }
+            part_types, facets = _get_snapshot_cached(conn, ("materials_facets", storage_loc), _load_mat_facets, ttl_sec=30.0)
         else:
             sql = f"""
                 SELECT m.sap_code, m.design_code, m.mdm_code, m.material_name, m.spec, m.unit, m.brand, m.brand_model, m.part_type, m.control_level,
@@ -2095,16 +2128,12 @@ def suggest_materials(
     q = q.strip()
     like = f"%{q}%"
     prefix = f"{q}%"
+    eff_limit = min(max(10, limit), 200)
     with db_read() as conn:
-        sql = """
+        # 先定位最终命中的 Top N 料号，再仅对这 <=200 条计算在途/预留/锁库/卡单，万级主数据提速显著
+        base_sql = """
             SELECT m.design_code, m.sap_code, m.material_name, m.brand_model, m.brand, m.spec, m.unit, m.part_type,
-                   COALESCE(s.sap_qty, 0) AS sap_qty,
-                   COALESCE((SELECT SUM(open_qty) FROM sap_po_open po WHERE po.sap_code = m.sap_code), 0) AS open_po_qty,
-                   COALESCE((SELECT SUM(remaining_qty) FROM project_reservation r WHERE r.sap_code = m.sap_code AND (? = 'ALL' OR r.storage_loc = ?) AND r.remaining_qty > 0), 0) AS total_reserved,
-                   COALESCE((SELECT SUM(remaining_qty) FROM project_reservation r WHERE r.sap_code = m.sap_code AND (? = 'ALL' OR r.storage_loc = ?) AND UPPER(r.project_code) = UPPER(?) AND r.remaining_qty > 0), 0) AS own_reserved,
-                   COALESCE((SELECT SUM(req_qty) FROM issue_permit p WHERE p.sap_code = m.sap_code AND (? = 'ALL' OR p.storage_loc = ?) AND """ + _active_permit_lock_sql("p") + """), 0) AS locked_qty,
-                   COALESCE((SELECT COUNT(*) FROM sap_picking_records pk WHERE pk.sap_code = m.sap_code AND (? = 'ALL' OR pk.storage_loc = ?) AND pk.is_unposted_active = 1), 0) AS unposted_cnt,
-                   COALESCE((SELECT SUM(pick_qty) FROM sap_picking_records pk WHERE pk.sap_code = m.sap_code AND (? = 'ALL' OR pk.storage_loc = ?) AND pk.is_unposted_active = 1), 0) AS unposted_qty
+                   COALESCE(s.sap_qty, 0) AS sap_qty
             FROM mdm_material_map m
             LEFT JOIN (
                 SELECT sap_code, SUM(sap_qty) AS sap_qty
@@ -2114,31 +2143,45 @@ def suggest_materials(
             ) s ON m.sap_code = s.sap_code
             WHERE m.design_code != ''
         """
-        params = [
+        base_params: list = [storage_loc, storage_loc]
+        if q:
+            base_sql += " AND (m.design_code LIKE ? OR m.sap_code LIKE ? OR m.material_name LIKE ? OR m.spec LIKE ? OR m.brand_model LIKE ?)"
+            base_params.extend([like, like, like, like, like])
+            base_sql += " ORDER BY CASE WHEN m.design_code LIKE ? OR m.sap_code LIKE ? THEN 0 WHEN m.design_code LIKE ? OR m.sap_code LIKE ? THEN 1 ELSE 2 END, COALESCE(s.sap_qty, 0) DESC, m.design_code ASC LIMIT ?"
+            base_params.extend([prefix, prefix, like, like, eff_limit])
+        else:
+            base_sql += " ORDER BY COALESCE(s.sap_qty, 0) DESC, m.design_code ASC LIMIT ?"
+            base_params.append(eff_limit)
+
+        sql = f"""
+            SELECT top_m.*,
+                   COALESCE((SELECT SUM(open_qty) FROM sap_po_open po WHERE po.sap_code = top_m.sap_code), 0) AS open_po_qty,
+                   COALESCE((SELECT SUM(remaining_qty) FROM project_reservation r WHERE r.sap_code = top_m.sap_code AND (? = 'ALL' OR r.storage_loc = ?) AND r.remaining_qty > 0), 0) AS total_reserved,
+                   COALESCE((SELECT SUM(remaining_qty) FROM project_reservation r WHERE r.sap_code = top_m.sap_code AND (? = 'ALL' OR r.storage_loc = ?) AND UPPER(r.project_code) = UPPER(?) AND r.remaining_qty > 0), 0) AS own_reserved,
+                   COALESCE((SELECT SUM(req_qty) FROM issue_permit p WHERE p.sap_code = top_m.sap_code AND (? = 'ALL' OR p.storage_loc = ?) AND {_active_permit_lock_sql("p")}), 0) AS locked_qty,
+                   COALESCE((SELECT COUNT(*) FROM sap_picking_records pk WHERE pk.sap_code = top_m.sap_code AND (? = 'ALL' OR pk.storage_loc = ?) AND pk.is_unposted_active = 1), 0) AS unposted_cnt,
+                   COALESCE((SELECT SUM(pick_qty) FROM sap_picking_records pk WHERE pk.sap_code = top_m.sap_code AND (? = 'ALL' OR pk.storage_loc = ?) AND pk.is_unposted_active = 1), 0) AS unposted_qty
+            FROM ({base_sql}) AS top_m
+        """
+        outer_params = [
             storage_loc, storage_loc,
             storage_loc, storage_loc, project_code,
             storage_loc, storage_loc,
             storage_loc, storage_loc,
             storage_loc, storage_loc,
-            storage_loc, storage_loc,
         ]
-        if q:
-            sql += " AND (m.design_code LIKE ? OR m.sap_code LIKE ? OR m.material_name LIKE ? OR m.spec LIKE ? OR m.brand_model LIKE ?)"
-            params.extend([like, like, like, like, like])
-            sql += " ORDER BY CASE WHEN m.design_code LIKE ? OR m.sap_code LIKE ? THEN 0 WHEN m.design_code LIKE ? OR m.sap_code LIKE ? THEN 1 ELSE 2 END, COALESCE(s.sap_qty, 0) DESC, m.design_code ASC LIMIT ?"
-            params.extend([prefix, prefix, like, like, min(max(10, limit), 200)])
-        else:
-            sql += " ORDER BY COALESCE(s.sap_qty, 0) DESC, m.design_code ASC LIMIT ?"
-            params.append(min(max(10, limit), 200))
-        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        rows = [dict(r) for r in conn.execute(sql, outer_params + base_params).fetchall()]
         # 严格以 AI-Material Data (mdm_material_map) 为唯一主数据真相源，禁止旁路从 sap_stock_snapshot 混入 SAP 垃圾编码
 
         resv_by_sap: dict[str, list[dict]] = {}
-        for rr in conn.execute(
-            "SELECT sap_code, project_code, remaining_qty, arrived_locked_qty, priority FROM project_reservation WHERE (? = 'ALL' OR storage_loc = ?) AND remaining_qty > 0",
-            (storage_loc, storage_loc),
-        ).fetchall():
-            resv_by_sap.setdefault(rr["sap_code"], []).append(dict(rr))
+        if rows:
+            s_codes = list({r["sap_code"] for r in rows})
+            ph_s = ",".join("?" for _ in s_codes)
+            for rr in conn.execute(
+                f"SELECT sap_code, project_code, remaining_qty, arrived_locked_qty, priority FROM project_reservation WHERE (? = 'ALL' OR storage_loc = ?) AND remaining_qty > 0 AND sap_code IN ({ph_s})",
+                [storage_loc, storage_loc] + s_codes,
+            ).fetchall():
+                resv_by_sap.setdefault(rr["sap_code"], []).append(dict(rr))
 
     items = []
     for r in rows:
@@ -3365,20 +3408,43 @@ def list_permits(status: str = "", project_code: str = "", q: str = "", limit: i
         total_lines = conn.execute(f"SELECT COUNT(*) AS c FROM issue_permit p {where_sql}", params).fetchone()["c"]
         sql = f"SELECT p.* FROM issue_permit p {where_sql} ORDER BY p.created_at DESC, p.rowid ASC LIMIT ?"
         rows = [dict(r) for r in conn.execute(sql, params + [eff_limit]).fetchall()]
-        # Attach latest RPA queue state & queue position per flow (batch_id) or legacy permit_no
-        q_rows = conn.execute(
-            "SELECT id, task_id, permit_no, batch_id, status, step_msg, error_msg FROM sap_rpa_queue ORDER BY id ASC"
-        ).fetchall()
+        # Attach latest RPA queue state & queue position per flow (batch_id) or legacy permit_no (仅按需查活跃队列与当前页单据，避免全表扫描历史队列)
         q_map = {}
         queued_order = []
-        for qr in q_rows:
-            qrd = dict(qr)
-            key = (qrd.get("batch_id") or "").strip() or qrd["permit_no"]
-            q_map[key] = qrd
-            q_map[qrd["permit_no"]] = qrd
-            if qrd["status"] in ("QUEUED", "PENDING") and key not in queued_order:
+        for qr in conn.execute(
+            "SELECT id, permit_no, batch_id FROM sap_rpa_queue WHERE status IN ('QUEUED', 'PENDING') ORDER BY id ASC"
+        ).fetchall():
+            key = (qr["batch_id"] or "").strip() or qr["permit_no"]
+            if key and key not in queued_order:
                 queued_order.append(key)
         pos_map = {k: idx + 1 for idx, k in enumerate(queued_order)}
+        if rows:
+            page_batches = sorted({(it.get("rpa_batch_id") or "").strip() for it in rows if (it.get("rpa_batch_id") or "").strip()})
+            page_pnos = sorted({(it.get("permit_no") or "").strip() for it in rows if (it.get("permit_no") or "").strip()})
+            matched_q: list[dict] = []
+            for i in range(0, len(page_batches), 400):
+                ch = page_batches[i : i + 400]
+                ph_q = ",".join("?" for _ in ch)
+                matched_q.extend(
+                    dict(r) for r in conn.execute(
+                        f"SELECT id, task_id, permit_no, batch_id, status, step_msg, error_msg FROM sap_rpa_queue WHERE batch_id IN ({ph_q}) ORDER BY id ASC",
+                        ch,
+                    ).fetchall()
+                )
+            for i in range(0, len(page_pnos), 400):
+                ch = page_pnos[i : i + 400]
+                ph_q = ",".join("?" for _ in ch)
+                matched_q.extend(
+                    dict(r) for r in conn.execute(
+                        f"SELECT id, task_id, permit_no, batch_id, status, step_msg, error_msg FROM sap_rpa_queue WHERE permit_no IN ({ph_q}) ORDER BY id ASC",
+                        ch,
+                    ).fetchall()
+                )
+            matched_q.sort(key=lambda x: int(x.get("id") or 0))
+            for qrd in matched_q:
+                key = (qrd.get("batch_id") or "").strip() or qrd["permit_no"]
+                q_map[key] = qrd
+                q_map[qrd["permit_no"]] = qrd
         pick_nos = [str(it.get("sap_pick_no") or "").strip() for it in rows if str(it.get("sap_pick_no") or "").strip()]
         appr_map = _approved_pick_no_map(conn, pick_nos)
         pdf_set = _existing_pdf_set()
@@ -3500,13 +3566,39 @@ def _sanitize_pick_no(pick_no: str) -> str:
     return s
 
 
-def _existing_pdf_set() -> set[str]:
+_PDF_SET_LOCK = threading.Lock()
+_PDF_SET_CACHE: tuple[str, int, float, frozenset[str]] | None = None
+
+
+def _invalidate_pdf_set_cache() -> None:
+    global _PDF_SET_CACHE
+    with _PDF_SET_LOCK:
+        _PDF_SET_CACHE = None
+
+
+def _existing_pdf_set() -> frozenset[str]:
+    global _PDF_SET_CACHE
     try:
         if not PDF_DIR.exists():
-            return set()
-        return {p.stem.upper() for p in PDF_DIR.glob("*.pdf") if p.is_file() and p.stat().st_size > 1024}
+            return frozenset()
+        dir_mtime = PDF_DIR.stat().st_mtime_ns
+        now_t = time.monotonic()
+        with _PDF_SET_LOCK:
+            if (
+                _PDF_SET_CACHE is not None
+                and _PDF_SET_CACHE[0] == str(PDF_DIR)
+                and _PDF_SET_CACHE[1] == dir_mtime
+                and (now_t - _PDF_SET_CACHE[2]) <= 3.0
+            ):
+                return _PDF_SET_CACHE[3]
+        pdf_names = frozenset(
+            p.stem.upper() for p in PDF_DIR.glob("*.pdf") if p.is_file() and p.stat().st_size > 1024
+        )
+        with _PDF_SET_LOCK:
+            _PDF_SET_CACHE = (str(PDF_DIR), dir_mtime, now_t, pdf_names)
+        return pdf_names
     except Exception:
-        return set()
+        return frozenset()
 
 
 def _get_poll_sap_credentials(cfg: dict) -> tuple[str, str]:
@@ -3924,6 +4016,7 @@ def upload_permit_pdf(permit_no: str, file: UploadFile = File(...), user: dict =
         PDF_DIR.mkdir(parents=True, exist_ok=True)
         out_f = _safe_resolve_under(PDF_DIR, PDF_DIR / f"{tag}.pdf")
         out_f.write_bytes(raw_bytes)
+        _invalidate_pdf_set_cache()
         rel = f"pdfs/{tag}.pdf"
         if bid:
             conn.execute(
@@ -4694,6 +4787,7 @@ def robot_sync_report_approval(
         PDF_DIR.mkdir(parents=True, exist_ok=True)
         out_f = _safe_resolve_under(PDF_DIR, PDF_DIR / f"{safe_pick}.pdf")
         out_f.write_bytes(raw_bytes)
+        _invalidate_pdf_set_cache()
         rel_pdf = f"pdfs/{safe_pick}.pdf"
     with db_write() as conn:
         if rel_pdf:
@@ -5609,14 +5703,20 @@ def list_sap_picking_records(
     facets: dict = {}
 
     with db_read() as conn:
-        if storage_loc and storage_loc != "ALL":
-            total_all = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE storage_loc = ?", (storage_loc,)).fetchone()["c"]
-            posted_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE storage_loc = ? AND posted_flag = 'X'", (storage_loc,)).fetchone()["c"]
-            unposted_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE storage_loc = ? AND is_unposted_active = 1", (storage_loc,)).fetchone()["c"]
-        else:
-            total_all = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records").fetchone()["c"]
-            posted_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE posted_flag = 'X'").fetchone()["c"]
-            unposted_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE is_unposted_active = 1").fetchone()["c"]
+        def _load_pick_stats():
+            if storage_loc and storage_loc != "ALL":
+                t_all = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE storage_loc = ?", (storage_loc,)).fetchone()["c"]
+                p_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE storage_loc = ? AND posted_flag = 'X'", (storage_loc,)).fetchone()["c"]
+                u_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE storage_loc = ? AND is_unposted_active = 1", (storage_loc,)).fetchone()["c"]
+            else:
+                t_all = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records").fetchone()["c"]
+                p_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE posted_flag = 'X'").fetchone()["c"]
+                u_cnt = conn.execute("SELECT COUNT(*) AS c FROM sap_picking_records WHERE is_unposted_active = 1").fetchone()["c"]
+            return t_all, p_cnt, u_cnt
+
+        total_all, posted_cnt, unposted_cnt = _get_snapshot_cached(
+            conn, ("sap_picking_stats", storage_loc or "ALL"), _load_pick_stats, ttl_sec=30.0
+        )
 
         if needs_mat_join:
             matched_cnt = conn.execute(
@@ -5642,47 +5742,51 @@ def list_sap_picking_records(
                 eff_page = total_pages
             offset = (eff_page - 1) * eff_ps
             rows = conn.execute(base_select + " LIMIT ? OFFSET ?", params + [eff_ps, offset]).fetchall()
-            loc_scope_where = "WHERE 1=1"
-            loc_scope_params: list = []
-            if storage_loc and storage_loc != "ALL":
-                loc_scope_where += " AND storage_loc = ?"
-                loc_scope_params.append(storage_loc)
-            facets = {
-                "storage_loc": [
-                    [r["v"], int(r["c"])]
-                    for r in conn.execute(
-                        "SELECT COALESCE(NULLIF(storage_loc, ''), '(空白)') AS v, COUNT(*) AS c FROM sap_picking_records GROUP BY v ORDER BY c DESC, v ASC"
-                    ).fetchall()
-                ],
-                "posted_flag": [
-                    [r["v"], int(r["c"])]
-                    for r in conn.execute(
-                        f"SELECT CASE WHEN posted_flag='X' THEN '已过账' WHEN is_unposted_active=1 THEN '卡单' ELSE '未过账' END AS v, COUNT(*) AS c FROM sap_picking_records {loc_scope_where} GROUP BY v ORDER BY c DESC",
-                        loc_scope_params,
-                    ).fetchall()
-                ],
-                "approval_status": [
-                    [r["v"], int(r["c"])]
-                    for r in conn.execute(
-                        f"SELECT COALESCE(NULLIF(approval_status, ''), '(空白)') AS v, COUNT(*) AS c FROM sap_picking_records {loc_scope_where} GROUP BY v ORDER BY c DESC, v ASC",
-                        loc_scope_params,
-                    ).fetchall()
-                ],
-                "applicant_name": [
-                    [r["v"], int(r["c"])]
-                    for r in conn.execute(
-                        f"SELECT COALESCE(NULLIF(applicant_name, ''), '(空白)') AS v, COUNT(*) AS c FROM sap_picking_records {loc_scope_where} GROUP BY v ORDER BY c DESC, v ASC LIMIT 150",
-                        loc_scope_params,
-                    ).fetchall()
-                ],
-                "create_date": [
-                    [r["v"], int(r["c"])]
-                    for r in conn.execute(
-                        f"SELECT COALESCE(NULLIF(create_date, ''), '(空白)') AS v, COUNT(*) AS c FROM sap_picking_records {loc_scope_where} GROUP BY v ORDER BY v DESC LIMIT 150",
-                        loc_scope_params,
-                    ).fetchall()
-                ],
-            }
+            def _load_pick_facets():
+                loc_scope_where = "WHERE 1=1"
+                loc_scope_params: list = []
+                if storage_loc and storage_loc != "ALL":
+                    loc_scope_where += " AND storage_loc = ?"
+                    loc_scope_params.append(storage_loc)
+                return {
+                    "storage_loc": [
+                        [r["v"], int(r["c"])]
+                        for r in conn.execute(
+                            "SELECT COALESCE(NULLIF(storage_loc, ''), '(空白)') AS v, COUNT(*) AS c FROM sap_picking_records GROUP BY v ORDER BY c DESC, v ASC"
+                        ).fetchall()
+                    ],
+                    "posted_flag": [
+                        [r["v"], int(r["c"])]
+                        for r in conn.execute(
+                            f"SELECT CASE WHEN posted_flag='X' THEN '已过账' WHEN is_unposted_active=1 THEN '卡单' ELSE '未过账' END AS v, COUNT(*) AS c FROM sap_picking_records {loc_scope_where} GROUP BY v ORDER BY c DESC",
+                            loc_scope_params,
+                        ).fetchall()
+                    ],
+                    "approval_status": [
+                        [r["v"], int(r["c"])]
+                        for r in conn.execute(
+                            f"SELECT COALESCE(NULLIF(approval_status, ''), '(空白)') AS v, COUNT(*) AS c FROM sap_picking_records {loc_scope_where} GROUP BY v ORDER BY c DESC, v ASC",
+                            loc_scope_params,
+                        ).fetchall()
+                    ],
+                    "applicant_name": [
+                        [r["v"], int(r["c"])]
+                        for r in conn.execute(
+                            f"SELECT COALESCE(NULLIF(applicant_name, ''), '(空白)') AS v, COUNT(*) AS c FROM sap_picking_records {loc_scope_where} GROUP BY v ORDER BY c DESC, v ASC LIMIT 150",
+                            loc_scope_params,
+                        ).fetchall()
+                    ],
+                    "create_date": [
+                        [r["v"], int(r["c"])]
+                        for r in conn.execute(
+                            f"SELECT COALESCE(NULLIF(create_date, ''), '(空白)') AS v, COUNT(*) AS c FROM sap_picking_records {loc_scope_where} GROUP BY v ORDER BY v DESC LIMIT 150",
+                            loc_scope_params,
+                        ).fetchall()
+                    ],
+                }
+            facets = _get_snapshot_cached(
+                conn, ("sap_picking_facets", storage_loc or "ALL"), _load_pick_facets, ttl_sec=30.0
+            )
         else:
             rows = conn.execute(base_select + " LIMIT ?", params + [eff_ps]).fetchall()
 
