@@ -30,65 +30,49 @@ Write-Host "      已清理残留队列文件: $removed 个" -ForegroundColor Gr
 Start-Service -Name Spooler
 Start-Sleep -Seconds 2
 
-Write-Host "[2/6] 导入 HP 官方 WHQL 签名 PCL6 驱动至 Windows 驱动仓库 (pnputil)..." -ForegroundColor Cyan
-$pnpOut = & pnputil.exe /add-driver "$InfPath" /install 2>&1
-$pnpOut | ForEach-Object { Write-Host "      $_" }
-
-Write-Host "[3/6] 注册打印机驱动 '$DriverName'..." -ForegroundColor Cyan
+Write-Host "[2/6] 确保 HP 官方 WHQL 签名 PCL6 驱动已注册..." -ForegroundColor Cyan
 $existingDrv = Get-PrinterDriver -Name $DriverName -ErrorAction SilentlyContinue
 if (-not $existingDrv) {
+    & pnputil.exe /add-driver "$InfPath" /install | Out-Null
     try {
         Add-PrinterDriver -Name $DriverName -ErrorAction Stop
-        Write-Host "      Add-PrinterDriver 注册成功！" -ForegroundColor Green
     } catch {
-        Write-Host "      Add-PrinterDriver 回退使用 printui.dll 注册..." -ForegroundColor Yellow
         & rundll32.exe printui.dll,PrintUIEntry /ia /m "$DriverName" /f "$InfPath" /q | Out-Null
         Start-Sleep -Seconds 3
     }
-} else {
-    Write-Host "      驱动已存在，跳过重复注册。" -ForegroundColor Green
 }
-
 $verifyDrv = Get-PrinterDriver -Name $DriverName -ErrorAction SilentlyContinue
 if (-not $verifyDrv) {
-    Write-Host "[ERROR] 未能注册驱动 '$DriverName'，当前已安装的 HP 驱动：" -ForegroundColor Red
-    Get-PrinterDriver | Where-Object { $_.Name -like "*HP*" } | Select-Object Name | Format-Table -AutoSize
+    Write-Host "[ERROR] 未能注册驱动 '$DriverName'！" -ForegroundColor Red
     exit 1
 }
+Write-Host "      [OK] 驱动已就绪: $DriverName" -ForegroundColor Green
 
-Write-Host "[4/6] 将打印机切换为 HP 官方 PCL6 驱动（保留原打印机名称，助手无需改配置）..." -ForegroundColor Cyan
-$prn = Get-Printer -Name $TargetPrinter -ErrorAction SilentlyContinue
-if (-not $prn) {
-    $prn = Get-Printer | Where-Object { $_.Name -like "*M404*" -or $_.Name -like "*HP LaserJet*" } | Select-Object -First 1
+Write-Host "[3/6] 探测真实 USB 打印机端口（并清理旧的 V4 MS_XPS_PROC 残留队列）..." -ForegroundColor Cyan
+$usbPort = Get-PrinterPort | Where-Object { $_.Name -match "^USB\d+$" } | Sort-Object Name | Select-Object -First 1
+if (-not $usbPort) {
+    Write-Host "[ERROR] 未检测到任何 USB 打印机端口（USB001/USB002）！请检查 HP 打印机电源与 USB 线连接。" -ForegroundColor Red
+    Get-PrinterPort | Select-Object Name, Description | Format-Table -AutoSize
+    exit 1
+}
+$PortName = $usbPort.Name
+Write-Host "      已锁定本机真实 USB 端口: $PortName" -ForegroundColor Green
+
+# 关键修复：删除旧 V4 (MS_XPS_PROC) 打印机队列并彻底重建干净的 V3 队列！
+$oldPrn = Get-Printer -Name $TargetPrinter -ErrorAction SilentlyContinue
+if ($oldPrn) {
+    Write-Host "      正在移除旧队列 '$TargetPrinter' (原驱动=$($oldPrn.DriverName), 原处理器=$($oldPrn.PrintProcessor), 原端口=$($oldPrn.PortName))..." -ForegroundColor Yellow
+    Remove-Printer -Name $TargetPrinter -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
 }
 
-if ($prn) {
-    Write-Host "      找到打印机: $($prn.Name) (原驱动: $($prn.DriverName), 原端口: $($prn.PortName))" -ForegroundColor White
-    Set-Printer -Name $prn.Name -DriverName $DriverName
-    Write-Host "      [OK] 已成功切换驱动为: $DriverName" -ForegroundColor Green
+Write-Host "[4/6] 使用 V3 原生打印处理器新建干净队列 '$TargetPrinter' -> $PortName..." -ForegroundColor Cyan
+Add-Printer -Name $TargetPrinter -DriverName $DriverName -PortName $PortName
+Start-Sleep -Seconds 1
+$newPrn = Get-Printer -Name $TargetPrinter
+Write-Host "      [OK] 重建成功: Name=$($newPrn.Name) | Driver=$($newPrn.DriverName) | Port=$($newPrn.PortName) | Processor=$($newPrn.PrintProcessor) | Datatype=$($newPrn.Datatype)" -ForegroundColor Green
 
-    # 若原端口仍为易卡死的 WSD，且本机存在 USB001/USB002 端口，自动切至 USB 端口
-    if ($prn.PortName -like "WSD*") {
-        $usbPort = Get-PrinterPort | Where-Object { $_.Name -match "^USB\d+$" } | Sort-Object Name | Select-Object -First 1
-        if ($usbPort) {
-            Set-Printer -Name $prn.Name -PortName $usbPort.Name
-            Write-Host "      [OK] 检测到原端口为易卡死 WSD，已自动切换至稳定本地端口: $($usbPort.Name)" -ForegroundColor Green
-        } else {
-            Write-Host "      [WARN] 当前端口仍为 $($prn.PortName)，未检测到 USB 端口；若走网线打印建议后续改用标准 TCP/IP 端口。" -ForegroundColor Yellow
-        }
-    }
-} else {
-    Write-Host "      未找到现有 HP 打印机，尝试自动创建 '$TargetPrinter'..." -ForegroundColor Yellow
-    $usbPort = Get-PrinterPort | Where-Object { $_.Name -match "^USB\d+$" } | Sort-Object Name | Select-Object -First 1
-    if ($usbPort) {
-        Add-Printer -Name $TargetPrinter -DriverName $DriverName -PortName $usbPort.Name
-        Write-Host "      [OK] 已创建打印机 '$TargetPrinter' (端口: $($usbPort.Name))" -ForegroundColor Green
-    } else {
-        Write-Host "      [WARN] 未检测到 USB 端口，请确认打印机已插紧 USB 线并开机后重新运行本脚本。" -ForegroundColor Yellow
-    }
-}
-
-Write-Host "[5/6] 关闭 Windows 默认打印机自动漂移，并锁定默认打印机为 Microsoft Print to PDF..." -ForegroundColor Cyan
+Write-Host "[5/6] 锁定 Windows 默认打印机为 Microsoft Print to PDF（防止导出 PDF 与实体打印冲突）..." -ForegroundColor Cyan
 try {
     Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Windows" -Name "LegacyDefaultPrinterMode" -Type DWord -Value 1 -Force
     $wsh = New-Object -ComObject WScript.Network
@@ -98,6 +82,17 @@ try {
     Write-Host "      [WARN] 锁定默认打印机提示: $_" -ForegroundColor Yellow
 }
 
-Write-Host "[6/6] 最终打印机状态复核..." -ForegroundColor Cyan
-Get-Printer | Select-Object Name, DriverName, PortName, PrinterStatus, JobCount | Format-Table -AutoSize
-Write-Host "[OK] HP 官方 PCL6 驱动安装与配置完成！请重启一次 SAP 自动领料助手 (:8010) 后测试打印纸质单。" -ForegroundColor Green
+Write-Host "[6/6] 打印机最终配置表 + 立即发 1 页自检测试页验证真实出纸..." -ForegroundColor Cyan
+Get-Printer | Select-Object Name, DriverName, PortName, PrintProcessor, Datatype, PrinterStatus, JobCount | Format-Table -AutoSize
+
+try {
+    $cimPrn = Get-CimInstance -ClassName Win32_Printer -Filter "Name='HP LaserJet Pro M404-M405 [E2439B]'"
+    if ($cimPrn) {
+        $ret = Invoke-CimMethod -InputObject $cimPrn -MethodName PrintTestPage
+        Write-Host "      已向 '$TargetPrinter' ($PortName) 发送 1 页 Windows 测试页 (ReturnValue=$($ret.ReturnValue))，请看打印机是否立即出纸！" -ForegroundColor Green
+    }
+} catch {
+    Write-Host "      [WARN] 发送测试页异常: $_" -ForegroundColor Yellow
+}
+Write-Host ""
+Write-Host "[OK] 全部完成！如果测试页已正常出纸，请重启一次 SAP 自动领料助手 (:8010) 即可恢复正常打印。" -ForegroundColor Green

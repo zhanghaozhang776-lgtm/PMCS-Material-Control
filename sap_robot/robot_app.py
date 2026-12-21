@@ -1986,8 +1986,10 @@ def _inspect_and_clean_printer_queue(resolved_printer: str, auto_clean_stale_sec
         pinfo = win32print.GetPrinter(h_prn, 2)
         port_name = str(pinfo.get("pPortName") or "").strip()
         driver_name = str(pinfo.get("pDriverName") or "").strip()
+        proc_name = str(pinfo.get("pPrintProcessor") or "").strip()
         info_out["port"] = port_name
         info_out["driver"] = driver_name
+        info_out["print_processor"] = proc_name
         st_flags = int(pinfo.get("Status") or 0)
         attr_flags = int(pinfo.get("Attributes") or 0)
         faults = [label for bit, label in _PRINTER_FAULT_BITS if st_flags & bit]
@@ -1996,6 +1998,11 @@ def _inspect_and_clean_printer_queue(resolved_printer: str, auto_clean_stale_sec
         if faults:
             raise RuntimeError(
                 f"实体打印机「{resolved_printer}」(端口:{port_name or '未知'}) 当前状态异常：{'、'.join(faults)}，请检查电源/USB线/纸盒后重试"
+            )
+        if proc_name.upper() == "MS_XPS_PROC" and "pcl" in driver_name.lower():
+            raise RuntimeError(
+                f"实体打印机「{resolved_printer}」驱动({driver_name})与旧 V4 打印处理器(MS_XPS_PROC)冲突，导致队列必然卡死！"
+                f"请在机器人机上重新右键管理员运行「06_机器人机一键安装HP官方PCL6驱动.bat」重建干净的 V3 打印队列"
             )
         if port_name.upper().startswith("WSD"):
             worker._rpa_log(
@@ -2244,7 +2251,7 @@ def _print_pdf_to_physical_printer(pdf_path: Path, printer_name: str, copies: in
             pages = _render_pdf_pages_winrt(pdf_path, tmp_dir, dpi=300)
             _print_png_pages_via_gdi(pages, resolved_printer, doc_title, copies=n_copies)
             _verify_spooler_job_dispatched(
-                resolved_printer, doc_title, baseline_ids, port_name=port_name, timeout_sec=15.0
+                resolved_printer, doc_title, baseline_ids, port_name=port_name, timeout_sec=30.0
             )
             worker._rpa_log(
                 f"已通过 WinRT+GDI 投递并确认出队 {len(pages)} 页 × {n_copies} 份至打印机「{resolved_printer}」(端口:{port_name or '未知'})",
