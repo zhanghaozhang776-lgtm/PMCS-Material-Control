@@ -10,8 +10,9 @@ sap_robot/cache_debug/
 sap_robot/cache_excels/
 sap_robot/cache_pdfs/
 
-# Embedded Python offline runtime & build artifacts
+# Embedded Python offline runtime, binary printer drivers & build artifacts
 runtime/
+drivers/
 __pycache__/
 *.py[cod]
 *.db

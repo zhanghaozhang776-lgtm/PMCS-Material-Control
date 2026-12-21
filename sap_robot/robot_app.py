@@ -1999,10 +1999,10 @@ def _inspect_and_clean_printer_queue(resolved_printer: str, auto_clean_stale_sec
             raise RuntimeError(
                 f"实体打印机「{resolved_printer}」(端口:{port_name or '未知'}) 当前状态异常：{'、'.join(faults)}，请检查电源/USB线/纸盒后重试"
             )
-        if proc_name.upper() == "MS_XPS_PROC" and "pcl" in driver_name.lower():
+        if proc_name.upper() == "MS_XPS_PROC" and "universal" in driver_name.lower():
             raise RuntimeError(
                 f"实体打印机「{resolved_printer}」驱动({driver_name})与旧 V4 打印处理器(MS_XPS_PROC)冲突，导致队列必然卡死！"
-                f"请在机器人机上重新右键管理员运行「06_机器人机一键安装HP官方PCL6驱动.bat」重建干净的 V3 打印队列"
+                f"请在机器人机上重新右键管理员运行「06_机器人机一键安装HP官方PCL6驱动.bat」安装专版驱动"
             )
         if port_name.upper().startswith("WSD"):
             worker._rpa_log(
