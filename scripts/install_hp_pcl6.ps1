@@ -60,13 +60,26 @@ foreach ($b in $blocks) {
     }
 }
 
-Write-Host "[3/7] 安装 HP 官方 WHQL 签名【HP LaserJet Pro M402-M403 PCL 6】专版 V3 驱动 (专配 VID_03F0&PID_542A)..." -ForegroundColor Cyan
+Write-Host "[3/7] 安装 HP 官方 WHQL 签名【HP LaserJet Pro M402-M403 PCL 6】专版 V3 驱动并重新枚举 USB 打印通道..." -ForegroundColor Cyan
 if (Test-Path $BuioInf) {
     & pnputil.exe /add-driver "$BuioInf" /install | Out-Null
 }
 $pnpOut = & pnputil.exe /add-driver "$InfPath" /install 2>&1 | Out-String
-Write-Host "      pnputil 结果:" -ForegroundColor Gray
+Write-Host "      pnputil add-driver 结果:" -ForegroundColor Gray
 Write-Host $pnpOut.Trim() -ForegroundColor Gray
+
+# 关键修复：卸载旧 UPD 后 USBPRINT 子设备会被摘除，必须重启 MI_00 (USB 打印支持) 并重新扫描硬件，
+# 让 Windows 把 USBPRINT\HEWLETT-PACKARDHP_LASERJET_M403D 真实重新挂回 USB001/USB002 并绑定专版驱动！
+$usbParent = Get-PnpDevice | Where-Object { $_.InstanceId -match '^USB\\VID_03F0&PID_542A&MI_00' -or $_.InstanceId -match '^USB\\VID_03F0&PID_542A\\' } | Sort-Object { if ($_.InstanceId -match 'MI_00') { 0 } else { 1 } } | Select-Object -First 1
+if ($usbParent) {
+    Write-Host "      正在重置 M403d USB 打印通道 ($($usbParent.InstanceId)) 以重建真实 USBPRINT 绑定..." -ForegroundColor Yellow
+    & pnputil.exe /restart-device "$($usbParent.InstanceId)" 2>&1 | Out-String | Write-Host -ForegroundColor Gray
+    Start-Sleep -Seconds 2
+}
+& pnputil.exe /scan-devices 2>&1 | Out-Null
+Start-Sleep -Seconds 4
+# 再次触发对新枚举出的 USBPRINT 设备安装专版驱动
+& pnputil.exe /add-driver "$InfPath" /install 2>&1 | Out-Null
 Start-Sleep -Seconds 3
 
 $drvObj = Get-PrinterDriver | Where-Object { $_.Name -eq $DriverName } | Select-Object -First 1
@@ -86,16 +99,35 @@ if (-not $drvObj) {
 }
 Write-Host "      [OK] 专版驱动已注册: $DriverName" -ForegroundColor Green
 
-Write-Host "[4/7] 绑定真实 USB 端口并确保唯一干净的 '$DriverName' 打印队列..." -ForegroundColor Cyan
-$usbPort = Get-PrinterPort | Where-Object { $_.Name -match "^USB\d+$" } | Sort-Object Name | Select-Object -First 1
+Write-Host "[4/7] 绑定真实在线的 M403d USB 端口并确保唯一干净的 '$DriverName' 打印队列..." -ForegroundColor Cyan
+$usbPort = Get-PrinterPort | Where-Object { $_.Name -match "^USB\d+$" -and $_.Description -match "M403|M402|Hewlett|HP" } | Sort-Object Name | Select-Object -First 1
+if (-not $usbPort) {
+    $usbPort = Get-PrinterPort | Where-Object { $_.Name -match "^USB\d+$" } | Sort-Object Name | Select-Object -First 1
+}
 if (-not $usbPort) {
     Write-Host "[ERROR] 未检测到任何 USB 打印机端口！请检查 M403d 电源与 USB 线。" -ForegroundColor Red
     exit 1
 }
 $PortName = $usbPort.Name
-Write-Host "      锁定本机真实 USB 端口: $PortName" -ForegroundColor Green
+Write-Host "      锁定本机真实 USB 端口: $PortName ($($usbPort.Description))" -ForegroundColor Green
 
-$targetPrn = Get-Printer | Where-Object { $_.DriverName -eq $DriverName -and $_.PortName -eq $PortName } | Select-Object -First 1
+# 若本机存在同名旧队列绑在错端口，先校正端口；确保只有 1 个干净队列
+$allM403 = Get-Printer | Where-Object { $_.DriverName -eq $DriverName }
+if ($allM403.Count -gt 1) {
+    $keep = $allM403 | Where-Object { $_.PortName -eq $PortName } | Select-Object -First 1
+    if (-not $keep) { $keep = $allM403 | Select-Object -First 1 }
+    foreach ($p in $allM403) {
+        if ($p.Name -ne $keep.Name) {
+            try { Remove-Printer -InputObject $p -ErrorAction SilentlyContinue } catch {}
+        }
+    }
+}
+
+$targetPrn = Get-Printer | Where-Object { $_.DriverName -eq $DriverName } | Select-Object -First 1
+if ($targetPrn -and $targetPrn.PortName -ne $PortName) {
+    Set-Printer -Name $targetPrn.Name -PortName $PortName -ErrorAction SilentlyContinue
+    $targetPrn = Get-Printer | Where-Object { $_.Name -eq $targetPrn.Name } | Select-Object -First 1
+}
 if (-not $targetPrn) {
     try {
         Add-Printer -Name $DriverName -DriverName $DriverName -PortName $PortName -ErrorAction Stop
@@ -103,14 +135,7 @@ if (-not $targetPrn) {
         & rundll32.exe printui.dll,PrintUIEntry /if /b "$DriverName" /f "$InfPath" /r "$PortName" /m "$DriverName" /q
         Start-Sleep -Seconds 3
     }
-    $targetPrn = Get-Printer | Where-Object { $_.DriverName -eq $DriverName -and $_.PortName -eq $PortName } | Select-Object -First 1
-}
-if (-not $targetPrn) {
     $targetPrn = Get-Printer | Where-Object { $_.DriverName -eq $DriverName } | Select-Object -First 1
-    if ($targetPrn -and $targetPrn.PortName -ne $PortName) {
-        Set-Printer -Name $targetPrn.Name -PortName $PortName -ErrorAction SilentlyContinue
-        $targetPrn = Get-Printer | Where-Object { $_.Name -eq $targetPrn.Name } | Select-Object -First 1
-    }
 }
 if (-not $targetPrn) {
     Write-Host "[ERROR] 未能创建 '$DriverName' 队列，当前本机打印机：" -ForegroundColor Red
@@ -180,7 +205,9 @@ Write-Host "[7/7] 写入完整安装与诊断快照 -> data\printer_diag.txt..."
 $pnp = Get-PnpDevice | Where-Object { $_.InstanceId -match 'USBPRINT|VID_03F0|PRINTENUM' -or $_.Class -eq 'Printer' } | Select-Object Status, Present, Class, FriendlyName, InstanceId
 $wmiPrns = Get-CimInstance Win32_Printer | Select-Object Name, DriverName, PortName, PrintProcessor, EnableBIDI, WorkOffline, PrinterStatus, ExtendedPrinterStatus, DetectedErrorState, Default
 $psPrns = Get-Printer | Select-Object Name, DriverName, PortName, PrintProcessor, Datatype, PrinterStatus, JobCount
+$ports = Get-PrinterPort | Select-Object Name, Description, PrinterHostAddress
 $psPrns | Format-Table -AutoSize
+$ports | Where-Object { $_.Name -match 'USB|WSD' } | Format-Table -AutoSize
 
 $report = @(
     "=== M402-M403 DEDICATED V3 INSTALL REPORT (06) @ $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ==="
@@ -196,6 +223,8 @@ $report = @(
     ($wmiPrns | Format-Table -AutoSize | Out-String -Width 260)
     "[4] Get-Printer:"
     ($psPrns | Format-Table -AutoSize | Out-String -Width 260)
+    "[5] Printer Ports:"
+    ($ports | Format-Table -AutoSize | Out-String -Width 260)
 ) -join "`r`n"
 [System.IO.File]::WriteAllText($DiagFile, $report, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host ""
