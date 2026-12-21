@@ -2,6 +2,7 @@
 $BaseDir = Split-Path -Parent $PSScriptRoot
 $DiagFile = Join-Path $BaseDir "data\printer_diag.txt"
 $RobotCfgPath = Join-Path $BaseDir "sap_robot\robot_config.json"
+$PyExe = Join-Path $BaseDir "runtime\python.exe"
 
 function Write-DiagSnapshot {
     param([string]$Title, [switch]$Append)
@@ -69,11 +70,11 @@ $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($id)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Append-DiagLine "[NOTE] Script ran WITHOUT Administrator privileges; stopped after snapshot."
-    Write-Host "[!] 请右键【05_机器人机一键清理卡死打印队列并锁定PDF默认.bat】，选择【以管理员身份运行】以执行队列清障与 USB 双向通信修复！" -ForegroundColor Red
+    Write-Host "[!] 请右键【05_机器人机一键清理卡死打印队列并锁定PDF默认.bat】，选择【以管理员身份运行】！" -ForegroundColor Red
     exit 1
 }
 
-Write-Host "[1/6] 停止 Windows 打印假脱机服务 (Spooler) 并清理全部卡死任务..." -ForegroundColor Cyan
+Write-Host "[1/6] 停止 Print Spooler 并清理全部卡死任务..." -ForegroundColor Cyan
 Stop-Service -Name Spooler -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2
 $spoolDir = "$env:SystemRoot\System32\spool\PRINTERS"
@@ -84,12 +85,23 @@ if (Test-Path $spoolDir) {
     }
 }
 Write-Host "      已清理假脱机残留文件: $removed 个" -ForegroundColor Green
-
-Write-Host "[2/6] 重启 Print Spooler 服务..." -ForegroundColor Cyan
 Start-Service -Name Spooler
 Start-Sleep -Seconds 2
 
-Write-Host "[3/6] 锁定默认打印机为 Microsoft Print to PDF..." -ForegroundColor Cyan
+Write-Host "[2/6] 清理重复的多余 HP UPD 副本队列 (Copy 1~4)，只保留 1 个干净队列..." -ForegroundColor Cyan
+$dupPrns = Get-Printer | Where-Object { $_.Name -like "HP Universal Printing PCL 6 UPD PCL 6*" -or $_.Name -eq "PMCS_USB_RAW_PROBE" }
+foreach ($dp in $dupPrns) {
+    try {
+        Remove-Printer -InputObject $dp -ErrorAction Stop
+        $m = "      已删除多余副本队列: $($dp.Name)"
+        Write-Host $m -ForegroundColor Yellow
+        Append-DiagLine $m
+    } catch {
+        Append-DiagLine "      删除 $($dp.Name) 失败: $($_.Exception.Message)"
+    }
+}
+
+Write-Host "[3/6] 锁定默认打印机为 Microsoft Print to PDF，并关闭 USB 打印机双向通信..." -ForegroundColor Cyan
 try {
     Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Windows" -Name "LegacyDefaultPrinterMode" -Type DWord -Value 1 -Force
     $wsh = New-Object -ComObject WScript.Network
@@ -99,97 +111,150 @@ try {
     Write-Host "      [WARN] 设置默认打印机提示: $_" -ForegroundColor Yellow
 }
 
-Write-Host "[4/6] 关闭 USB 打印机双向通信 (EnableBIDI=False) 并取消脱机标记，根治 HP UPD PCL 6 USB 端口握手卡死..." -ForegroundColor Cyan
-$targetPaper = ""
-if (Test-Path $RobotCfgPath) {
+$usbPrns = Get-WmiObject -Class Win32_Printer | Where-Object { $_.PortName -match '^USB\d+$' }
+foreach ($wp in $usbPrns) {
     try {
-        $rc = Get-Content -LiteralPath $RobotCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        $targetPaper = [string]$rc.paper_printer
-    } catch {}
-}
-Append-DiagLine "`r`n=== STEP 4: USB BIDI & OFFLINE FIX (configured paper_printer=$targetPaper) ==="
-
-$usbWmiPrns = Get-WmiObject -Class Win32_Printer | Where-Object {
-    $_.PortName -match '^USB\d+$' -or ($targetPaper -and $_.Name -eq $targetPaper)
-}
-foreach ($wp in $usbWmiPrns) {
-    try {
-        $beforeBidi = $wp.EnableBIDI
-        $beforeOff = $wp.WorkOffline
         $wp.EnableBIDI = $false
         $wp.WorkOffline = $false
         $wp.Put() | Out-Null
-        $msg = "      [OK] $($wp.Name) ($($wp.PortName)): EnableBIDI $beforeBidi -> False, WorkOffline $beforeOff -> False"
-        Write-Host $msg -ForegroundColor Green
-        Append-DiagLine $msg
+        $m = "      [OK] $($wp.Name) ($($wp.PortName)): EnableBIDI=False, WorkOffline=False"
+        Write-Host $m -ForegroundColor Green
+        Append-DiagLine $m
     } catch {
-        $msg = "      [WARN] 修改 $($wp.Name) EnableBIDI 失败: $($_.Exception.Message)"
-        Write-Host $msg -ForegroundColor Yellow
-        Append-DiagLine $msg
+        Append-DiagLine "      [WARN] $($wp.Name) EnableBIDI 设置失败: $($_.Exception.Message)"
     }
 }
 
-function Invoke-SpoolerTestPage {
-    param([string]$PrinterName, [string]$Tag, [int]$WaitSec = 12)
-    Append-DiagLine "`r`n--- TEST PAGE [$Tag] -> $PrinterName ---"
-    $wprn = Get-WmiObject -Class Win32_Printer | Where-Object { $_.Name -eq $PrinterName } | Select-Object -First 1
-    if (-not $wprn) {
-        Append-DiagLine "ERROR: Printer '$PrinterName' not found."
-        return $false
-    }
-    $ret = $wprn.PrintTestPage()
-    Append-DiagLine "PrintTestPage ReturnValue=$($ret.ReturnValue) @ $(Get-Date -Format 'HH:mm:ss')"
-    if ($ret.ReturnValue -ne 0) { return $false }
-
-    $seen = $false
-    for ($t = 1; $t -le $WaitSec; $t++) {
-        Start-Sleep -Seconds 1
-        $curPrn = Get-CimInstance Win32_Printer | Where-Object { $_.Name -eq $PrinterName } | Select-Object -First 1
-        $curJobs = Get-CimInstance Win32_PrintJob -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "$PrinterName,*" }
-        if ($curJobs) {
-            $seen = $true
-            foreach ($j in $curJobs) {
-                Append-DiagLine ("  t={0}s | Job={1} | Doc={2} | JobStatus='{3}' | Mask=0x{4:x} | Size={5}B | Pages={6}/{7} | PrnSt={8} | Err={9}" -f $t, $j.Name, $j.Document, $j.JobStatus, [int]$j.StatusMask, $j.Size, $j.PagesPrinted, $j.TotalPages, $curPrn.PrinterStatus, $curPrn.DetectedErrorState)
-            }
-        } else {
-            Append-DiagLine ("  t={0}s | Queue EMPTY (seen={1}) | PrnSt={2} | Err={3}" -f $t, $seen, $curPrn.PrinterStatus, $curPrn.DetectedErrorState)
-            if ($seen -or $t -ge 3) {
-                Append-DiagLine "RESULT [$Tag]: DISPATCHED / LEFT SPOOLER CLEANLY!"
-                return $true
-            }
-        }
-    }
-    Append-DiagLine "RESULT [$Tag]: STILL STUCK AFTER ${WaitSec}s -> Auto-cancelling stuck test job..."
-    Get-WmiObject -Class Win32_PrintJob -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "$PrinterName,*" } | ForEach-Object {
-        try { $_.Delete() | Out-Null; Append-DiagLine "  Deleted stuck job $($_.Name)" } catch {}
-    }
-    return $false
+# 同步 robot_config.json 到唯一干净的 USB 队列
+$cleanUsbPrn = Get-Printer | Where-Object { $_.PortName -match '^USB\d+$' } | Select-Object -First 1
+if ($cleanUsbPrn -and (Test-Path $RobotCfgPath)) {
+    try {
+        $rc = Get-Content -LiteralPath $RobotCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $rc.paper_printer = $cleanUsbPrn.Name
+        $rc.pdf_printer = "Microsoft Print to PDF"
+        [System.IO.File]::WriteAllText($RobotCfgPath, ($rc | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host "      [OK] robot_config.json 已同步为唯一干净队列: $($cleanUsbPrn.Name) ($($cleanUsbPrn.PortName))" -ForegroundColor Green
+        Append-DiagLine "Synced robot_config.json paper_printer=$($cleanUsbPrn.Name) port=$($cleanUsbPrn.PortName)"
+    } catch {}
 }
 
-Write-Host "[5/6] 向目标实体打印机发送测试页并实时监控 12 秒出队状态..." -ForegroundColor Cyan
-if ($targetPaper) {
-    $ok1 = Invoke-SpoolerTestPage -PrinterName $targetPaper -Tag "AFTER_DISABLE_BIDI" -WaitSec 12
-    if ($ok1) {
-        Write-Host "      [OK] 测试页已成功离开队列送达 '$targetPaper'！请确认实体打印机已出纸！" -ForegroundColor Green
-    } else {
-        Write-Host "      [WARN] 禁用双向通信后 12 秒内仍未出队，自动尝试切换打印处理器为 winprint/RAW 再测一次..." -ForegroundColor Yellow
-        try {
-            Set-Printer -Name $targetPaper -PrintProcessor "winprint" -Datatype "RAW" -ErrorAction Stop
-            Append-DiagLine "Switched $targetPaper PrintProcessor -> winprint, Datatype -> RAW"
-        } catch {
-            Append-DiagLine "Switch to winprint failed: $($_.Exception.Message)"
-        }
-        $ok2 = Invoke-SpoolerTestPage -PrinterName $targetPaper -Tag "AFTER_WINPRINT_RAW" -WaitSec 12
-        if ($ok2) {
-            Write-Host "      [OK] 切换 winprint/RAW 后测试页已成功送达 '$targetPaper'！" -ForegroundColor Green
-        } else {
-            Write-Host "      [ERROR] 两次测试页均未在 12 秒内被端口接收（已自动撤回防堵队列）。完整诊断已记录在 data\printer_diag.txt！" -ForegroundColor Red
-        }
-    }
+Write-Host "[4/6] 执行【零驱动直通 USB 硬件探针】(绕开全部 HP 驱动，直发 120 字节原生 PCL5 到每个 USB 端口)..." -ForegroundColor Cyan
+Append-DiagLine "`r`n=== STEP 4: ZERO-DRIVER RAW PCL5 USB HARDWARE PROBE ==="
+
+$usbPorts = Get-PrinterPort | Where-Object { $_.Name -match '^USB\d+$' } | Sort-Object Name
+if (-not $usbPorts) {
+    Write-Host "      [ERROR] 本机未检测到任何 USB 打印机端口 (USB001/USB002)！" -ForegroundColor Red
+    Append-DiagLine "ERROR: No USB* printer ports found!"
 } else {
-    Write-Host "      [WARN] robot_config.json 未配置 paper_printer，跳过测试页验证。" -ForegroundColor Yellow
+    $genDrv = "Generic / Text Only"
+    try { Add-PrinterDriver -Name $genDrv -ErrorAction SilentlyContinue } catch {}
+    $hasGen = Get-PrinterDriver | Where-Object { $_.Name -eq $genDrv } | Select-Object -First 1
+    if (-not $hasGen) {
+        $inf = Get-ChildItem "$env:SystemRoot\System32\DriverStore\FileRepository\prnge001.inf*" -Filter "*.inf" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($inf) {
+            & rundll32.exe printui.dll,PrintUIEntry /ia /m "$genDrv" /f "$($inf.FullName)" /q | Out-Null
+            Start-Sleep -Seconds 2
+        }
+    }
+    $hasGen = Get-PrinterDriver | Where-Object { $_.Name -eq $genDrv } | Select-Object -First 1
+    Append-DiagLine "Generic / Text Only driver available: $([bool]$hasGen)"
+
+    foreach ($up in $usbPorts) {
+        $pName = "PMCS_USB_RAW_PROBE"
+        $oldP = Get-Printer | Where-Object { $_.Name -eq $pName } | Select-Object -First 1
+        if ($oldP) { Remove-Printer -InputObject $oldP -ErrorAction SilentlyContinue }
+
+        $probeTarget = ""
+        if ($hasGen) {
+            try {
+                Add-Printer -Name $pName -DriverName $genDrv -PortName $up.Name -ErrorAction Stop
+                $wp2 = Get-WmiObject -Class Win32_Printer | Where-Object { $_.Name -eq $pName } | Select-Object -First 1
+                if ($wp2) { $wp2.EnableBIDI = $false; $wp2.WorkOffline = $false; $wp2.Put() | Out-Null }
+                $probeTarget = $pName
+            } catch {
+                Append-DiagLine "Add-Printer $pName on $($up.Name) failed: $($_.Exception.Message)"
+            }
+        }
+        if (-not $probeTarget -and $cleanUsbPrn -and $cleanUsbPrn.PortName -eq $up.Name) {
+            $probeTarget = $cleanUsbPrn.Name
+        }
+
+        if ($probeTarget -and (Test-Path $PyExe)) {
+            Write-Host "      正在向端口 $($up.Name) (队列=$probeTarget) 直发 120 字节原生 PCL5 测试纸..." -ForegroundColor Cyan
+            Append-DiagLine "--- Probing port $($up.Name) via queue '$probeTarget' @ $(Get-Date -Format 'HH:mm:ss') ---"
+            $pyCode = @"
+import sys, time, win32print
+pname = sys.argv[1]
+port = sys.argv[2]
+payload = (
+    b"\x1b%-12345X@PJL\r\n"
+    b"@PJL ENTER LANGUAGE=PCL\r\n"
+    b"\x1bE\x1b&l26A\x1b(s10H\r\n"
+    b"PMCS RAW PCL5 HARDWARE TEST OK!\r\n"
+    b"Port: " + port.encode("ascii", "ignore") + b"\r\n"
+    b"Time: " + time.strftime("%Y-%m-%d %H:%M:%S").encode("ascii") + b"\r\n"
+    b"\x0c\x1b%-12345X"
+)
+h = win32print.OpenPrinter(pname)
+try:
+    jid = win32print.StartDocPrinter(h, 1, ("PMCS_RAW_PCL_PROBE", None, "RAW"))
+    win32print.StartPagePrinter(h)
+    written = win32print.WritePrinter(h, payload)
+    win32print.EndPagePrinter(h)
+    win32print.EndDocPrinter(h)
+    print(f"WRITTEN_OK job_id={jid} bytes={written}")
+finally:
+    win32print.ClosePrinter(h)
+"@
+            $pyOut = & "$PyExe" -c $pyCode "$probeTarget" "$($up.Name)" 2>&1 | Out-String
+            Write-Host "      $($pyOut.Trim())" -ForegroundColor Gray
+            Append-DiagLine "Python WritePrinter: $($pyOut.Trim())"
+
+            $dispatched = $false
+            $seen = $false
+            for ($t = 1; $t -le 12; $t++) {
+                Start-Sleep -Seconds 1
+                $curPrn = Get-CimInstance Win32_Printer | Where-Object { $_.Name -eq $probeTarget } | Select-Object -First 1
+                $curJobs = Get-CimInstance Win32_PrintJob -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "$probeTarget,*" }
+                if ($curJobs) {
+                    $seen = $true
+                    foreach ($j in $curJobs) {
+                        Append-DiagLine ("  t={0}s | Job={1} | JobStatus='{2}' | Mask=0x{3:x} | Size={4}B | PrnSt={5} | Err={6}" -f $t, $j.Name, $j.JobStatus, [int]$j.StatusMask, $j.Size, $curPrn.PrinterStatus, $curPrn.DetectedErrorState)
+                    }
+                } else {
+                    Append-DiagLine ("  t={0}s | Queue EMPTY (seen={1}) | PrnSt={2} | Err={3}" -f $t, $seen, $curPrn.PrinterStatus, $curPrn.DetectedErrorState)
+                    if ($seen -or $t -ge 3) {
+                        $dispatched = $true
+                        break
+                    }
+                }
+            }
+            if ($dispatched) {
+                Write-Host "      [OK] 端口 $($up.Name) 原生 PCL5 数据已离开队列！请看 M403d 是否打印出 'PMCS RAW PCL5 HARDWARE TEST OK!'！" -ForegroundColor Green
+                Append-DiagLine "RESULT [$($up.Name)]: RAW PCL5 LEFT SPOOLER CLEANLY!"
+            } else {
+                Write-Host "      [FAIL] 连 120 字节原生 PCL5 都在端口 $($up.Name) 卡死超过 12 秒（已自动撤回）！" -ForegroundColor Red
+                Append-DiagLine "RESULT [$($up.Name)]: RAW PCL5 STUCK >12s -> Cancelling..."
+                Get-WmiObject -Class Win32_PrintJob -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "$probeTarget,*" } | ForEach-Object {
+                    try { $_.Delete() | Out-Null } catch {}
+                }
+            }
+        }
+
+        if ($probeTarget -eq $pName) {
+            $rmP = Get-Printer | Where-Object { $_.Name -eq $pName } | Select-Object -First 1
+            if ($rmP) { Remove-Printer -InputObject $rmP -ErrorAction SilentlyContinue }
+        }
+    }
 }
 
-Write-Host "[6/6] 写入修复后最终诊断快照 -> data\printer_diag.txt..." -ForegroundColor Cyan
+Write-Host "[5/6] 再次确认系统默认打印机已锁定为 Microsoft Print to PDF..." -ForegroundColor Cyan
+try {
+    $wsh = New-Object -ComObject WScript.Network
+    $wsh.SetDefaultPrinter("Microsoft Print to PDF")
+} catch {}
+
+Write-Host "[6/6] 写入最终硬件与探针诊断报告 -> data\printer_diag.txt..." -ForegroundColor Cyan
 Write-DiagSnapshot -Title "POST-FIX HARDWARE SNAPSHOT (05)" -Append | Out-Null
-Write-Host "[OK] 完整硬件与测试页诊断报告已写入: $DiagFile" -ForegroundColor Green
+Write-Host ""
+Write-Host "[OK] 诊断与清障完成！请查看 M403d 是否打出 'PMCS RAW PCL5 HARDWARE TEST OK!' 并告知结果。" -ForegroundColor Green
