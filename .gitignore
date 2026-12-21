@@ -5,6 +5,7 @@ sap_robot/robot_config.json
 
 # Production data, DB, PDFs, backups, Excel inbox & test archives
 data/
+data_test/
 sap_robot/cache_debug/
 sap_robot/cache_excels/
 sap_robot/cache_pdfs/

@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -7,7 +8,8 @@ from pathlib import Path
 from .crypto_utils import hash_login_password
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "data" / "pmcs.db"
+_ENV_DB = (os.environ.get("PMCS_DB_PATH") or "").strip()
+DB_PATH = Path(_ENV_DB) if _ENV_DB else (BASE_DIR / "data" / "pmcs.db")
 WRITE_LOCK = threading.RLock()
 
 

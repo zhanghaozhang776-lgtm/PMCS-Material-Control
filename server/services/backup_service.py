@@ -13,8 +13,10 @@ from ..database import BASE_DIR, DB_PATH, WRITE_LOCK, db_read
 
 logger = logging.getLogger("pmcs.backup")
 
-CONFIG_PATH = BASE_DIR / "config" / "app_config.json"
-SECRET_KEY_PATH = BASE_DIR / "config" / "secret.key"
+_ENV_CFG = (os.environ.get("PMCS_CONFIG_PATH") or "").strip()
+_ENV_KEY = (os.environ.get("PMCS_SECRET_KEY_PATH") or "").strip()
+CONFIG_PATH = Path(_ENV_CFG) if _ENV_CFG else (BASE_DIR / "config" / "app_config.json")
+SECRET_KEY_PATH = Path(_ENV_KEY) if _ENV_KEY else (BASE_DIR / "config" / "secret.key")
 _CFG_LOCK = threading.Lock()
 _CFG_CACHE_SIG: tuple | None = None
 _CFG_CACHE_DATA: dict = {}

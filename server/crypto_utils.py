@@ -9,7 +9,8 @@ from pathlib import Path
 from cryptography.fernet import Fernet
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-KEY_FILE = BASE_DIR / "config" / "secret.key"
+_ENV_KEY_FILE = (os.environ.get("PMCS_SECRET_KEY_PATH") or "").strip()
+KEY_FILE = Path(_ENV_KEY_FILE) if _ENV_KEY_FILE else (BASE_DIR / "config" / "secret.key")
 
 
 def _load_or_create_key() -> bytes:
