@@ -182,7 +182,8 @@ if (-not $usbPorts) {
         if ($probeTarget -and (Test-Path $PyExe)) {
             Write-Host "      正在向端口 $($up.Name) (队列=$probeTarget) 直发 120 字节原生 PCL5 测试纸..." -ForegroundColor Cyan
             Append-DiagLine "--- Probing port $($up.Name) via queue '$probeTarget' @ $(Get-Date -Format 'HH:mm:ss') ---"
-            $pyCode = @"
+            $tmpPy = Join-Path $env:TEMP "pmcs_raw_pcl_probe.py"
+            $pyCode = @'
 import sys, time, win32print
 pname = sys.argv[1]
 port = sys.argv[2]
@@ -205,8 +206,10 @@ try:
     print(f"WRITTEN_OK job_id={jid} bytes={written}")
 finally:
     win32print.ClosePrinter(h)
-"@
-            $pyOut = & "$PyExe" -c $pyCode "$probeTarget" "$($up.Name)" 2>&1 | Out-String
+'@
+            [System.IO.File]::WriteAllText($tmpPy, $pyCode, (New-Object System.Text.UTF8Encoding($false)))
+            $pyOut = & "$PyExe" "$tmpPy" "$probeTarget" "$($up.Name)" 2>&1 | Out-String
+            Remove-Item -LiteralPath $tmpPy -Force -ErrorAction SilentlyContinue
             Write-Host "      $($pyOut.Trim())" -ForegroundColor Gray
             Append-DiagLine "Python WritePrinter: $($pyOut.Trim())"
 

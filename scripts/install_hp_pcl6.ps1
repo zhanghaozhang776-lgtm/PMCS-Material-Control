@@ -74,22 +74,20 @@ foreach ($pname in @($OldBadPrinter, $CleanPrinter)) {
 Restart-Service -Name Spooler -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2
 
-Write-Host "[4/6] 新建无方括号、原生 V3 的专用打印队列 '$CleanPrinter' -> $PortName..." -ForegroundColor Cyan
-$created = $false
-try {
-    Add-Printer -Name $CleanPrinter -DriverName $DriverName -PortName $PortName -ErrorAction Stop
-    $created = $true
-} catch {
-    Write-Host "      Add-Printer 提示: $($_.Exception.Message)" -ForegroundColor Yellow
-    Write-Host "      自动改用原生 printui.dll 建队..." -ForegroundColor Yellow
-    & rundll32.exe printui.dll,PrintUIEntry /if /b "$CleanPrinter" /f "$InfPath" /r "$PortName" /m "$DriverName" /q
-    Start-Sleep -Seconds 3
+Write-Host "[4/6] 清理多余 HP UPD 副本并复用原生 V3 实体 USB 队列 -> $PortName..." -ForegroundColor Cyan
+Get-Printer | Where-Object { $_.Name -like "HP Universal Printing PCL 6 UPD PCL 6*" } | ForEach-Object {
+    try { Remove-Printer -InputObject $_ -ErrorAction SilentlyContinue } catch {}
 }
-
-$newPrn = Get-Printer | Where-Object { $_.Name -eq $CleanPrinter } | Select-Object -First 1
+$newPrn = Get-Printer | Where-Object { $_.DriverName -eq $DriverName -and $_.PortName -eq $PortName -and $_.PrintProcessor -ne "MS_XPS_PROC" } | Select-Object -First 1
 if (-not $newPrn) {
-    # 兜底：若本机已有现成的 V3 HP Universal Printing PCL 6 队列在 USB 端口上，直接选用它！
-    $newPrn = Get-Printer | Where-Object { $_.DriverName -eq $DriverName -and $_.PortName -match "^USB\d+$" -and $_.PrintProcessor -ne "MS_XPS_PROC" } | Select-Object -First 1
+    try {
+        Add-Printer -Name $CleanPrinter -DriverName $DriverName -PortName $PortName -ErrorAction Stop
+    } catch {
+        Write-Host "      Add-Printer 提示: $($_.Exception.Message)" -ForegroundColor Yellow
+        & rundll32.exe printui.dll,PrintUIEntry /if /b "$CleanPrinter" /f "$InfPath" /r "$PortName" /m "$DriverName" /q
+        Start-Sleep -Seconds 3
+    }
+    $newPrn = Get-Printer | Where-Object { $_.DriverName -eq $DriverName -and $_.PortName -eq $PortName -and $_.PrintProcessor -ne "MS_XPS_PROC" } | Select-Object -First 1
 }
 if (-not $newPrn) {
     Write-Host "[ERROR] 仍未能创建/找到 V3 PCL6 队列，当前本机全部打印机如下：" -ForegroundColor Red
