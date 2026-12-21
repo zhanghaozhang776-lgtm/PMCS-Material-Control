@@ -463,6 +463,9 @@ def _get_selected_printer_in_win_dialog(dlg_hwnd: int) -> str:
     return ""
 
 
+_PRINTER_IO_LOCK = threading.RLock()
+
+
 def _ensure_default_pdf_printer(target_pdf_printer: str = "") -> bool:
     """
     确保 Windows 系统默认打印机为 PDF 虚拟打印机（默认 Microsoft Print to PDF），
@@ -470,39 +473,40 @@ def _ensure_default_pdf_printer(target_pdf_printer: str = "") -> bool:
     """
     if sys.platform != "win32":
         return False
-    cfg = load_robot_cfg()
-    want = (target_pdf_printer or cfg.get("pdf_printer") or PDF_PRINTER_NAME).strip() or PDF_PRINTER_NAME
-    try:
-        import winreg
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows NT\CurrentVersion\Windows",
-            0,
-            winreg.KEY_SET_VALUE,
-        ) as k:
-            winreg.SetValueEx(k, "LegacyDefaultPrinterMode", 0, winreg.REG_DWORD, 1)
-    except Exception:
-        pass
-    try:
-        import win32print
-        cur = ""
+    with _PRINTER_IO_LOCK:
+        cfg = load_robot_cfg()
+        want = (target_pdf_printer or cfg.get("pdf_printer") or PDF_PRINTER_NAME).strip() or PDF_PRINTER_NAME
         try:
-            cur = (win32print.GetDefaultPrinter() or "").strip()
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows NT\CurrentVersion\Windows",
+                0,
+                winreg.KEY_SET_VALUE,
+            ) as k:
+                winreg.SetValueEx(k, "LegacyDefaultPrinterMode", 0, winreg.REG_DWORD, 1)
         except Exception:
+            pass
+        try:
+            import win32print
             cur = ""
-        if cur.lower() == want.lower():
-            return True
-        printers = _list_windows_printers()
-        exact = next((p for p in printers if p.lower() == want.lower()), None)
-        if not exact:
-            exact = next((p for p in printers if want.lower() in p.lower()), None)
-        if exact:
-            win32print.SetDefaultPrinter(exact)
-            worker._rpa_log(f"已自动将 Windows 默认打印机恢复为「{exact}」（原默认：{cur or '无'}）")
-            return True
-    except Exception:
-        pass
-    return False
+            try:
+                cur = (win32print.GetDefaultPrinter() or "").strip()
+            except Exception:
+                cur = ""
+            if cur.lower() == want.lower():
+                return True
+            printers = _list_windows_printers()
+            exact = next((p for p in printers if p.lower() == want.lower()), None)
+            if not exact:
+                exact = next((p for p in printers if want.lower() in p.lower()), None)
+            if exact:
+                win32print.SetDefaultPrinter(exact)
+                worker._rpa_log(f"已自动将 Windows 默认打印机恢复为「{exact}」（原默认：{cur or '无'}）")
+                return True
+        except Exception:
+            pass
+        return False
 
 
 def _select_printer_in_win_dialog(dlg_hwnd: int, target_printer: str) -> bool:
@@ -1913,11 +1917,305 @@ def _find_pdf_cli_printer_exe() -> tuple[str, str]:
     return "", ""
 
 
+_PRINTER_FAULT_BITS = (
+    (0x00000080, "脱机(Offline)"),
+    (0x00000002, "打印机错误(Error)"),
+    (0x00000010, "缺纸(PaperOut)"),
+    (0x00000008, "卡纸(PaperJam)"),
+    (0x00000001, "已暂停(Paused)"),
+    (0x00001000, "不可用(NotAvailable)"),
+    (0x00400000, "前盖打开(DoorOpen)"),
+    (0x00040000, "缺碳粉(NoToner)"),
+)
+
+_JOB_FAULT_BITS = (
+    (0x00000002, "任务错误(Error)"),
+    (0x00000020, "打印机脱机(Offline)"),
+    (0x00000040, "缺纸(PaperOut)"),
+    (0x00000200, "设备队列阻塞(Blocked)"),
+    (0x00010000, "需人工介入(UserIntervention)"),
+    (0x00000001, "任务已暂停(Paused)"),
+)
+
+
+def _open_printer_handle(printer_name: str, want_admin: bool = True):
+    import win32print
+    if want_admin:
+        try:
+            return win32print.OpenPrinter(printer_name, {"DesiredAccess": win32print.PRINTER_ALL_ACCESS})
+        except Exception:
+            pass
+    return win32print.OpenPrinter(printer_name)
+
+
+def _job_age_seconds(job: dict) -> float:
+    from datetime import datetime, timezone
+    sub = job.get("Submitted")
+    if not sub:
+        return 0.0
+    try:
+        if getattr(sub, "tzinfo", None) is None:
+            dt = datetime(sub.year, sub.month, sub.day, sub.hour, sub.minute, sub.second, tzinfo=timezone.utc)
+        else:
+            dt = sub.astimezone(timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - dt).total_seconds())
+    except Exception:
+        return 0.0
+
+
+def _format_job_faults(status_flags: int) -> list[str]:
+    return [label for bit, label in _JOB_FAULT_BITS if status_flags & bit]
+
+
+def _inspect_and_clean_printer_queue(resolved_printer: str, auto_clean_stale_sec: float = 90.0) -> dict:
+    """
+    打印前自检 + 僵死队列自愈：
+    1. 校验打印机硬件状态与脱机标志；
+    2. 枚举假脱机队列中所有存量任务，自动清理已报错或卡死超过 auto_clean_stale_sec 秒的旧 PMCS 任务；
+    3. 若清理后队首仍被不可清除的错误任务堵死，立即抛异常阻断，杜绝继续往死队列塞单。
+    返回: {"port": str, "driver": str, "baseline_job_ids": set[int], "cleaned": int}
+    """
+    info_out = {"port": "", "driver": "", "baseline_job_ids": set(), "cleaned": 0}
+    try:
+        import win32print
+    except Exception:
+        return info_out
+
+    h_prn = _open_printer_handle(resolved_printer, want_admin=True)
+    try:
+        pinfo = win32print.GetPrinter(h_prn, 2)
+        port_name = str(pinfo.get("pPortName") or "").strip()
+        driver_name = str(pinfo.get("pDriverName") or "").strip()
+        info_out["port"] = port_name
+        info_out["driver"] = driver_name
+        st_flags = int(pinfo.get("Status") or 0)
+        attr_flags = int(pinfo.get("Attributes") or 0)
+        faults = [label for bit, label in _PRINTER_FAULT_BITS if st_flags & bit]
+        if (attr_flags & 0x00000400) and "脱机(Offline)" not in faults:
+            faults.append("脱机(WorkOffline)")
+        if faults:
+            raise RuntimeError(
+                f"实体打印机「{resolved_printer}」(端口:{port_name or '未知'}) 当前状态异常：{'、'.join(faults)}，请检查电源/USB线/纸盒后重试"
+            )
+        if port_name.upper().startswith("WSD"):
+            worker._rpa_log(
+                f"警告：打印机「{resolved_printer}」当前端口为 {port_name}（WSD 端口极易休眠卡死，建议切换为 USB001 或标准 TCP/IP 端口）",
+                target="PRINTER",
+                level="WARN",
+            )
+
+        jobs = win32print.EnumJobs(h_prn, 0, 64, 1) or []
+        cleaned = 0
+        for jb in jobs:
+            jid = int(jb.get("JobId") or 0)
+            doc = str(jb.get("pDocument") or "").strip()
+            jst = int(jb.get("Status") or 0)
+            j_faults = _format_job_faults(jst)
+            age_s = _job_age_seconds(jb)
+            is_stale_pmcs = doc.startswith("PMCS_") and age_s >= auto_clean_stale_sec
+            if j_faults or is_stale_pmcs:
+                try:
+                    win32print.SetJob(h_prn, jid, 0, None, win32print.JOB_CONTROL_DELETE)
+                    cleaned += 1
+                    worker._rpa_log(
+                        f"打印前自动清理卡死/报错队列任务 Job#{jid}({doc or '未知'}, 状态={','.join(j_faults) or f'滞留{int(age_s)}s'})",
+                        target="PRINTER",
+                        level="WARN",
+                    )
+                except Exception as ce:
+                    worker._rpa_log(f"清理卡死任务 Job#{jid} 失败: {ce}", target="PRINTER", level="WARN")
+
+        info_out["cleaned"] = cleaned
+        if cleaned > 0:
+            time.sleep(0.6)
+            jobs = win32print.EnumJobs(h_prn, 0, 64, 1) or []
+
+        blocked_desc = []
+        for jb in jobs:
+            jst = int(jb.get("Status") or 0)
+            j_faults = _format_job_faults(jst)
+            age_s = _job_age_seconds(jb)
+            if j_faults or age_s >= auto_clean_stale_sec:
+                blocked_desc.append(
+                    f"Job#{jb.get('JobId')}({jb.get('pDocument') or '未知'}:{'、'.join(j_faults) or f'卡滞{int(age_s)}秒'})"
+                )
+        if blocked_desc:
+            raise RuntimeError(
+                f"实体打印机「{resolved_printer}」(端口:{port_name or '未知'}) 打印队列仍被卡死任务堵塞：{'; '.join(blocked_desc[:3])}。"
+                f"请在机器人机上运行「05_机器人机一键清理卡死打印队列并锁定PDF默认.bat」并检查打印机 USB/电源连接"
+            )
+        info_out["baseline_job_ids"] = {int(jb.get("JobId") or 0) for jb in jobs}
+        return info_out
+    finally:
+        try:
+            win32print.ClosePrinter(h_prn)
+        except Exception:
+            pass
+
+
+def _verify_spooler_job_dispatched(
+    resolved_printer: str,
+    doc_title: str,
+    baseline_ids: set[int],
+    port_name: str = "",
+    timeout_sec: float = 15.0,
+) -> None:
+    """
+    打印后假脱机真实出纸核验（根治 EndDoc 返回即谎报「打印成功」的问题）：
+    - 持续监测刚投递的 doc_title 作业最多 timeout_sec 秒；
+    - 作业正常离开假脱机队列（或标记已打印/完成）才确认成功；
+    - 若作业进入 ERROR/OFFLINE/PAPEROUT/BLOCKED 或超时仍卡死在队列中，立即自动撤回防堵后续单据并抛错！
+    """
+    try:
+        import win32print
+    except Exception:
+        return
+
+    JOB_STATUS_PRINTED = 0x00000080
+    JOB_STATUS_COMPLETE = 0x00001000
+    JOB_STATUS_DELETED = 0x00000100
+    JOB_STATUS_DELETING = 0x00000004
+
+    deadline = time.time() + max(5.0, float(timeout_sec))
+    seen_jid: int | None = None
+    grace_until = time.time() + 1.8
+
+    while True:
+        h_prn = _open_printer_handle(resolved_printer, want_admin=True)
+        try:
+            jobs = win32print.EnumJobs(h_prn, 0, 64, 1) or []
+            pinfo = win32print.GetPrinter(h_prn, 2)
+            p_st = int(pinfo.get("Status") or 0)
+            p_faults = [label for bit, label in _PRINTER_FAULT_BITS if p_st & bit]
+
+            target_job = None
+            for jb in jobs:
+                jid = int(jb.get("JobId") or 0)
+                if seen_jid is not None:
+                    if jid == seen_jid:
+                        target_job = jb
+                        break
+                elif jid not in baseline_ids and str(jb.get("pDocument") or "").strip() == doc_title:
+                    seen_jid = jid
+                    target_job = jb
+                    break
+
+            if target_job is None:
+                if seen_jid is not None:
+                    # 我们亲眼看到任务进入队列并已顺利离开队列 → 确认成功送达打印机！
+                    return
+                if time.time() >= grace_until:
+                    # 快速出纸可能在首次轮询前就已完成离开队列
+                    if p_faults:
+                        raise RuntimeError(
+                            f"实体打印机「{resolved_printer}」(端口:{port_name or '未知'}) 投递后状态异常：{'、'.join(p_faults)}"
+                        )
+                    return
+            else:
+                jst = int(target_job.get("Status") or 0)
+                if jst & (JOB_STATUS_PRINTED | JOB_STATUS_COMPLETE | JOB_STATUS_DELETED | JOB_STATUS_DELETING):
+                    return
+                j_faults = _format_job_faults(jst)
+                if j_faults or p_faults:
+                    all_f = list(dict.fromkeys(j_faults + p_faults))
+                    try:
+                        win32print.SetJob(h_prn, int(target_job["JobId"]), 0, None, win32print.JOB_CONTROL_DELETE)
+                    except Exception:
+                        pass
+                    raise RuntimeError(
+                        f"实体打印机「{resolved_printer}」(端口:{port_name or '未知'}) 打印失败：{'、'.join(all_f)}。"
+                        f"已自动撤回该卡死任务防堵队列，请检查打印机电源/USB线/纸盒"
+                    )
+                if time.time() >= deadline:
+                    try:
+                        win32print.SetJob(h_prn, int(target_job["JobId"]), 0, None, win32print.JOB_CONTROL_DELETE)
+                    except Exception:
+                        pass
+                    raise RuntimeError(
+                        f"实体打印机「{resolved_printer}」(端口:{port_name or '未知'}) 在 {int(timeout_sec)} 秒内未接收打印任务"
+                        f"（作业仍滞留队列，疑似打印机脱机/休眠断连/USB口变更或 IPP 驱动端口卡死）。"
+                        f"已自动撤回该任务防堵后续单据，请检查打印机并在机器人机运行 05 清障脚本"
+                    )
+        finally:
+            try:
+                win32print.ClosePrinter(h_prn)
+            except Exception:
+                pass
+        time.sleep(0.45)
+
+
+def _get_printer_health_snapshot(printer_name: str) -> dict:
+    """获取指定打印机实时硬件状态、端口、驱动及队列明细"""
+    out = {"printer": printer_name, "ok": False, "port": "", "driver": "", "faults": [], "jobs": []}
+    if sys.platform != "win32" or not printer_name:
+        return out
+    try:
+        import win32print
+        h_prn = _open_printer_handle(printer_name, want_admin=False)
+        try:
+            pinfo = win32print.GetPrinter(h_prn, 2)
+            st_flags = int(pinfo.get("Status") or 0)
+            attr_flags = int(pinfo.get("Attributes") or 0)
+            faults = [label for bit, label in _PRINTER_FAULT_BITS if st_flags & bit]
+            if (attr_flags & 0x00000400) and "脱机(Offline)" not in faults:
+                faults.append("脱机(WorkOffline)")
+            jobs = win32print.EnumJobs(h_prn, 0, 64, 1) or []
+            job_list = [
+                {
+                    "job_id": int(jb.get("JobId") or 0),
+                    "document": str(jb.get("pDocument") or ""),
+                    "status_flags": int(jb.get("Status") or 0),
+                    "faults": _format_job_faults(int(jb.get("Status") or 0)),
+                    "age_sec": round(_job_age_seconds(jb), 1),
+                }
+                for jb in jobs
+            ]
+            out.update({
+                "ok": (not faults) and not any(j["faults"] or j["age_sec"] >= 90 for j in job_list),
+                "port": str(pinfo.get("pPortName") or ""),
+                "driver": str(pinfo.get("pDriverName") or ""),
+                "faults": faults,
+                "jobs": job_list,
+            })
+        finally:
+            win32print.ClosePrinter(h_prn)
+    except Exception as e:
+        out["error"] = str(e)
+    return out
+
+
+def _clear_printer_queue_jobs(printer_name: str) -> dict:
+    """主动清空指定打印机的全部滞留队列任务并复位默认 PDF 打印机"""
+    deleted = 0
+    errors = []
+    if sys.platform == "win32" and printer_name:
+        try:
+            import win32print
+            h_prn = _open_printer_handle(printer_name, want_admin=True)
+            try:
+                jobs = win32print.EnumJobs(h_prn, 0, 128, 1) or []
+                for jb in jobs:
+                    jid = int(jb.get("JobId") or 0)
+                    try:
+                        win32print.SetJob(h_prn, jid, 0, None, win32print.JOB_CONTROL_DELETE)
+                        deleted += 1
+                    except Exception as e:
+                        errors.append(f"Job#{jid}: {e}")
+            finally:
+                win32print.ClosePrinter(h_prn)
+        except Exception as e:
+            errors.append(str(e))
+    _ensure_default_pdf_printer()
+    return {"ok": len(errors) == 0, "deleted": deleted, "errors": errors}
+
+
 def _print_pdf_to_physical_printer(pdf_path: Path, printer_name: str, copies: int = 1) -> str:
     """
-    将已生成的 PDF 文件直接发送至指定 Windows 实体打印机（不改系统默认打印机）：
-    - 主方案：Windows 内置 WinRT PDF 300-DPI 渲染 + pywin32 GDI 直连目标打印机假脱机（零第三方依赖、不弹窗、必出纸）；
-    - 兜底方案：注册表/多盘符探测 SumatraPDF / Foxit / Adobe 命令行静默打印。
+    将已生成的 PDF 文件直接发送至指定 Windows 实体打印机（全局互斥锁隔离，绝不与 PDF 导出冲突）：
+    1. 打印前硬件 + 队列自检（自动清理卡死/报错旧 PMCS 任务，堵死则提前阻断）；
+    2. 主方案：WinRT 300-DPI 渲染 + pywin32 GDI 直投目标打印机；
+    3. 打印后真实假脱机出纸核验（监控 15 秒确认作业真正离开队列进入打印机，卡死/报错立即撤回并如实报错，绝不谎报成功）；
+    4. 结束后锚定默认打印机为 Microsoft Print to PDF。
     """
     import shutil
     import tempfile
@@ -1930,81 +2228,63 @@ def _print_pdf_to_physical_printer(pdf_path: Path, printer_name: str, copies: in
     if "pdf" in resolved_printer.lower() or "xps" in resolved_printer.lower() or "onenote" in resolved_printer.lower():
         raise RuntimeError(f"实体纸质打印机不能配置为虚拟打印机「{resolved_printer}」，请选择真实物理打印机")
 
-    # 打印前硬件状态自检：脱机 / 缺纸 / 卡纸 / 错误 / 暂停时立即拦截回报前端，避免静默假成功
-    try:
-        import win32print
-        h_prn = win32print.OpenPrinter(resolved_printer)
-        try:
-            pinfo = win32print.GetPrinter(h_prn, 2)
-            st_flags = int(pinfo.get("Status") or 0)
-            attr_flags = int(pinfo.get("Attributes") or 0)
-            fault_bits = [
-                (0x00000080, "脱机(Offline)"),
-                (0x00000002, "打印机错误(Error)"),
-                (0x00000010, "缺纸(PaperOut)"),
-                (0x00000008, "卡纸(PaperJam)"),
-                (0x00000001, "已暂停(Paused)"),
-                (0x00001000, "不可用(NotAvailable)"),
-                (0x00400000, "前盖打开(DoorOpen)"),
-                (0x00040000, "缺碳粉(NoToner)"),
-            ]
-            faults = [label for bit, label in fault_bits if st_flags & bit]
-            if (attr_flags & 0x00000400) and "脱机(Offline)" not in faults:
-                faults.append("脱机(WorkOffline)")
-            if faults:
-                raise RuntimeError(
-                    f"实体打印机「{resolved_printer}」当前状态异常：{'、'.join(faults)}，请检查电源/USB线/纸盒后重试"
-                )
-        finally:
-            win32print.ClosePrinter(h_prn)
-    except RuntimeError:
-        raise
-    except Exception:
-        pass
-
     n_copies = max(1, min(5, int(copies or 1)))
-    # 主方案：WinRT 300-DPI 渲染 + Win32 GDI 直投打印机假脱机
-    gdi_err = ""
-    tmp_dir = Path(tempfile.mkdtemp(prefix="pmcs_print_"))
-    try:
-        pages = _render_pdf_pages_winrt(pdf_path, tmp_dir, dpi=300)
-        _print_png_pages_via_gdi(pages, resolved_printer, f"PMCS_{pdf_path.stem}", copies=n_copies)
-        worker._rpa_log(
-            f"已通过 WinRT+GDI 投递 {len(pages)} 页 × {n_copies} 份至打印机「{resolved_printer}」",
-            target=pdf_path.stem,
-        )
-        return resolved_printer
-    except Exception as e:
-        gdi_err = str(e)
-        worker._rpa_log(f"WinRT+GDI 直打回退（{gdi_err}），尝试 CLI 打印兜底...", target=pdf_path.stem, level="WARN")
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        # 实体打印结束后立即把系统默认打印机锚定回 PDF 虚拟打印机，彻底杜绝 Windows 自动把默认打印机切到 HP
-        _ensure_default_pdf_printer()
+    doc_title = f"PMCS_{pdf_path.stem}"
 
-    # 兜底方案：注册表/多盘符探测 CLI 打印机
-    kind, exe = _find_pdf_cli_printer_exe()
-    if not exe:
-        raise RuntimeError(f"实体打印失败（WinRT+GDI: {gdi_err}；且未探测到 Foxit/SumatraPDF/Adobe CLI）")
-    for _ in range(n_copies):
-        if kind == "sumatra":
-            r = subprocess.run([exe, "-print-to", resolved_printer, "-silent", str(pdf_path)], capture_output=True, text=True, timeout=30)
-            if r.returncode != 0:
-                raise RuntimeError(f"SumatraPDF 打印失败(code={r.returncode}): {r.stderr or r.stdout}")
-        else:
-            proc = subprocess.Popen([exe, "/t", str(pdf_path), resolved_printer])
-            try:
-                proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:
+    with _PRINTER_IO_LOCK:
+        # 1. 打印前硬件 + 队列自检与僵死任务自愈
+        q_info = _inspect_and_clean_printer_queue(resolved_printer)
+        port_name = q_info.get("port") or ""
+        baseline_ids = q_info.get("baseline_job_ids") or set()
+
+        # 2. 主方案：WinRT 300-DPI 渲染 + Win32 GDI 直投打印机假脱机 + 真实出队核验
+        gdi_err = ""
+        tmp_dir = Path(tempfile.mkdtemp(prefix="pmcs_print_"))
+        try:
+            pages = _render_pdf_pages_winrt(pdf_path, tmp_dir, dpi=300)
+            _print_png_pages_via_gdi(pages, resolved_printer, doc_title, copies=n_copies)
+            _verify_spooler_job_dispatched(
+                resolved_printer, doc_title, baseline_ids, port_name=port_name, timeout_sec=15.0
+            )
+            worker._rpa_log(
+                f"已通过 WinRT+GDI 投递并确认出队 {len(pages)} 页 × {n_copies} 份至打印机「{resolved_printer}」(端口:{port_name or '未知'})",
+                target=pdf_path.stem,
+            )
+            return resolved_printer
+        except RuntimeError:
+            # 假脱机核验明确失败（打印机脱机/卡死/超时）直接向上报错，不盲目走 CLI 二次塞队列
+            raise
+        except Exception as e:
+            gdi_err = str(e)
+            worker._rpa_log(f"WinRT+GDI 直打回退（{gdi_err}），尝试 CLI 打印兜底...", target=pdf_path.stem, level="WARN")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            # 实体打印核验完成后将系统默认打印机锚定回 PDF 虚拟打印机，彻底杜绝默认打印机漂移
+            _ensure_default_pdf_printer()
+
+        # 3. 兜底方案：注册表/多盘符探测 CLI 打印机
+        kind, exe = _find_pdf_cli_printer_exe()
+        if not exe:
+            raise RuntimeError(f"实体打印失败（WinRT+GDI: {gdi_err}；且未探测到 Foxit/SumatraPDF/Adobe CLI）")
+        for _ in range(n_copies):
+            if kind == "sumatra":
+                r = subprocess.run([exe, "-print-to", resolved_printer, "-silent", str(pdf_path)], capture_output=True, text=True, timeout=30)
+                if r.returncode != 0:
+                    raise RuntimeError(f"SumatraPDF 打印失败(code={r.returncode}): {r.stderr or r.stdout}")
+            else:
+                proc = subprocess.Popen([exe, "/t", str(pdf_path), resolved_printer])
                 try:
-                    proc.terminate()
-                except Exception:
-                    pass
-        if n_copies > 1:
-            time.sleep(1.0)
-    worker._rpa_log(f"已通过 {kind}({Path(exe).name}) 投递 {n_copies} 份至打印机「{resolved_printer}」", target=pdf_path.stem)
-    _ensure_default_pdf_printer()
-    return resolved_printer
+                    proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+            if n_copies > 1:
+                time.sleep(1.0)
+        worker._rpa_log(f"已通过 {kind}({Path(exe).name}) 投递 {n_copies} 份至打印机「{resolved_printer}」", target=pdf_path.stem)
+        _ensure_default_pdf_printer()
+        return resolved_printer
 
 
 def _pmcs_download_cached_pdf(pick_no: str) -> Path:
@@ -2318,6 +2598,32 @@ def get_local_state():
 @app.get("/api/local/printers")
 def get_local_printers():
     return {"ok": True, "printers": _list_windows_printers()}
+
+
+@app.get("/api/local/printer-health")
+def get_local_printer_health():
+    cfg = load_robot_cfg()
+    paper_p = (cfg.get("paper_printer") or "HP LaserJet Pro M404-M405 [E2439B]").strip()
+    pdf_p = (cfg.get("pdf_printer") or PDF_PRINTER_NAME).strip()
+    default_p = ""
+    try:
+        import win32print
+        default_p = (win32print.GetDefaultPrinter() or "").strip()
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "default_printer": default_p,
+        "pdf_printer": pdf_p,
+        "paper_printer": _get_printer_health_snapshot(paper_p),
+    }
+
+
+@app.post("/api/local/printer-clear-queue")
+def post_local_printer_clear_queue():
+    cfg = load_robot_cfg()
+    paper_p = (cfg.get("paper_printer") or "HP LaserJet Pro M404-M405 [E2439B]").strip()
+    return _clear_printer_queue_jobs(paper_p)
 
 
 class LocalCfgReq(BaseModel):
