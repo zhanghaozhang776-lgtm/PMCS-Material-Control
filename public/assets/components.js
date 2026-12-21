@@ -2534,9 +2534,14 @@
     });
   }
 
-  function renderSapPickPdfButtons(pickNo, hasPdf, plant = "3300", canExport = true, approvalStatus = "") {
+  function renderSapPickPdfButtons(pickNo, hasPdf, plant = "3300", canExport = true, approvalStatus = "", extraFlags = null) {
     const pno = String(pickNo || "").trim();
     if (!pno) return `<span class="muted">-</span>`;
+    const isDel = String(extraFlags?.deletedFlag || "").trim().toUpperCase() === "X";
+    const isClosed = String(extraFlags?.closedFlag || "").trim().toUpperCase() === "X";
+    if (isDel) {
+      return Chip("已删除", "neutral", "caption", "该领料单在 SAP 中已标记删除 (X)，不可导出或打印");
+    }
     if (hasPdf) {
       return `<div class="row-ops" style="justify-content:flex-start;">
         <a class="btn btn-xs btn-primary" href="javascript:void(0)" data-auth-href="/api/sap-picking/pdf/${encodeURIComponent(pno)}" data-auth-mode="open" data-auth-name="${esc(pno)}.pdf" data-tip="在线预览领料单 ${esc(pno)} PDF">PDF</a>
@@ -2546,6 +2551,9 @@
       </div>`;
     }
     if (!canExport) {
+      if (isClosed) {
+        return Chip("已关闭", "neutral", "caption", "该领料单在 SAP 中已标记关闭 (X)");
+      }
       const stTxt = String(approvalStatus || "").trim();
       const isRej = stTxt.includes("拒") || stTxt.includes("退回");
       const lbl = isRej ? "已拒绝" : "待审批";

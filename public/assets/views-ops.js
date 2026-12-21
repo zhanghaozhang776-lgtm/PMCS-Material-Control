@@ -2995,10 +2995,23 @@
           {
             key: "posted_flag",
             label: "过账状态",
-            filterVal: (r) => (r.posted_flag === "X" ? "已过账" : r.is_unposted_active ? "卡单" : "未过账"),
+            filterVal: (r) =>
+              r.deleted_flag === "X"
+                ? "已删除"
+                : r.posted_flag === "X"
+                ? "已过账"
+                : r.closed_flag === "X"
+                ? "已关闭"
+                : r.is_unposted_active
+                ? "卡单"
+                : "未过账",
             render: (r) =>
-              r.posted_flag === "X"
+              r.deleted_flag === "X"
+                ? Chip("已删除", "neutral", "caption", "SAP 已标记删除 (X)，不占库存配额")
+                : r.posted_flag === "X"
                 ? Chip("已过账", "lime", "caption")
+                : r.closed_flag === "X"
+                ? Chip("已关闭", "neutral", "caption", "SAP 已标记关闭 (X)")
                 : r.is_unposted_active
                 ? Chip("卡单", "rose", "caption")
                 : Chip("未过账", "neutral", "caption"),
@@ -3007,10 +3020,17 @@
             key: "approval_status",
             label: "审批状态",
             filterVal: (r) => r.approval_status || "(空白)",
-            render: (r) =>
-              r.approval_status
+            render: (r) => {
+              if (r.deleted_flag === "X") {
+                return Chip("已删除", "neutral", "caption", r.approval_status ? `SAP 已删除（原审批状态：${r.approval_status}）` : "SAP 已删除");
+              }
+              if (r.closed_flag === "X" && r.posted_flag !== "X" && !String(r.approval_status || "").includes("批准")) {
+                return Chip("已关闭", "neutral", "caption", r.approval_status ? `SAP 已关闭（原审批状态：${r.approval_status}）` : "SAP 已关闭");
+              }
+              return r.approval_status
                 ? Chip(r.approval_status, String(r.approval_status).includes("批准") ? "lime" : String(r.approval_status).includes("拒") ? "rose" : "yellow", "caption")
-                : `<span class="muted">-</span>`,
+                : `<span class="muted">-</span>`;
+            },
           },
           { key: "applicant_name", label: "申请人", render: (r) => CellTrunc(r.applicant_name || "-", { maxWidth: "100px" }) },
           { key: "create_date", label: "创建日期", render: (r) => `<span class="muted tabular-nums" style="font-size:12px;">${esc(r.create_date || "-")}</span>` },
@@ -3025,8 +3045,9 @@
                 r.pick_no,
                 r.has_pdf,
                 r.plant || "3300",
-                Boolean(r.can_export_pdf ?? (r.approval_status === "批准" || r.posted_flag === "X")),
-                r.approval_status
+                Boolean(r.can_export_pdf ?? (r.deleted_flag !== "X" && (r.approval_status === "批准" || r.posted_flag === "X"))),
+                r.approval_status,
+                { deletedFlag: r.deleted_flag, closedFlag: r.closed_flag }
               ),
           },
         ],

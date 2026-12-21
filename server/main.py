@@ -5680,7 +5680,8 @@ def _query_unposted_picking_items(conn, storage_loc: str = "ALL", q: str = "", m
         d["has_pdf"] = (d.get("pick_no") or "").strip().upper() in pdf_set
         st_v = (d.get("approval_status") or "").strip()
         pf_v = (d.get("posted_flag") or "").strip().upper()
-        d["can_export_pdf"] = bool(st_v == "批准" or st_v.upper() == "APPROVED" or pf_v == "X")
+        del_v = (d.get("deleted_flag") or "").strip().upper()
+        d["can_export_pdf"] = (del_v != "X") and bool(st_v == "批准" or st_v.upper() == "APPROVED" or pf_v == "X")
         age_d = _calc_unposted_age_days(d.get("create_date") or "")
         d["age_days"] = age_d
         d["age_level"] = "critical" if (age_d is not None and age_d >= 30) else ("warn" if (age_d is not None and age_d >= 7) else "normal")
@@ -5845,12 +5846,16 @@ def list_sap_picking_records(
             params.extend(norm)
         elif col_k == "posted_flag":
             parts = []
+            if "已删除" in vals:
+                parts.append("COALESCE(p.deleted_flag, '') = 'X'")
             if "已过账" in vals:
-                parts.append("p.posted_flag = 'X'")
+                parts.append("(COALESCE(p.deleted_flag, '') != 'X' AND p.posted_flag = 'X')")
+            if "已关闭" in vals:
+                parts.append("(COALESCE(p.deleted_flag, '') != 'X' AND COALESCE(p.posted_flag, '') != 'X' AND COALESCE(p.closed_flag, '') = 'X')")
             if "卡单" in vals:
-                parts.append("(COALESCE(p.posted_flag, '') != 'X' AND p.is_unposted_active = 1)")
+                parts.append("(COALESCE(p.deleted_flag, '') != 'X' AND COALESCE(p.posted_flag, '') != 'X' AND p.is_unposted_active = 1)")
             if "未过账" in vals:
-                parts.append("(COALESCE(p.posted_flag, '') != 'X' AND p.is_unposted_active = 0)")
+                parts.append("(COALESCE(p.deleted_flag, '') != 'X' AND COALESCE(p.closed_flag, '') != 'X' AND COALESCE(p.posted_flag, '') != 'X' AND p.is_unposted_active = 0)")
             if parts:
                 where_sql += " AND (" + " OR ".join(parts) + ")"
             else:
@@ -5862,7 +5867,7 @@ def list_sap_picking_records(
         "master_name": f"COALESCE(m.material_name, p.material_desc) {dir_sql}, p.id DESC",
         "storage_loc": f"p.storage_loc {dir_sql}, p.id DESC",
         "pick_qty": f"p.pick_qty {dir_sql}, p.id DESC",
-        "posted_flag": f"CASE WHEN p.posted_flag='X' THEN 2 WHEN p.is_unposted_active=1 THEN 1 ELSE 0 END {dir_sql}, p.id DESC",
+        "posted_flag": f"CASE WHEN COALESCE(p.deleted_flag,'')='X' THEN -2 WHEN COALESCE(p.posted_flag,'')='X' THEN 2 WHEN p.is_unposted_active=1 THEN 1 WHEN COALESCE(p.closed_flag,'')='X' THEN -1 ELSE 0 END {dir_sql}, p.id DESC",
         "approval_status": f"p.approval_status {dir_sql}, p.id DESC",
         "applicant_name": f"p.applicant_name {dir_sql}, p.id DESC",
         "create_date": f"p.create_date {dir_sql}, p.id {dir_sql}",
@@ -5930,7 +5935,7 @@ def list_sap_picking_records(
                     "posted_flag": [
                         [r["v"], int(r["c"])]
                         for r in conn.execute(
-                            f"SELECT CASE WHEN posted_flag='X' THEN '已过账' WHEN is_unposted_active=1 THEN '卡单' ELSE '未过账' END AS v, COUNT(*) AS c FROM sap_picking_records {loc_scope_where} GROUP BY v ORDER BY c DESC",
+                            f"SELECT CASE WHEN COALESCE(deleted_flag,'')='X' THEN '已删除' WHEN posted_flag='X' THEN '已过账' WHEN COALESCE(closed_flag,'')='X' THEN '已关闭' WHEN is_unposted_active=1 THEN '卡单' ELSE '未过账' END AS v, COUNT(*) AS c FROM sap_picking_records {loc_scope_where} GROUP BY v ORDER BY c DESC",
                             loc_scope_params,
                         ).fetchall()
                     ],
@@ -5969,7 +5974,8 @@ def list_sap_picking_records(
         d["has_pdf"] = (d.get("pick_no") or "").strip().upper() in pdf_set
         st_v = (d.get("approval_status") or "").strip()
         pf_v = (d.get("posted_flag") or "").strip().upper()
-        d["can_export_pdf"] = bool(st_v == "批准" or st_v.upper() == "APPROVED" or pf_v == "X")
+        del_v = (d.get("deleted_flag") or "").strip().upper()
+        d["can_export_pdf"] = (del_v != "X") and bool(st_v == "批准" or st_v.upper() == "APPROVED" or pf_v == "X")
         items.append(d)
     resp = {
         "stats": {
