@@ -2134,14 +2134,25 @@ def _verify_spooler_job_dispatched(
                         f"已自动撤回该卡死任务防堵队列，请检查打印机电源/USB线/纸盒"
                     )
                 if time.time() >= deadline:
+                    j_size = int(target_job.get("Size") or 0)
+                    j_pages = int(target_job.get("TotalPages") or 0)
+                    j_printed = int(target_job.get("PagesPrinted") or 0)
+                    j_pstat = str(target_job.get("pStatus") or "").strip()
+                    worker._rpa_log(
+                        f"假脱机超时快照 Job#{target_job.get('JobId')} doc={doc_title} status=0x{jst:08x} pStatus={j_pstat!r} "
+                        f"pages={j_printed}/{j_pages} size={j_size}B printer_status=0x{p_st:08x} port={port_name}",
+                        target="PRINTER",
+                        level="ERROR",
+                    )
                     try:
                         win32print.SetJob(h_prn, int(target_job["JobId"]), 0, None, win32print.JOB_CONTROL_DELETE)
                     except Exception:
                         pass
+                    _dump_printer_diag_report(f"timeout_{doc_title}")
                     raise RuntimeError(
                         f"实体打印机「{resolved_printer}」(端口:{port_name or '未知'}) 在 {int(timeout_sec)} 秒内未接收打印任务"
-                        f"（作业仍滞留队列，疑似打印机脱机/休眠断连/USB口变更或 IPP 驱动端口卡死）。"
-                        f"已自动撤回该任务防堵后续单据，请检查打印机并在机器人机运行 05 清障脚本"
+                        f"（作业状态=0x{jst:x}/{j_pstat or '等待端口响应'}，已自动撤回防堵队列）。"
+                        f"已生成诊断报告 data/printer_diag.txt"
                     )
         finally:
             try:
@@ -2149,6 +2160,43 @@ def _verify_spooler_job_dispatched(
             except Exception:
                 pass
         time.sleep(0.45)
+
+
+def _dump_printer_diag_report(reason: str = "") -> str:
+    """采集本机 USB/HP 硬件在线状态、全部打印机与端口配置并落盘到 data/printer_diag.txt，便于精准定位物理 USB/端口故障"""
+    if sys.platform != "win32":
+        return ""
+    diag_file = PROJECT_ROOT / "data" / "printer_diag.txt"
+    ps = r'''
+$ErrorActionPreference = 'Continue'
+Write-Output ("=== PMCS PRINTER HARDWARE DIAGNOSTIC @ " + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + " ===")
+Write-Output "`n[1] HP / USBPRINT / WSDPRINT PnP Hardware Status (Status=OK means physically connected & powered ON; Unknown=UNPLUGGED/OFF):"
+Get-PnpDevice | Where-Object { $_.InstanceId -match 'USBPRINT|WSDPRINT|VID_03F0' -or $_.Class -eq 'Printer' } | Select-Object Status, Class, FriendlyName, InstanceId | Format-Table -AutoSize | Out-String -Width 240 | Write-Output
+
+Write-Output "[2] Installed Printers:"
+Get-Printer | Select-Object Name, DriverName, PortName, PrintProcessor, Datatype, PrinterStatus, JobCount | Format-Table -AutoSize | Out-String -Width 240 | Write-Output
+
+Write-Output "[3] Printer Ports:"
+Get-PrinterPort | Select-Object Name, Description, PrinterHostAddress | Format-Table -AutoSize | Out-String -Width 240 | Write-Output
+
+Write-Output "[4] Default Printer & LegacyDefaultPrinterMode:"
+try {
+    $def = (Get-CimInstance Win32_Printer | Where-Object { $_.Default -eq $true } | Select-Object -First 1).Name
+    $leg = (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Windows" -Name "LegacyDefaultPrinterMode" -ErrorAction SilentlyContinue).LegacyDefaultPrinterMode
+    Write-Output ("DefaultPrinter=" + $def + " | LegacyDefaultPrinterMode=" + $leg)
+} catch {}
+'''
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+            capture_output=True, text=True, timeout=15,
+        )
+        txt = f"Reason: {reason}\n" + (r.stdout or "") + (f"\nSTDERR:\n{r.stderr}" if r.stderr else "")
+        diag_file.parent.mkdir(parents=True, exist_ok=True)
+        diag_file.write_text(txt, encoding="utf-8")
+        return txt
+    except Exception as e:
+        return f"diag error: {e}"
 
 
 def _get_printer_health_snapshot(printer_name: str) -> dict:
@@ -2576,6 +2624,7 @@ def _open_app_window(port: int):
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     threading.Thread(target=_heartbeat_loop, daemon=True).start()
+    threading.Thread(target=_dump_printer_diag_report, args=("startup",), daemon=True).start()
     yield
 
 
