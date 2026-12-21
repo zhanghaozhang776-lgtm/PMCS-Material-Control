@@ -547,20 +547,21 @@
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <input type="text" id="nf-mat-q" style="flex:1;min-width:220px;" placeholder="输入物料编码 / 名称 / 规格快速联想添加（点击即可查看现货物料）…">
           <button type="button" class="btn btn-sm" id="nf-excel-btn">${ICONS.upload}<span>Excel 模板导入</span></button>
-          <a class="btn btn-sm btn-ghost" id="nf-tpl-dl" href="javascript:void(0)" data-auth-href="/api/permits/import-template" data-auth-mode="download" data-auth-name="领料批量导入模板.xlsx" data-tip="下载标准领料批量导入 Excel 模板">${ICONS.download}<span>下载模板</span></a>
+          <a class="btn btn-sm btn-ghost" id="nf-tpl-dl" href="javascript:void(0)" data-auth-href="/api/permits/import-template" data-auth-mode="download" data-auth-name="领料批量导入模板.xlsx" data-tip="下载极简 3 列领料批量导入模板（物料编码*、领料数量*、备注）">${ICONS.download}<span>下载模板</span></a>
         </div>
 
         <div id="nf-excel-panel" class="${opts.autoTriggerUpload ? "" : "hidden"}" style="margin-top:10px;border-top:1px solid var(--color-separator-border);padding-top:10px;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:12px;">
-            <span class="muted">先下载标准模板填写物料编码与数量，再拖拽至下方批量导入</span>
-            <a class="cell-link" style="display:inline-flex;align-items:center;gap:4px;font-weight:600;flex:none;" href="javascript:void(0)" data-auth-href="/api/permits/import-template" data-auth-mode="download" data-auth-name="领料批量导入模板.xlsx">${ICONS.download}<span>下载领料模板</span></a>
+            <span class="muted">请先填好上方申请单表头（项目、库位、工厂、订单号*等），再上传 3 列极简模板（物料编码*、领料数量*、备注）</span>
+            <a class="cell-link" style="display:inline-flex;align-items:center;gap:4px;font-weight:600;flex:none;" href="javascript:void(0)" data-auth-href="/api/permits/import-template" data-auth-mode="download" data-auth-name="领料批量导入模板.xlsx">${ICONS.download}<span>下载 3 列极简模板</span></a>
           </div>
           <div class="bui-dropzone" id="nf-dropzone" style="min-height:116px;padding:14px;">
             <input type="file" accept=".xlsx,.xls" class="hidden">
             ${ICONS.upload}
             <h4>点击或拖拽上传《领料批量导入模板.xlsx》</h4>
-            <p>系统将按当前单头项目/库位校验物料映射与可用配额，解析后自动填入下方明细表</p>
+            <p>自动沿用表头信息并严格映射 SAP 编码；保持逐行导入，重复物料将直接报错拦截以确保准确度</p>
           </div>
+          <div id="nf-excel-errors" class="hidden" style="margin-top:8px;padding:9px 12px;border-radius:var(--radius-md);background:rgba(220,38,38,0.08);border:1px solid rgba(220,38,38,0.32);color:var(--color-text-error-primary);font-size:12px;line-height:1.55;max-height:130px;overflow-y:auto;"></div>
         </div>
       </div>
 
@@ -776,6 +777,7 @@
             line.own_allocated_stock = Number(d.own_allocated_stock ?? 0);
             line.free_pool = Number(d.free_pool ?? 0);
             line.max_for_project = Number(d.max_for_project ?? 0);
+            if (d.material?.unit) line.unit = d.material.unit;
             line.unposted_records = d.unposted_picking || [];
             line.unposted_cnt = line.unposted_records.length;
           } catch (_) {}
@@ -826,46 +828,113 @@
     };
 
     bindFileDropzone($("#nf-dropzone"), async (file) => {
+      const errBox = $("#nf-excel-errors");
+      const showExcelErrs = (title, list) => {
+        if (!errBox) return;
+        if (!list || !list.length) {
+          errBox.classList.add("hidden");
+          errBox.innerHTML = "";
+          return;
+        }
+        errBox.classList.remove("hidden");
+        errBox.innerHTML = `<div style="font-weight:700;margin-bottom:4px;">${esc(title)}</div>` +
+          list.slice(0, 15).map((m) => `<div>• ${esc(m)}</div>`).join("") +
+          (list.length > 15 ? `<div class="muted">…其余 ${list.length - 15} 条未展开</div>` : "");
+      };
+      showExcelErrs("", []);
+
+      const proj = $("#nf-proj").value.trim();
+      const loc = $("#nf-loc").value.trim();
+      const plant = $("#nf-plant").value.trim();
+      const mv = $("#nf-mv").value.trim();
+      const orderNo = $("#nf-order").value.trim();
+      const sp = $("#nf-sp").value.trim();
+      const reqDate = $("#nf-req-date").value.trim() || todayStr;
+      const cust = $("#nf-cust").value.trim();
+      const so = $("#nf-so").value.trim();
+      const soItem = $("#nf-so-item").value.trim();
+      const wbs = $("#nf-wbs").value.trim();
+
+      // 先填表头，再导入 Excel（保证导入校验与最终 SAP 19 列完全一致）
+      if (!orderNo) {
+        toast("请先填写申请单表头「生产/内部订单号*」，再导入 Excel", "warn");
+        $("#nf-order")?.focus();
+        return;
+      }
+      if (sp === "B" && !cust) {
+        toast("表头特殊库存为 B，请先填写「客户代码*」再导入 Excel", "warn");
+        $("#nf-cust")?.focus();
+        return;
+      }
+      if (sp === "E" && (!so || !soItem)) {
+        toast("表头特殊库存为 E，请先填写「销售订单号*」和「行项目*」再导入 Excel", "warn");
+        (!so ? $("#nf-so") : $("#nf-so-item"))?.focus();
+        return;
+      }
+      if (sp === "Q" && !wbs) {
+        toast("表头特殊库存为 Q，请先填写「WBS 元素*」再导入 Excel", "warn");
+        $("#nf-wbs")?.focus();
+        return;
+      }
+
       const fd = new FormData();
       fd.append("file", file);
-      const proj = $("#nf-proj").value;
-      const loc = $("#nf-loc").value;
-      const plant = $("#nf-plant").value;
-      const mv = $("#nf-mv").value;
-      const orderNo = $("#nf-order").value.trim();
+      const qs = new URLSearchParams({
+        project_code: proj,
+        default_order_no: orderNo,
+        default_storage_loc: loc,
+        default_plant: plant,
+        default_movement_type: mv,
+        default_special_stock: sp,
+        default_customer_code: cust,
+        default_sales_order: so,
+        default_sales_order_item: soItem,
+        default_wbs_element: wbs,
+        default_req_date: reqDate,
+      }).toString();
+
       try {
-        const res = await api(
-          `/api/permits/batch-preview-excel?project_code=${encodeURIComponent(proj)}&default_order_no=${encodeURIComponent(orderNo)}&default_storage_loc=${encodeURIComponent(loc)}&default_plant=${encodeURIComponent(plant)}&default_movement_type=${encodeURIComponent(mv)}`,
-          { method: "POST", body: fd }
-        );
+        const res = await api(`/api/permits/batch-preview-excel?${qs}`, { method: "POST", body: fd });
         const rows = res.items || [];
         if (!rows.length) {
           toast("Excel 中未解析出有效物料行", "warn");
           return;
         }
-        let added = 0;
-        let skipped = 0;
-        const errs = [];
+
+        // 检查与已有明细表之间的重复 + 文件内部重复（保持逐行导入，重复直接报错拦截，杜绝半残导入导致数量偏差）
+        const existingSapSet = new Set(flowLines.map((l) => String(l.sap_code || "").trim().toUpperCase()).filter(Boolean));
+        const dupErrs = [];
+        const validCandidates = [];
+        const rowBlockingErrs = [];
+
         rows.forEach((r) => {
           const rowErrs = Array.isArray(r.field_errors) ? [...r.field_errors] : [];
           const sapCode = String(r.sap_code || "").trim();
+          const dispCode = r.design_code || r.code || sapCode || "(空)";
           const qty = Number(r.req_qty);
-          if (!sapCode && !rowErrs.length) rowErrs.push("缺少有效物料编码");
+          if (r.is_duplicate) {
+            dupErrs.push(`第 ${r.row_no} 行 (${dispCode})：与第 ${r.duplicate_of_row} 行物料重复`);
+          } else if (sapCode && existingSapSet.has(sapCode.toUpperCase())) {
+            const m = `第 ${r.row_no} 行 (${dispCode})：该物料已存在于下方明细表中，不允许重复导入`;
+            dupErrs.push(m);
+            rowErrs.push("与当前明细表已有物料重复");
+          }
+          if (!sapCode && !rowErrs.length) rowErrs.push("缺少有效 SAP 物料映射");
           if (r.mapping_found === false && !rowErrs.some((m) => m.includes("映射"))) {
-            rowErrs.push("未找到 SAP 主数据映射");
+            rowErrs.push("未在 AI-Material Data 主数据中找到有效 SAP 映射");
           }
           if ((!Number.isFinite(qty) || qty <= 0) && !rowErrs.some((m) => m.includes("数量"))) {
             rowErrs.push("领料数量必须为大于 0 的有效数值");
           }
           if (rowErrs.length || !sapCode || r.mapping_found === false || !Number.isFinite(qty) || qty <= 0) {
-            skipped++;
-            errs.push(`第${r.row_no}行: ${rowErrs.join("；") || "数据校验未通过"}`);
+            rowBlockingErrs.push(`第 ${r.row_no} 行 (${dispCode})：${rowErrs.join("；") || "数据校验未通过"}`);
             return;
           }
-          flowLines.push({
+          validCandidates.push({
             sap_code: sapCode,
             design_code: r.design_code || r.code || sapCode,
             material_name: r.material_name || "",
+            unit: r.unit || "",
             sap_qty: Number(r.sap_qty || 0),
             max_for_project: Number(r.max_for_project || 0),
             other_reserved: 0,
@@ -874,20 +943,26 @@
             batch_no: r.batch_no || "",
             remark: r.remark || "",
           });
-          added++;
         });
-        if (added > 0) {
-          toggleCollapsePanel($("#nf-excel-panel"), false, { duration: 260 });
-          await refreshFlowLinesQuota();
+
+        // 存在重复物料或阻塞错误时：若有任何重复物料则整批拒绝导入（防止只导一半导致 SAP 少领/错领！）
+        if (dupErrs.length > 0) {
+          showExcelErrs(`检测到 ${dupErrs.length} 处重复物料，已拦截本次导入（请删重或合并数量后重新上传）：`, [...dupErrs, ...rowBlockingErrs.filter((e) => !e.includes("重复"))]);
+          toast(`导入被拦截：发现 ${dupErrs.length} 处重复物料（${dupErrs[0]}）`, "error");
+          return;
         }
-        if (added === 0) {
-          toast(`导入失败：共 ${skipped} 行存在阻塞性错误未导入（${errs[0] || "请检查模板数据"}）`, "error");
-        } else if (skipped > 0) {
-          toast(`已导入 ${added} 行合法明细，已跳过 ${skipped} 行异常数据（${errs[0]}）`, "warn");
-        } else {
-          toast(`成功导入 ${added} 条领料明细`, "ok");
+        if (rowBlockingErrs.length > 0) {
+          showExcelErrs(`发现 ${rowBlockingErrs.length} 行异常数据，已拦截本次导入以确保与 SAP 完全一致（请修正后重新上传）：`, rowBlockingErrs);
+          toast(`导入被拦截：共 ${rowBlockingErrs.length} 行数据异常（${rowBlockingErrs[0]}）`, "error");
+          return;
         }
+
+        validCandidates.forEach((item) => flowLines.push(item));
+        toggleCollapsePanel($("#nf-excel-panel"), false, { duration: 260 });
+        await refreshFlowLinesQuota();
+        toast(`成功逐行导入 ${validCandidates.length} 条领料明细（已全部核验 SAP 编码映射）`, "ok");
       } catch (err) {
+        showExcelErrs("导入失败：", [err.message || "Excel 校验未通过"]);
         toast(err.message, "error");
       }
     });

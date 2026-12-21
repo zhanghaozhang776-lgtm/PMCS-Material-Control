@@ -2945,10 +2945,11 @@ def batch_apply_permits(req: BatchPermitReq, user: dict = Depends(require_module
                 }
         if req.auto_dispatch_sap:
             _ensure_applicant_sap_cred_for_dispatch(conn, int(user["id"]), cfg)
-        # Pass 1: Pre-check all rows cleanly (按 (sap_code, storage_loc) 统一累计本项目预留与公共池消耗，防同批跨项目/多行超领与瀑布漂移)
+        # Pass 1: Pre-check all rows cleanly (按 (sap_code, storage_loc) 统一累计本项目预留与公共池消耗，防同批跨项目/多行超领与瀑布漂移，同时拦截同单重复物料)
         rem_own_by_proj: dict[tuple[str, str, str], float] = {}
         rem_free_by_mat: dict[tuple[str, str], float] = {}
         used_by_mat: dict[tuple[str, str], float] = {}
+        seen_in_batch: dict[tuple[str, str, str], int] = {}
         pass1_infos: dict[int, dict] = {}
         dup_sig: list[tuple[str, str, str, str, float]] = []
         for idx, it in enumerate(req.items, start=1):
@@ -2960,11 +2961,24 @@ def batch_apply_permits(req: BatchPermitReq, user: dict = Depends(require_module
             if not mat:
                 quota_errors.append(f"第 {idx} 行({it.code.strip()})：未在 AI-Material Data 主数据表中找到有效映射，已拒绝入库")
                 continue
+            sap_c_clean = str(info.get("sap_code") or "").strip()
+            if not sap_c_clean:
+                quota_errors.append(f"第 {idx} 行({it.code.strip()})：主数据缺少有效 SAP 编码，无法生成 SAP 领料单")
+                continue
+            # 同单重复物料严格拦截（同一领料单不允许重复料号，除非明确拆分了不同批次号）
+            bkey = (sap_c_clean.upper(), it.storage_loc.strip(), (it.batch_no or "").strip().upper())
+            if bkey in seen_in_batch:
+                disp_c = mat.get("design_code") or sap_c_clean
+                quota_errors.append(
+                    f"第 {idx} 行({disp_c})：与第 {seen_in_batch[bkey]} 行物料重复（同一领料单不允许重复物料，请合并数量或删重后再提交）"
+                )
+                continue
+            seen_in_batch[bkey] = idx
             unit_err = _validate_qty_by_unit(float(it.req_qty or 0.0), mat.get("unit") or "")
             if unit_err:
-                quota_errors.append(f"第 {idx} 行({mat.get('design_code') or info['sap_code']})：{unit_err}")
+                quota_errors.append(f"第 {idx} 行({mat.get('design_code') or sap_c_clean})：{unit_err}")
                 continue
-            dup_sig.append((proj_clean, it.order_no.strip(), info["sap_code"], it.storage_loc.strip(), round(float(it.req_qty or 0.0), 3)))
+            dup_sig.append((proj_clean, it.order_no.strip(), sap_c_clean, it.storage_loc.strip(), round(float(it.req_qty or 0.0), 3)))
             if info["has_unposted_warning"] and not it_ack:
                 unposted_warnings.append({
                     "row": idx,
@@ -3185,7 +3199,7 @@ def dispatch_batch_to_sap(batch_id: str, user: dict = Depends(require_module("pi
 
 @app.get("/api/permits/import-template")
 def download_permit_import_template(user: dict = Depends(get_current_user)):
-    """下载平台领料批量导入模板（以唯一「物料编码*」为准，系统自动映射 SAP 编码）"""
+    """下载设计师极简 3 列领料批量导入模板（物料编码*、领料数量*、备注；SAP 其余字段自动按申请单表头填充）"""
     import openpyxl
     from openpyxl.styles import Font, PatternFill, Alignment
 
@@ -3193,26 +3207,33 @@ def download_permit_import_template(user: dict = Depends(get_current_user)):
     ws = wb.active
     ws.title = "领料批量导入模板"
     headers = [
-        ("移动类型", False), ("特殊库存", False), ("订单号*", True), ("物料编码*", True),
-        ("物料描述(选填)", False), ("工厂*", True), ("存储地点*", True), ("批次", False),
-        ("领料数量*", True), ("需求日期", False), ("客户", False), ("销售订单号", False),
-        ("销售订单行项目", False), ("WBS元素", False), ("成本中心", False), ("备注", False),
+        ("物料编码*", True, 26),
+        ("领料数量*", True, 14),
+        ("备注", False, 34),
     ]
-    for c_idx, (title, is_req) in enumerate(headers, start=1):
+    for c_idx, (title, is_req, col_w) in enumerate(headers, start=1):
         cell = ws.cell(1, c_idx, title)
         cell.font = Font(name="微软雅黑", size=10, bold=True, color="FF0000" if is_req else "000000")
         cell.fill = PatternFill("solid", fgColor="F5F5F7")
         cell.alignment = Alignment(horizontal="center", vertical="center")
-        ws.column_dimensions[openpyxl.utils.get_column_letter(c_idx)].width = 18 if is_req else 14
+        ws.column_dimensions[openpyxl.utils.get_column_letter(c_idx)].width = col_w
 
-    sample = ["261", "", "100097593", "0766-60200-001-P01", "Silencer,AN15-C08", "3300", "1001", "", 1, datetime.now().strftime("%Y-%m-%d"), "", "", "", "", "", "以物料编码唯一为准"]
+    # 预置第 2~500 行物料编码列为文本格式(@)，防止 Excel 自动吞前导零或转科学计数法
+    for r_i in range(2, 501):
+        ws.cell(r_i, 1).number_format = "@"
+
+    sample = ["0766-60200-001-P01", 1, "选填：用途/机台号（填写时请覆盖或删除本示例行）"]
     for c_idx, val in enumerate(sample, start=1):
-        ws.cell(2, c_idx, val)
+        sc = ws.cell(2, c_idx, val)
+        sc.font = Font(name="微软雅黑", size=10, italic=True, color="666666")
+        if c_idx == 1:
+            sc.number_format = "@"
 
     ws2 = wb.create_sheet("填写说明")
-    ws2.cell(1, 1, "1. 平台内所有业务均以「物料编码*」为唯一主键，导入后系统自动通过主数据映射关系匹配 SAP 编码。").font = Font(bold=True)
-    ws2.cell(2, 1, "2. 红色表头为必填项：订单号*、物料编码*、工厂*、存储地点*、领料数量*；有批次管理的物料需填写「批次」。").font = Font(color="FF0000", bold=True)
-    ws2.cell(3, 1, "3. 特殊库存条件必填：B→客户，E→销售订单号+销售订单行项目，Q→WBS元素。")
+    ws2.column_dimensions["A"].width = 96
+    ws2.cell(1, 1, "1. 设计师仅需填写 3 列：物料编码*、领料数量*、备注（选填）；其余 SAP 字段（订单号、工厂、存储地点、移动类型、特殊库存、需求日期等）系统自动按申请单表头填充。").font = Font(name="微软雅黑", bold=True)
+    ws2.cell(2, 1, "2. 上传前请先在页面填好申请单表头（领用项目、存储地点、工厂、生产/内部订单号* 等）；系统严格按 AI-Material Data 主数据自动映射 SAP 编码，确保与 SAP 完全一致。").font = Font(name="微软雅黑", color="FF0000", bold=True)
+    ws2.cell(3, 1, "3. 同一份导入表格中不允许出现重复物料编码（发现重复将报错拦截，请合并数量或删重后再上传）；兼容旧版 16 列模板。").font = Font(name="微软雅黑")
 
     buf = io.BytesIO()
     wb.save(buf)
@@ -3224,6 +3245,14 @@ def download_permit_import_template(user: dict = Depends(get_current_user)):
     )
 
 
+def _pick_excel_col(cols: list[str], candidates: tuple[str, ...]) -> str:
+    col_set = set(cols)
+    for name in candidates:
+        if name in col_set:
+            return name
+    return ""
+
+
 @app.post("/api/permits/batch-preview-excel")
 def batch_preview_excel(
     file: UploadFile = File(...),
@@ -3232,6 +3261,12 @@ def batch_preview_excel(
     default_storage_loc: str = Query(default=""),
     default_plant: str = Query(default=""),
     default_movement_type: str = Query(default=""),
+    default_special_stock: str = Query(default=""),
+    default_customer_code: str = Query(default=""),
+    default_sales_order: str = Query(default=""),
+    default_sales_order_item: str = Query(default=""),
+    default_wbs_element: str = Query(default=""),
+    default_req_date: str = Query(default=""),
     user: dict = Depends(require_module("picking")),
 ):
     _validate_upload_filename(file.filename)
@@ -3241,42 +3276,95 @@ def batch_preview_excel(
     except (zipfile.BadZipFile, OSError, ValueError, KeyError, Exception):
         raise HTTPException(status_code=400, detail=_EXCEL_PARSE_ERROR_MSG)
 
+    # 规范化表头空白字符
+    df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
+    cols = list(df.columns)
+    code_col = _pick_excel_col(cols, ("物料编码*", "物料编码", "物料*", "物料"))
+    qty_col = _pick_excel_col(cols, ("领料数量*", "领料数量", "数量*", "数量"))
+    remark_col = _pick_excel_col(cols, ("备注", "行备注", "领料备注"))
+    if not code_col or not qty_col:
+        raise HTTPException(
+            status_code=400,
+            detail="Excel 缺少必填列「物料编码*」或「领料数量*」，请先下载最新 3 列《领料批量导入模板》后再上传",
+        )
+
+    # 校验单头必填项（要求先填表头再导入 Excel；若旧 16 列模板自带订单号也兼容）
+    hdr_order = default_order_no.strip()
+    hdr_plant = default_plant.strip()
+    hdr_loc = default_storage_loc.strip()
+    hdr_mv = default_movement_type.strip()
+    hdr_sp = default_special_stock.strip().upper()
+    hdr_cust = default_customer_code.strip()
+    hdr_so = default_sales_order.strip()
+    hdr_so_item = default_sales_order_item.strip()
+    hdr_wbs = default_wbs_element.strip()
+    hdr_req_date = default_req_date.strip()
+
+    order_col = _pick_excel_col(cols, ("订单号*", "订单号"))
+    plant_col = _pick_excel_col(cols, ("工厂*", "工厂"))
+    loc_col = _pick_excel_col(cols, ("存储地点*", "存储地点"))
+    mv_col = _pick_excel_col(cols, ("移动类型",))
+    sp_col = _pick_excel_col(cols, ("特殊库存",))
+    batch_col = _pick_excel_col(cols, ("批次",))
+    cust_col = _pick_excel_col(cols, ("客户",))
+    req_date_col = _pick_excel_col(cols, ("需求日期",))
+    so_col = _pick_excel_col(cols, ("销售订单号",))
+    so_item_col = _pick_excel_col(cols, ("销售订单行项目",))
+    wbs_col = _pick_excel_col(cols, ("WBS元素",))
+    cc_col = _pick_excel_col(cols, ("成本中心",))
+    desc_col = _pick_excel_col(cols, ("物料描述(选填)", "物料描述"))
+
+    # 极简 3 列模板下（无订单号列），必须先填好申请单表头
+    if not order_col and not hdr_order:
+        raise HTTPException(status_code=400, detail="请先在页面填好申请单表头（生产/内部订单号*），再导入 Excel")
+    if not sp_col:
+        if hdr_sp == "B" and not hdr_cust:
+            raise HTTPException(status_code=400, detail="表头特殊库存为 B，请先填写「客户代码*」再导入 Excel")
+        if hdr_sp == "E" and (not hdr_so or not hdr_so_item):
+            raise HTTPException(status_code=400, detail="表头特殊库存为 E，请先填写「销售订单号*」和「行项目*」再导入 Excel")
+        if hdr_sp == "Q" and not hdr_wbs:
+            raise HTTPException(status_code=400, detail="表头特殊库存为 Q，请先填写「WBS 元素*」再导入 Excel")
+
     cfg = load_config()
     rows_out = []
+    seen_mat_rows: dict[str, int] = {}
+    duplicate_errors: list[str] = []
     running_preview_used: dict[tuple[str, str, str], float] = {}
     with db_read() as conn:
         for idx, r in df.iterrows():
-            mv = clean_str(r.get("移动类型")) or default_movement_type.strip() or cfg.get("default_movement_type", "261")
-            sp = clean_str(r.get("特殊库存")).upper()
-            order_no = clean_str(r.get("订单号*") if "订单号*" in df.columns else r.get("订单号")) or default_order_no.strip()
-            # 优先识别「物料编码* / 物料编码」，兼容旧 SAP 模板「物料* / 物料」
-            raw_code = clean_str(
-                r.get("物料编码*") if "物料编码*" in df.columns else (
-                    r.get("物料编码") if "物料编码" in df.columns else (
-                        r.get("物料*") if "物料*" in df.columns else r.get("物料")
-                    )
-                )
-            )
-            plant = clean_str(r.get("工厂*") if "工厂*" in df.columns else r.get("工厂")) or default_plant.strip() or cfg.get("default_plant", "3300")
-            loc = clean_str(r.get("存储地点*") if "存储地点*" in df.columns else r.get("存储地点")) or default_storage_loc.strip() or "1001"
-            batch_no = clean_str(r.get("批次"))
-            raw_qty_val = r.get("领料数量*") if "领料数量*" in df.columns else r.get("领料数量")
-            qty = to_float(raw_qty_val)
-            qty_nonfinite = not math.isfinite(qty)
-            if qty_nonfinite:
-                qty = 0.0
-            cust = clean_str(r.get("客户"))
-            req_date = clean_str(r.get("需求日期"))
-            so = clean_str(r.get("销售订单号"))
-            so_item = clean_str(r.get("销售订单行项目"))
-            wbs = clean_str(r.get("WBS元素"))
-            cc = clean_str(r.get("成本中心"))
-            remark = clean_str(r.get("备注"))
+            excel_row_no = int(idx) + 2
+            raw_code_orig = str(r.get(code_col, "") or "")
+            raw_code = clean_str(raw_code_orig.replace("\u200b", "").replace("\xa0", ""))
+            raw_qty_val = r.get(qty_col, "")
+            raw_qty_str = clean_str(raw_qty_val)
+            remark = clean_str(r.get(remark_col, "")) if remark_col else ""
 
-            if not raw_code and not order_no and qty == 0 and not qty_nonfinite and not clean_str(raw_qty_val):
+            # 统一以页面申请单表头为准（极简 3 列模板直接继承表头；旧 16 列模板若行内留空同样继承表头）
+            mv = (clean_str(r.get(mv_col)) if mv_col else "") or hdr_mv or cfg.get("default_movement_type", "261")
+            sp = ((clean_str(r.get(sp_col)) if sp_col else "") or hdr_sp).upper()
+            order_no = hdr_order or (clean_str(r.get(order_col)) if order_col else "")
+            plant = hdr_plant or (clean_str(r.get(plant_col)) if plant_col else "") or cfg.get("default_plant", "3300")
+            loc = hdr_loc or (clean_str(r.get(loc_col)) if loc_col else "") or "1001"
+            batch_no = clean_str(r.get(batch_col)) if batch_col else ""
+            cust = hdr_cust or (clean_str(r.get(cust_col)) if cust_col else "")
+            req_date = hdr_req_date or (clean_str(r.get(req_date_col)) if req_date_col else "")
+            so = hdr_so or (clean_str(r.get(so_col)) if so_col else "")
+            so_item = hdr_so_item or (clean_str(r.get(so_item_col)) if so_item_col else "")
+            wbs = hdr_wbs or (clean_str(r.get(wbs_col)) if wbs_col else "")
+            cc = clean_str(r.get(cc_col)) if cc_col else ""
+
+            # 跳过纯空行
+            if not raw_code and not raw_qty_str and not remark:
                 continue
 
+            qty = to_float(raw_qty_val)
+            qty_nonfinite = (not raw_qty_str) or (not math.isfinite(qty))
+            if not math.isfinite(qty):
+                qty = 0.0
+
             field_errs = []
+            if not raw_code:
+                field_errs.append("物料编码* 不能为空")
             if qty_nonfinite:
                 field_errs.append("领料数量* 必须为有效有限数值")
             try:
@@ -3299,20 +3387,38 @@ def batch_preview_excel(
                 if msg not in field_errs:
                     field_errs.append(msg)
                 qty = 0.0
+
             info = compute_material_quota(conn, raw_code, loc, project_code) if raw_code else None
             mat = (info["material"] or {}) if info else {}
-            mapping_found = bool(info and info.get("material"))
+            sap_code_mapped = str((info or {}).get("sap_code") or "").strip() if mat else ""
+            mapping_found = bool(mat and sap_code_mapped)
             if raw_code and not mapping_found:
-                field_errs.append(f"物料编码 {raw_code} 未在 AI-Material Data 主数据表中找到 SAP 映射关系")
+                field_errs.append(f"物料编码 {raw_code} 未在 AI-Material Data 主数据表中找到有效 SAP 映射关系")
             elif mapping_found and qty > 0:
                 u_err = _validate_qty_by_unit(qty, mat.get("unit") or "")
                 if u_err:
                     field_errs.append(u_err)
+
+            # 逐行导入严格防重：按映射后的唯一 SAP 编码（或原始物料编码）查重，发现重复直接报错
+            is_duplicate = False
+            duplicate_of_row = None
+            if raw_code:
+                dup_key = (sap_code_mapped if mapping_found else raw_code).strip().upper()
+                if dup_key in seen_mat_rows:
+                    is_duplicate = True
+                    duplicate_of_row = seen_mat_rows[dup_key]
+                    disp_code = mat.get("design_code") or raw_code
+                    dup_msg = f"重复物料编码：{disp_code} 与第 {duplicate_of_row} 行重复（不允许重复，请合并数量或删重后重新上传）"
+                    field_errs.append(dup_msg)
+                    duplicate_errors.append(f"第{excel_row_no}行: {dup_msg}")
+                else:
+                    seen_mat_rows[dup_key] = excel_row_no
+
             quota_ok = True
             quota_msg = ""
             rem_cap_p = info["max_for_project"] if info else 0.0
-            if info:
-                rk = (info["sap_code"], loc, project_code.strip().upper())
+            if info and mapping_found:
+                rk = (sap_code_mapped, loc, project_code.strip().upper())
                 already_p = running_preview_used.get(rk, 0.0)
                 rem_cap_p = max(0.0, round(info["max_for_project"] - already_p, 4))
                 if mat.get("control_level", "A") == "A" and qty > rem_cap_p + 1e-6:
@@ -3322,16 +3428,19 @@ def batch_preview_excel(
                     running_preview_used[rk] = round(already_p + qty, 4)
 
             rows_out.append({
-                "row_no": int(idx) + 2,
+                "row_no": excel_row_no,
                 "project_code": project_code,
                 "movement_type": mv,
                 "special_stock": sp,
                 "order_no": order_no,
                 "design_code": mat.get("design_code") or raw_code,
-                "sap_code": info["sap_code"] if info else raw_code,
+                "sap_code": sap_code_mapped,
                 "code": mat.get("design_code") or raw_code,
+                "unit": mat.get("unit") or "",
                 "mapping_found": mapping_found,
-                "material_name": mat.get("material_name", "") or clean_str(r.get("物料描述") or r.get("物料描述(选填)")),
+                "is_duplicate": is_duplicate,
+                "duplicate_of_row": duplicate_of_row,
+                "material_name": mat.get("material_name", "") or (clean_str(r.get(desc_col)) if desc_col else ""),
                 "plant": plant,
                 "storage_loc": loc,
                 "batch_no": batch_no,
@@ -3351,9 +3460,14 @@ def batch_preview_excel(
                 "field_errors": field_errs,
                 "quota_ok": quota_ok,
                 "quota_msg": quota_msg,
-                "can_submit": len(field_errs) == 0 and quota_ok,
+                "can_submit": len(field_errs) == 0 and quota_ok and not is_duplicate,
             })
-    return {"items": rows_out}
+    return {
+        "items": rows_out,
+        "has_duplicates": len(duplicate_errors) > 0,
+        "duplicate_errors": duplicate_errors,
+        "total_rows": len(rows_out),
+    }
 
 
 @app.get("/api/permits/export-sap-template")
