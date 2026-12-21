@@ -83,7 +83,9 @@ if (PUBLIC_DIR / "brand").exists():
     app.mount("/brand", StaticFiles(directory=str(PUBLIC_DIR / "brand")), name="brand")
 
 _BG_STARTED = False
+_SERVER_BOOT_TS = time.time()
 _LAST_BACKUP_HOUR_KEY = ""
+_LAST_MAINT_HOUR_KEY = ""
 _LAST_SYNC_TS = 0.0
 _LAST_RPA_POLL_TS = 0.0
 _REMOTE_ROBOT_STATE = {
@@ -222,7 +224,7 @@ def get_role_permissions(role: str, cfg: dict | None = None) -> list[str]:
 
 
 def _background_loop():
-    global _LAST_BACKUP_HOUR_KEY, _LAST_SYNC_TS, _LAST_RPA_POLL_TS
+    global _LAST_BACKUP_HOUR_KEY, _LAST_MAINT_HOUR_KEY, _LAST_SYNC_TS, _LAST_RPA_POLL_TS
     while True:
         try:
             cfg = load_config()
@@ -266,26 +268,69 @@ def _background_loop():
             if now.hour in cfg.get("auto_backup_hours", [12, 18]) and _LAST_BACKUP_HOUR_KEY != hour_key:
                 perform_hot_backup("scheduled")
                 _LAST_BACKUP_HOUR_KEY = hour_key
-            # Auto-expire old LOCKED / DRAFT permits (同步回写留痕表 exec_status='EXPIRED')
-            with db_write() as conn:
-                exp_ts = now_str()
-                exp_rows = conn.execute(
-                    "SELECT permit_no, rpa_batch_id FROM issue_permit WHERE status IN ('LOCKED', 'DRAFT') AND expire_at != '' AND expire_at < ?",
+            # Auto-expire old LOCKED / DRAFT permits (先走只读判断，仅确有过期单时才拿写锁，避免每 30 秒空占写锁)
+            exp_ts = now_str()
+            with db_read() as conn:
+                has_exp = conn.execute(
+                    "SELECT 1 FROM issue_permit WHERE status IN ('LOCKED', 'DRAFT') AND expire_at != '' AND expire_at < ? LIMIT 1",
                     (exp_ts,),
-                ).fetchall()
-                if exp_rows:
-                    conn.execute(
-                        "UPDATE issue_permit SET status='EXPIRED', updated_at=? WHERE status IN ('LOCKED', 'DRAFT') AND expire_at != '' AND expire_at < ?",
-                        (exp_ts, exp_ts),
-                    )
-                    for er in exp_rows:
-                        pno_e = er["permit_no"]
-                        bid_e = (er["rpa_batch_id"] or "").strip() or pno_e
+                ).fetchone()
+            if has_exp:
+                with db_write() as conn:
+                    exp_rows = conn.execute(
+                        "SELECT permit_no, rpa_batch_id FROM issue_permit WHERE status IN ('LOCKED', 'DRAFT') AND expire_at != '' AND expire_at < ?",
+                        (exp_ts,),
+                    ).fetchall()
+                    if exp_rows:
                         conn.execute(
-                            "UPDATE issue_audit_trail SET exec_status='EXPIRED' WHERE permit_no IN (?, ?) AND exec_status IN ('LOCKED', 'DRAFT')",
-                            (pno_e, bid_e),
+                            "UPDATE issue_permit SET status='EXPIRED', updated_at=? WHERE status IN ('LOCKED', 'DRAFT') AND expire_at != '' AND expire_at < ?",
+                            (exp_ts, exp_ts),
                         )
-                    logger.info("自动过期释放超时草稿/锁单 %d 条", len(exp_rows))
+                        for er in exp_rows:
+                            pno_e = er["permit_no"]
+                            bid_e = (er["rpa_batch_id"] or "").strip() or pno_e
+                            conn.execute(
+                                "UPDATE issue_audit_trail SET exec_status='EXPIRED' WHERE permit_no IN (?, ?) AND exec_status IN ('LOCKED', 'DRAFT')",
+                                (pno_e, bid_e),
+                            )
+                        logger.info("自动过期释放超时草稿/锁单 %d 条", len(exp_rows))
+            # Hourly 24x7 stability maintenance: passive WAL checkpoint + query optimizer + stale memory cleanup
+            if _LAST_MAINT_HOUR_KEY != hour_key:
+                _LAST_MAINT_HOUR_KEY = hour_key
+                try:
+                    with db_read() as conn:
+                        conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+                        conn.execute("PRAGMA optimize;")
+                except Exception as _wal_err:
+                    logger.warning("[PMCS-BG] WAL 定期维护忽略异常: %s", _wal_err)
+                try:
+                    cutoff_job = time.time() - 86400.0
+                    with _PDF_FETCH_LOCK:
+                        stale_p = [
+                            k for k, v in _PDF_FETCH_JOBS.items()
+                            if str(v.get("status") or "").upper() in ("READY", "FAILED", "CANCELLED", "DONE")
+                            and float(v.get("updated_ts") or 0) < cutoff_job
+                        ]
+                        for k in stale_p:
+                            _PDF_FETCH_JOBS.pop(k, None)
+                    with _PAPER_PRINT_LOCK:
+                        stale_pp = [
+                            k for k, v in _PAPER_PRINT_JOBS.items()
+                            if str(v.get("status") or "").upper() in ("PRINTED", "FAILED", "CANCELLED", "DONE")
+                            and float(v.get("updated_ts") or 0) < cutoff_job
+                        ]
+                        for k in stale_pp:
+                            _PAPER_PRINT_JOBS.pop(k, None)
+                    cutoff_login = time.monotonic() - _LOGIN_FAIL_WINDOW_SEC
+                    with _LOGIN_FAIL_LOCK:
+                        for lk in list(_LOGIN_FAIL_HISTORY.keys()):
+                            kept = [t for t in _LOGIN_FAIL_HISTORY[lk] if t >= cutoff_login]
+                            if kept:
+                                _LOGIN_FAIL_HISTORY[lk] = kept
+                            else:
+                                _LOGIN_FAIL_HISTORY.pop(lk, None)
+                except Exception:
+                    pass
             # Automated SAP RPA (Windows only, when rpa_enabled=True)
             if os.name == "nt" and bool(cfg.get("rpa_enabled", False)):
                 kicked = _RPA_KICK.is_set()
@@ -664,7 +709,20 @@ def compute_material_quota(conn, sap_code: str, storage_loc: str, project_code: 
     }
 
 
-# ==================== Frontend Index ====================
+# ==================== Health & Frontend Index ====================
+@app.get("/api/health")
+def health_check():
+    """轻量级存活探针（供守护进程与运维监控定时探测，无鉴权、只读零写锁）"""
+    with db_read() as conn:
+        conn.execute("SELECT 1").fetchone()
+    return {
+        "ok": True,
+        "db": "ok",
+        "uptime_sec": int(max(0.0, time.time() - _SERVER_BOOT_TS)),
+        "server_time": now_str(),
+    }
+
+
 @app.get("/", response_class=HTMLResponse)
 def index_page():
     idx = PUBLIC_DIR / "index.html"

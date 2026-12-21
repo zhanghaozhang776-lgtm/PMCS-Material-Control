@@ -1,4 +1,6 @@
+import ctypes
 import importlib
+import os
 import socket
 import sys
 import threading
@@ -8,6 +10,29 @@ from pathlib import Path
 
 REQUIRED = ["fastapi", "uvicorn", "pandas", "openpyxl", "cryptography", "multipart"]
 
+
+def disable_windows_quick_edit() -> bool:
+    """禁用 Windows 控制台「快速编辑模式」，彻底根治误点黑框导致服务挂死失联的问题"""
+    if os.name != "nt":
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32
+        STD_INPUT_HANDLE = -10
+        ENABLE_QUICK_EDIT_MODE = 0x0040
+        ENABLE_INSERT_MODE = 0x0020
+        ENABLE_EXTENDED_FLAGS = 0x0080
+        h_stdin = kernel32.GetStdHandle(STD_INPUT_HANDLE)
+        if not h_stdin or h_stdin == -1:
+            return False
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(h_stdin, ctypes.byref(mode)):
+            return False
+        new_mode = (mode.value & ~(ENABLE_QUICK_EDIT_MODE | ENABLE_INSERT_MODE)) | ENABLE_EXTENDED_FLAGS
+        return bool(kernel32.SetConsoleMode(h_stdin, new_mode))
+    except Exception:
+        return False
+
+
 def check_deps():
     missing = []
     for mod in REQUIRED:
@@ -16,6 +41,7 @@ def check_deps():
         except Exception:
             missing.append("python-multipart" if mod == "multipart" else mod)
     return missing
+
 
 def get_lan_ips():
     ips = []
@@ -29,6 +55,7 @@ def get_lan_ips():
         pass
     return ips
 
+
 def open_browser_later():
     time.sleep(1.8)
     try:
@@ -36,11 +63,13 @@ def open_browser_later():
     except Exception:
         pass
 
+
 if __name__ == "__main__":
+    qe_off = disable_windows_quick_edit()
     base = Path(__file__).resolve().parent
-    print("=" * 62)
-    print("  PMCS 多项目物料预留管控平台 (Windows 本地局域网服务)")
-    print("=" * 62)
+    print("=" * 64)
+    print("  PMCS 多项目物料预留管控平台 (Windows 长期稳定运行版)")
+    print("=" * 64)
     missing = check_deps()
     if missing:
         print("[!] 缺少以下 Python 依赖包:", ", ".join(missing))
@@ -48,16 +77,26 @@ if __name__ == "__main__":
         print("    python -m pip install -r requirements.txt")
         sys.exit(1)
 
-    print("  本机访问地址:  http://127.0.0.1:8000")
+    print("  本机访问地址:   http://127.0.0.1:8000")
     for ip in get_lan_ips():
-        print(f"  局域网地址:    http://{ip}:8000")
-    print("  默认管理员:    admin / admin123")
-    print("  示例设计师:    designer1 / 123456")
-    print(f"  Excel监控目录: {base / 'data' / 'inbox'}")
-    print("=" * 62)
-    print("  服务正在启动，请保持此窗口开启（关闭窗口即停止服务）...")
+        print(f"  局域网地址:     http://{ip}:8000")
+    print(f"  健康探针地址:   http://127.0.0.1:8000/api/health")
+    print(f"  持久运行日志:   {base / 'data' / 'logs' / 'pmcs_server.log'}")
+    print(f"  防误点防挂死:   {'已自动禁用控制台快速编辑模式' if qe_off else '非交互控制台'}")
+    print("  访问日志策略:   已关闭高频控制台刷屏(业务/异常日志持久落盘)")
+    print("=" * 64)
+    print("  服务正在启动，请保持此窗口开启（建议运行 04 脚本转为开机后台守护）...")
     print()
 
     threading.Thread(target=open_browser_later, daemon=True).start()
     import uvicorn
-    uvicorn.run("server.main:app", host="0.0.0.0", port=8000)
+    uvicorn.run(
+        "server.main:app",
+        host="0.0.0.0",
+        port=8000,
+        access_log=False,
+        timeout_keep_alive=15,
+        backlog=2048,
+        limit_concurrency=300,
+        timeout_graceful_shutdown=10,
+    )
