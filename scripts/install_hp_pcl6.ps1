@@ -1,8 +1,10 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Continue'
 $BaseDir = Split-Path -Parent $PSScriptRoot
 $InfPath = Join-Path $BaseDir "drivers\HP_UPD_PCL6_x64\hpcu360u.inf"
 $DriverName = "HP Universal Printing PCL 6"
-$TargetPrinter = "HP LaserJet Pro M404-M405 [E2439B]"
+$OldBadPrinter = "HP LaserJet Pro M404-M405 [E2439B]"
+$CleanPrinter = "PMCS_HP_PCL6_USB"
+$RobotCfgPath = Join-Path $BaseDir "sap_robot\robot_config.json"
 
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = New-Object Security.Principal.WindowsPrincipal($id)
@@ -43,12 +45,13 @@ if (-not $existingDrv) {
 }
 $verifyDrv = Get-PrinterDriver | Where-Object { $_.Name -eq $DriverName } | Select-Object -First 1
 if (-not $verifyDrv) {
-    Write-Host "[ERROR] 未能注册驱动 '$DriverName'！" -ForegroundColor Red
+    Write-Host "[ERROR] 未能注册驱动 '$DriverName'，当前已安装 HP 驱动：" -ForegroundColor Red
+    Get-PrinterDriver | Where-Object { $_.Name -like "*HP*" } | Select-Object Name | Format-Table -AutoSize
     exit 1
 }
 Write-Host "      [OK] 驱动已就绪: $DriverName" -ForegroundColor Green
 
-Write-Host "[3/6] 探测真实 USB 端口并精确移除旧 V4 (MS_XPS_PROC) 队列..." -ForegroundColor Cyan
+Write-Host "[3/6] 探测真实 USB 端口并清理旧的冲突队列..." -ForegroundColor Cyan
 $usbPort = Get-PrinterPort | Where-Object { $_.Name -match "^USB\d+$" } | Sort-Object Name | Select-Object -First 1
 if (-not $usbPort) {
     Write-Host "[ERROR] 未检测到任何 USB 打印机端口（USB001/USB002）！请检查 HP 打印机电源与 USB 线连接。" -ForegroundColor Red
@@ -58,37 +61,57 @@ if (-not $usbPort) {
 $PortName = $usbPort.Name
 Write-Host "      已锁定本机真实 USB 端口: $PortName" -ForegroundColor Green
 
-# 注意：打印机名含方括号 [E2439B]，绝不可用 Get-Printer -Name（会被 PowerShell 当成通配符）！
-# 必须用 Where-Object { $_.Name -eq ... } 精确匹配并用 InputObject / printui.dll 删除！
-$oldPrn = Get-Printer | Where-Object { $_.Name -eq $TargetPrinter } | Select-Object -First 1
-if ($oldPrn) {
-    Write-Host "      找到旧队列: Name=$($oldPrn.Name) | 原驱动=$($oldPrn.DriverName) | 原处理器=$($oldPrn.PrintProcessor) | 原端口=$($oldPrn.PortName)" -ForegroundColor Yellow
-    try {
-        Remove-Printer -InputObject $oldPrn -ErrorAction Stop
-    } catch {
-        & rundll32.exe printui.dll,PrintUIEntry /dl /n "$TargetPrinter" /q
+# 清理旧坏队列（若仍存在）及同名测试队列
+foreach ($pname in @($OldBadPrinter, $CleanPrinter)) {
+    $pObj = Get-Printer | Where-Object { $_.Name -eq $pname } | Select-Object -First 1
+    if ($pObj) {
+        Write-Host "      正在移除旧队列: $pname (原驱动=$($pObj.DriverName), 原处理器=$($pObj.PrintProcessor))" -ForegroundColor Yellow
+        try { Remove-Printer -InputObject $pObj -ErrorAction Stop } catch {}
+        & rundll32.exe printui.dll,PrintUIEntry /dl /n "$pname" /q
     }
-    Start-Sleep -Seconds 2
-    # 二次确认是否彻底删除
-    $stillThere = Get-Printer | Where-Object { $_.Name -eq $TargetPrinter } | Select-Object -First 1
-    if ($stillThere) {
-        & rundll32.exe printui.dll,PrintUIEntry /dl /n "$TargetPrinter" /q
-        Start-Sleep -Seconds 2
-    }
-    Write-Host "      [OK] 旧 V4 队列已彻底移除" -ForegroundColor Green
+}
+# 重启一次 Spooler 彻底释放处于 PendingDeletion 的旧名称句柄
+Restart-Service -Name Spooler -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 2
+
+Write-Host "[4/6] 新建无方括号、原生 V3 的专用打印队列 '$CleanPrinter' -> $PortName..." -ForegroundColor Cyan
+$created = $false
+try {
+    Add-Printer -Name $CleanPrinter -DriverName $DriverName -PortName $PortName -ErrorAction Stop
+    $created = $true
+} catch {
+    Write-Host "      Add-Printer 提示: $($_.Exception.Message)" -ForegroundColor Yellow
+    Write-Host "      自动改用原生 printui.dll 建队..." -ForegroundColor Yellow
+    & rundll32.exe printui.dll,PrintUIEntry /if /b "$CleanPrinter" /f "$InfPath" /r "$PortName" /m "$DriverName" /q
+    Start-Sleep -Seconds 3
 }
 
-Write-Host "[4/6] 使用 V3 原生打印处理器新建干净队列 '$TargetPrinter' -> $PortName..." -ForegroundColor Cyan
-Add-Printer -Name $TargetPrinter -DriverName $DriverName -PortName $PortName
-Start-Sleep -Seconds 1
-$newPrn = Get-Printer | Where-Object { $_.Name -eq $TargetPrinter } | Select-Object -First 1
+$newPrn = Get-Printer | Where-Object { $_.Name -eq $CleanPrinter } | Select-Object -First 1
 if (-not $newPrn) {
-    Write-Host "[ERROR] 新建打印机队列失败！" -ForegroundColor Red
+    # 兜底：若本机已有现成的 V3 HP Universal Printing PCL 6 队列在 USB 端口上，直接选用它！
+    $newPrn = Get-Printer | Where-Object { $_.DriverName -eq $DriverName -and $_.PortName -match "^USB\d+$" -and $_.PrintProcessor -ne "MS_XPS_PROC" } | Select-Object -First 1
+}
+if (-not $newPrn) {
+    Write-Host "[ERROR] 仍未能创建/找到 V3 PCL6 队列，当前本机全部打印机如下：" -ForegroundColor Red
+    Get-Printer | Select-Object Name, DriverName, PortName, PrintProcessor, Datatype, PrinterStatus | Format-Table -AutoSize
     exit 1
 }
-Write-Host "      [OK] 重建成功: Name=$($newPrn.Name) | Driver=$($newPrn.DriverName) | Port=$($newPrn.PortName) | Processor=$($newPrn.PrintProcessor) | Datatype=$($newPrn.Datatype)" -ForegroundColor Green
+$FinalPrinterName = $newPrn.Name
+Write-Host "      [OK] 专用队列就绪: Name=$FinalPrinterName | Driver=$($newPrn.DriverName) | Port=$($newPrn.PortName) | Processor=$($newPrn.PrintProcessor) | Datatype=$($newPrn.Datatype)" -ForegroundColor Green
 
-Write-Host "[5/6] 锁定 Windows 默认打印机为 Microsoft Print to PDF（防止导出 PDF 与实体打印冲突）..." -ForegroundColor Cyan
+Write-Host "[5/6] 自动同步机器人配置 robot_config.json 并锁定默认打印机为 Microsoft Print to PDF..." -ForegroundColor Cyan
+if (Test-Path $RobotCfgPath) {
+    try {
+        $rcfg = Get-Content -LiteralPath $RobotCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $rcfg.paper_printer = $FinalPrinterName
+        $rcfg.pdf_printer = "Microsoft Print to PDF"
+        $jsonOut = $rcfg | ConvertTo-Json -Depth 10
+        [System.IO.File]::WriteAllText($RobotCfgPath, $jsonOut, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host "      [OK] 已自动更新 robot_config.json: paper_printer = $FinalPrinterName（无需手工改配置）" -ForegroundColor Green
+    } catch {
+        Write-Host "      [WARN] 更新 robot_config.json 失败: $_" -ForegroundColor Yellow
+    }
+}
 try {
     Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Windows" -Name "LegacyDefaultPrinterMode" -Type DWord -Value 1 -Force
     $wsh = New-Object -ComObject WScript.Network
@@ -102,13 +125,13 @@ Write-Host "[6/6] 打印机最终配置表 + 立即发 1 页自检测试页验�
 Get-Printer | Select-Object Name, DriverName, PortName, PrintProcessor, Datatype, PrinterStatus, JobCount | Format-Table -AutoSize
 
 try {
-    $cimPrn = Get-CimInstance -ClassName Win32_Printer | Where-Object { $_.Name -eq $TargetPrinter } | Select-Object -First 1
+    $cimPrn = Get-CimInstance -ClassName Win32_Printer | Where-Object { $_.Name -eq $FinalPrinterName } | Select-Object -First 1
     if ($cimPrn) {
         $ret = Invoke-CimMethod -InputObject $cimPrn -MethodName PrintTestPage
-        Write-Host "      已向 '$TargetPrinter' ($PortName) 发送 1 页 Windows 测试页 (ReturnValue=$($ret.ReturnValue))，请看打印机是否立即出纸！" -ForegroundColor Green
+        Write-Host "      已向 '$FinalPrinterName' ($($newPrn.PortName)) 发送 1 页 Windows 测试页 (ReturnValue=$($ret.ReturnValue))，请看打印机是否立即出纸！" -ForegroundColor Green
     }
 } catch {
     Write-Host "      [WARN] 发送测试页异常: $_" -ForegroundColor Yellow
 }
 Write-Host ""
-Write-Host "[OK] 全部完成！看到测试页正常出纸后，直接在 PMCS 点击「打印纸质单」测试即可。" -ForegroundColor Green
+Write-Host "[OK] 全部完成！看到测试页正常出纸后，直接在 PMCS 点击「打印纸质单」即可（配置已自动同步）。" -ForegroundColor Green
