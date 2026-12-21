@@ -99,7 +99,18 @@ if (-not $newPrn) {
 $FinalPrinterName = $newPrn.Name
 Write-Host "      [OK] 专用队列就绪: Name=$FinalPrinterName | Driver=$($newPrn.DriverName) | Port=$($newPrn.PortName) | Processor=$($newPrn.PrintProcessor) | Datatype=$($newPrn.Datatype)" -ForegroundColor Green
 
-Write-Host "[5/6] 自动同步机器人配置 robot_config.json 并锁定默认打印机为 Microsoft Print to PDF..." -ForegroundColor Cyan
+Write-Host "[5/6] 自动禁用 USB 双向通信(EnableBIDI=False)、同步机器人配置 robot_config.json 并锁定默认打印机为 Microsoft Print to PDF..." -ForegroundColor Cyan
+try {
+    $wp = Get-WmiObject -Class Win32_Printer | Where-Object { $_.Name -eq $FinalPrinterName } | Select-Object -First 1
+    if ($wp) {
+        $wp.EnableBIDI = $false
+        $wp.WorkOffline = $false
+        $wp.Put() | Out-Null
+        Write-Host "      [OK] 已关闭 USB 双向通信 (EnableBIDI=False) 防 HP UPD 握手卡死" -ForegroundColor Green
+    }
+} catch {
+    Write-Host "      [WARN] 关闭 EnableBIDI 提示: $_" -ForegroundColor Yellow
+}
 if (Test-Path $RobotCfgPath) {
     try {
         $rcfg = Get-Content -LiteralPath $RobotCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json

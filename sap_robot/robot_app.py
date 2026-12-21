@@ -2170,14 +2170,17 @@ def _dump_printer_diag_report(reason: str = "") -> str:
     ps = r'''
 $ErrorActionPreference = 'Continue'
 Write-Output ("=== PMCS PRINTER HARDWARE DIAGNOSTIC @ " + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + " ===")
-Write-Output "`n[1] HP / USBPRINT / WSDPRINT PnP Hardware Status (Status=OK means physically connected & powered ON; Unknown=UNPLUGGED/OFF):"
-Get-PnpDevice | Where-Object { $_.InstanceId -match 'USBPRINT|WSDPRINT|VID_03F0' -or $_.Class -eq 'Printer' } | Select-Object Status, Class, FriendlyName, InstanceId | Format-Table -AutoSize | Out-String -Width 240 | Write-Output
+Write-Output "`n[1] HP / USBPRINT / WSDPRINT PnP Hardware Status (Status=OK & Present=True means physically connected & powered ON):"
+Get-PnpDevice | Where-Object { $_.InstanceId -match 'USBPRINT|WSDPRINT|VID_03F0|PRINTENUM' -or $_.Class -eq 'Printer' -or $_.FriendlyName -match 'HP|LaserJet|M403|M404' } | Select-Object Status, Present, Class, FriendlyName, InstanceId | Format-Table -AutoSize | Out-String -Width 260 | Write-Output
 
-Write-Output "[2] Installed Printers:"
-Get-Printer | Select-Object Name, DriverName, PortName, PrintProcessor, Datatype, PrinterStatus, JobCount | Format-Table -AutoSize | Out-String -Width 240 | Write-Output
+Write-Output "[2] Win32_Printer Detail (EnableBIDI / WorkOffline / PrinterStatus / DetectedErrorState):"
+Get-CimInstance Win32_Printer | Select-Object Name, DriverName, PortName, PrintProcessor, EnableBIDI, WorkOffline, PrinterStatus, ExtendedPrinterStatus, DetectedErrorState, Default | Format-Table -AutoSize | Out-String -Width 260 | Write-Output
 
-Write-Output "[3] Printer Ports:"
-Get-PrinterPort | Select-Object Name, Description, PrinterHostAddress | Format-Table -AutoSize | Out-String -Width 240 | Write-Output
+Write-Output "[3] Installed Printers (Get-Printer):"
+Get-Printer | Select-Object Name, DriverName, PortName, PrintProcessor, Datatype, PrinterStatus, JobCount | Format-Table -AutoSize | Out-String -Width 260 | Write-Output
+
+Write-Output "[4] Printer Ports:"
+Get-PrinterPort | Select-Object Name, Description, PrinterHostAddress, PortNumber | Format-Table -AutoSize | Out-String -Width 260 | Write-Output
 
 Write-Output "[4] Default Printer & LegacyDefaultPrinterMode:"
 try {
@@ -2296,7 +2299,7 @@ def _print_pdf_to_physical_printer(pdf_path: Path, printer_name: str, copies: in
         gdi_err = ""
         tmp_dir = Path(tempfile.mkdtemp(prefix="pmcs_print_"))
         try:
-            pages = _render_pdf_pages_winrt(pdf_path, tmp_dir, dpi=300)
+            pages = _render_pdf_pages_winrt(pdf_path, tmp_dir, dpi=200)
             _print_png_pages_via_gdi(pages, resolved_printer, doc_title, copies=n_copies)
             _verify_spooler_job_dispatched(
                 resolved_printer, doc_title, baseline_ids, port_name=port_name, timeout_sec=30.0
