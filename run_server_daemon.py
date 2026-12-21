@@ -66,10 +66,12 @@ def main() -> None:
         "server.main:app",
         "--host", "0.0.0.0",
         "--port", "8000",
+        "--loop", "server.win_loop:make_selector_loop",
+        "--no-use-colors",
         "--no-access-log",
-        "--timeout-keep-alive", "15",
+        "--timeout-keep-alive", "10",
         "--backlog", "2048",
-        "--limit-concurrency", "300",
+        "--limit-concurrency", "250",
         "--timeout-graceful-shutdown", "10",
     ]
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)

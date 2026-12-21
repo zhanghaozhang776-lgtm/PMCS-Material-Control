@@ -83,6 +83,7 @@ if __name__ == "__main__":
     print(f"  健康探针地址:   http://127.0.0.1:8000/api/health")
     print(f"  持久运行日志:   {base / 'data' / 'logs' / 'pmcs_server.log'}")
     print(f"  防误点防挂死:   {'已自动禁用控制台快速编辑模式' if qe_off else '非交互控制台'}")
+    print("  事件循环引擎:   Windows SelectorEventLoop (已彻底规避 IOCP WinError 64)")
     print("  访问日志策略:   已关闭高频控制台刷屏(业务/异常日志持久落盘)")
     print("=" * 64)
     print("  服务正在启动，请保持此窗口开启（建议运行 04 脚本转为开机后台守护）...")
@@ -94,9 +95,11 @@ if __name__ == "__main__":
         "server.main:app",
         host="0.0.0.0",
         port=8000,
+        loop="server.win_loop:make_selector_loop",
+        use_colors=False,
         access_log=False,
-        timeout_keep_alive=15,
+        timeout_keep_alive=10,
         backlog=2048,
-        limit_concurrency=300,
+        limit_concurrency=250,
         timeout_graceful_shutdown=10,
     )
