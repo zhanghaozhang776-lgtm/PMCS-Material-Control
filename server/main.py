@@ -20,7 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .crypto_utils import (
     create_session_token,
@@ -2438,80 +2438,979 @@ def upsert_reservation(req: ReservationUpsertReq, admin: dict = Depends(require_
     return {"ok": True, "sap_code": sap_code, "remaining_qty": new_rem}
 
 
+class ReservationBatchDeleteReq(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+    project_code: str = ""
+    storage_loc: str = ""
+    mode: str = "delete"  # "delete" | "release"
+    reason: str = ""
+
+
+class ReservationBatchUpdateReq(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+    qty_mode: str = "keep"  # "keep" | "set" | "delta"
+    qty_value: Optional[float] = None
+    delete_on_zero: bool = True
+    priority: Optional[int] = None
+    remark_mode: str = "keep"  # "keep" | "replace" | "append"
+    remark: str = ""
+    reason: str = "管理员批量调控"
+
+
+@app.post("/api/reservations/batch-delete")
+def batch_delete_reservations(req: ReservationBatchDeleteReq, admin: dict = Depends(require_admin)):
+    mode = (req.mode or "delete").strip().lower()
+    if mode not in ("delete", "release"):
+        raise HTTPException(status_code=400, detail="操作模式仅支持 delete（删除）或 release（释放剩余）")
+
+    clean_ids = sorted({int(x) for x in (req.ids or []) if isinstance(x, int) or str(x).isdigit()})
+    proj = (req.project_code or "").strip().upper()
+    loc = (req.storage_loc or "").strip()
+    by_project = False
+
+    if clean_ids:
+        if len(clean_ids) > 10000:
+            raise HTTPException(status_code=400, detail="单次批量操作最多支持 10000 条记录")
+    else:
+        if not proj or proj == "ALL":
+            raise HTTPException(status_code=400, detail="请先勾选预留记录，或指定具体的目标项目号")
+        by_project = True
+
+    ts = now_str()
+    reason_txt = (req.reason or "").strip()
+    deleted_cnt = 0
+    released_cnt = 0
+    consumed_rows = 0
+
+    with db_write() as conn:
+        if by_project:
+            if loc and loc != "ALL":
+                rows = conn.execute(
+                    "SELECT * FROM project_reservation WHERE UPPER(project_code) = UPPER(?) AND storage_loc = ? ORDER BY id ASC",
+                    (proj, loc),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM project_reservation WHERE UPPER(project_code) = UPPER(?) ORDER BY id ASC",
+                    (proj,),
+                ).fetchall()
+        else:
+            ph = ",".join("?" for _ in clean_ids)
+            rows = conn.execute(
+                f"SELECT * FROM project_reservation WHERE id IN ({ph}) ORDER BY id ASC",
+                tuple(clean_ids),
+            ).fetchall()
+
+        if not rows:
+            return {
+                "ok": True,
+                "mode": mode,
+                "affected": 0,
+                "deleted": 0,
+                "released": 0,
+                "consumed_rows": 0,
+                "message": "未找到匹配的项目预留记录",
+            }
+
+        loc_lbl = loc if (loc and loc != "ALL") else "全部库位"
+        for r in rows:
+            before_q = float(r["remaining_qty"] or 0)
+            consumed = float(r["consumed_qty"] or 0)
+            tgt = float(r["target_qty"] or 0)
+            if consumed > 0:
+                consumed_rows += 1
+            if mode == "delete":
+                conn.execute("DELETE FROM project_reservation WHERE id = ?", (r["id"],))
+                act = "按项目清空" if by_project else ("删除预留" if len(rows) == 1 else "批量删除")
+                log_reason = (
+                    f"{reason_txt}（原目标={tgt:g}, 已消耗={consumed:g}）"
+                    if reason_txt
+                    else (
+                        f"按项目清空({proj}/{loc_lbl})，原目标={tgt:g}, 已消耗={consumed:g}"
+                        if by_project
+                        else f"管理员删除预留，原目标={tgt:g}, 已消耗={consumed:g}"
+                    )
+                )
+                deleted_cnt += 1
+            else:
+                conn.execute(
+                    "UPDATE project_reservation SET target_qty = consumed_qty, remaining_qty = 0, arrived_locked_qty = 0, updated_by = ?, updated_at = ? WHERE id = ?",
+                    (admin["real_name"], ts, r["id"]),
+                )
+                act = "按项目释放" if by_project else "批量释放"
+                log_reason = (
+                    f"{reason_txt}（原剩余={before_q:g}）"
+                    if reason_txt
+                    else (f"按项目释放剩余({proj}/{loc_lbl})" if by_project else "管理员批量释放剩余预留")
+                )
+                released_cnt += 1
+
+            conn.execute(
+                """
+                INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at)
+                VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
+                """,
+                (r["project_code"], r["sap_code"], r["storage_loc"], act, before_q, log_reason, admin["real_name"], ts),
+            )
+
+        scope_desc = f"项目={proj}/{loc_lbl}" if by_project else f"勾选 {len(rows)} 条"
+        audit_act = "RESERVATION_BATCH_DELETE" if mode == "delete" else "RESERVATION_BATCH_RELEASE"
+        _record_admin_audit(
+            conn,
+            admin,
+            audit_act,
+            f"{proj}:{loc_lbl}" if by_project else f"ids:{len(rows)}",
+            scope_desc,
+            f"{'删除' if mode == 'delete' else '释放剩余'} {len(rows)} 条（含已消耗记录 {consumed_rows} 条），原因={reason_txt or '管理员操作'}",
+        )
+
+    verb = "删除" if mode == "delete" else "释放剩余"
+    msg = f"已成功{verb} {len(rows)} 条项目预留"
+    if mode == "delete" and consumed_rows > 0:
+        msg += f"（其中 {consumed_rows} 条含历史消耗记录，均已写入变更日志留痕）"
+    return {
+        "ok": True,
+        "mode": mode,
+        "affected": len(rows),
+        "deleted": deleted_cnt,
+        "released": released_cnt,
+        "consumed_rows": consumed_rows,
+        "message": msg,
+    }
+
+
+@app.post("/api/reservations/batch-update")
+def batch_update_reservations(req: ReservationBatchUpdateReq, admin: dict = Depends(require_admin)):
+    clean_ids = sorted({int(x) for x in (req.ids or []) if isinstance(x, int) or str(x).isdigit()})
+    if not clean_ids:
+        raise HTTPException(status_code=400, detail="请至少勾选一条需要批量调整的预留记录")
+    if len(clean_ids) > 10000:
+        raise HTTPException(status_code=400, detail="单次批量调整最多支持 10000 条记录")
+
+    qty_mode = (req.qty_mode or "keep").strip().lower()
+    if qty_mode not in ("keep", "set", "delta"):
+        raise HTTPException(status_code=400, detail="数量调整模式仅支持 keep / set / delta")
+    if qty_mode != "keep":
+        if req.qty_value is None:
+            raise HTTPException(status_code=400, detail="请输入数量调整数值")
+        _ensure_finite_qty(float(req.qty_value))
+        if qty_mode == "set" and float(req.qty_value) < 0:
+            raise HTTPException(status_code=400, detail="目标预留总数不能为负数")
+
+    if req.priority is not None and not (1 <= int(req.priority) <= 99):
+        raise HTTPException(status_code=400, detail="分配优先级必须在 1 到 99 之间")
+
+    remark_mode = (req.remark_mode or "keep").strip().lower()
+    if remark_mode not in ("keep", "replace", "append"):
+        raise HTTPException(status_code=400, detail="备注调整模式仅支持 keep / replace / append")
+
+    if qty_mode == "keep" and req.priority is None and remark_mode == "keep":
+        raise HTTPException(status_code=400, detail="请至少选择一项需要批量修改的字段（数量、优先级或备注）")
+
+    ts = now_str()
+    reason_txt = (req.reason or "管理员批量调控").strip()
+    updated_cnt = 0
+    deleted_zero_cnt = 0
+    deleted_zero_items: list[dict] = []
+
+    with db_write() as conn:
+        ph = ",".join("?" for _ in clean_ids)
+        rows = conn.execute(
+            f"""
+            SELECT r.*, COALESCE(m.design_code, '') AS design_code
+            FROM project_reservation r
+            LEFT JOIN mdm_material_map m ON r.sap_code = m.sap_code
+            WHERE r.id IN ({ph})
+            ORDER BY r.id ASC
+            """,
+            tuple(clean_ids),
+        ).fetchall()
+        if not rows:
+            raise HTTPException(status_code=404, detail="未找到可调整的项目预留记录")
+
+        for r in rows:
+            old_target = float(r["target_qty"] or 0)
+            old_rem = float(r["remaining_qty"] or 0)
+            consumed = float(r["consumed_qty"] or 0)
+            old_arr = float(r["arrived_locked_qty"] or 0)
+            old_pri = int(r["priority"] or 1)
+            old_remark = str(r["remark"] or "")
+
+            if qty_mode == "set":
+                new_target = round(float(req.qty_value), 4)
+            elif qty_mode == "delta":
+                new_target = max(0.0, round(old_target + float(req.qty_value), 4))
+            else:
+                new_target = old_target
+
+            new_pri = int(req.priority) if req.priority is not None else old_pri
+            rem_in = (req.remark or "").strip()
+            if remark_mode == "replace":
+                new_remark = rem_in
+            elif remark_mode == "append":
+                new_remark = f"{old_remark}；{rem_in}".strip("；") if rem_in else old_remark
+            else:
+                new_remark = old_remark
+
+            if qty_mode != "keep" and new_target <= 0 and req.delete_on_zero:
+                conn.execute("DELETE FROM project_reservation WHERE id = ?", (r["id"],))
+                conn.execute(
+                    """
+                    INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at)
+                    VALUES (?, ?, ?, '批量调零删除', ?, 0, ?, ?, ?)
+                    """,
+                    (
+                        r["project_code"],
+                        r["sap_code"],
+                        r["storage_loc"],
+                        old_rem,
+                        f"{reason_txt}（调整后目标预留为 0 自动删除，原目标={old_target:g}, 已消耗={consumed:g}）",
+                        admin["real_name"],
+                        ts,
+                    ),
+                )
+                deleted_zero_cnt += 1
+                if len(deleted_zero_items) < 30:
+                    deleted_zero_items.append({
+                        "project_code": r["project_code"],
+                        "storage_loc": r["storage_loc"],
+                        "design_code": r["design_code"] or r["sap_code"],
+                        "sap_code": r["sap_code"],
+                    })
+                continue
+
+            new_rem = max(0.0, round(new_target - consumed, 4))
+            new_arr = min(old_arr, new_rem)
+            conn.execute(
+                """
+                UPDATE project_reservation
+                SET target_qty = ?, remaining_qty = ?, arrived_locked_qty = ?, priority = ?, remark = ?, updated_by = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_target, new_rem, new_arr, new_pri, new_remark, admin["real_name"], ts, r["id"]),
+            )
+            detail_parts = []
+            if qty_mode != "keep":
+                detail_parts.append(f"目标:{old_target:g}→{new_target:g}")
+            if req.priority is not None:
+                detail_parts.append(f"优先级:P{old_pri}→P{new_pri}")
+            if remark_mode != "keep":
+                detail_parts.append("更新备注")
+            log_reason = f"{reason_txt}（{'，'.join(detail_parts)}）" if detail_parts else reason_txt
+            conn.execute(
+                """
+                INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at)
+                VALUES (?, ?, ?, '批量调控', ?, ?, ?, ?, ?)
+                """,
+                (r["project_code"], r["sap_code"], r["storage_loc"], old_rem, new_rem, log_reason, admin["real_name"], ts),
+            )
+            updated_cnt += 1
+
+        _record_admin_audit(
+            conn,
+            admin,
+            "RESERVATION_BATCH_UPDATE",
+            f"ids:{len(rows)}",
+            f"勾选 {len(rows)} 条",
+            f"批量更新 {updated_cnt} 条，因数量为 0 直接删除 {deleted_zero_cnt} 条（qty_mode={qty_mode}, priority={req.priority}, remark_mode={remark_mode}）",
+        )
+
+    parts = []
+    if updated_cnt:
+        parts.append(f"已更新 {updated_cnt} 条")
+    if deleted_zero_cnt:
+        parts.append(f"因目标预留数量为 0 直接删除 {deleted_zero_cnt} 条")
+    msg = "批量调整完成：" + ("，".join(parts) if parts else "无记录变更")
+    return {
+        "ok": True,
+        "updated": updated_cnt,
+        "deleted_zero": deleted_zero_cnt,
+        "deleted_zero_items": deleted_zero_items,
+        "message": msg,
+    }
+
+
+def _analyze_reservation_import_excel(
+    conn,
+    content: bytes,
+    default_project: str,
+    storage_loc: str,
+    mode: str = "merge",
+    delete_on_zero: bool = True,
+) -> dict:
+    mode_norm = (mode or "merge").strip().lower()
+    if mode_norm not in ("merge", "replace_project"):
+        raise HTTPException(status_code=400, detail="导入模式仅支持 merge（增量更新）或 replace_project（整项目全量覆盖）")
+
+    def_proj = (default_project or "").strip().upper()
+    loc_arg = (storage_loc or "1001").strip()
+    by_file_loc = loc_arg.upper() == "BY_FILE"
+    if mode_norm == "replace_project":
+        if not def_proj or def_proj == "ALL":
+            raise HTTPException(status_code=400, detail="「整项目全量覆盖」模式必须指定一个具体的目标项目号")
+        if by_file_loc or not loc_arg or loc_arg.upper() == "ALL":
+            raise HTTPException(status_code=400, detail="「整项目全量覆盖」模式必须指定具体的目标库位（如 1001）")
+    elif not by_file_loc and (not loc_arg or loc_arg.upper() == "ALL"):
+        raise HTTPException(status_code=400, detail="请选择具体的目标库位，或选择「按表格库位列」")
+
+    try:
+        df = pd.read_excel(io.BytesIO(content), dtype=str)
+    except (zipfile.BadZipFile, OSError, ValueError, KeyError, Exception):
+        raise HTTPException(status_code=400, detail=_EXCEL_PARSE_ERROR_MSG)
+
+    df.columns = [str(c).strip() for c in df.columns]
+    cols = set(df.columns)
+    code_cols = ("物料编码*", "物料编码", "内控料号", "SAP编码", "SAP料号", "MDM编码")
+    qty_cols = ("预留数量*", "预留数量", "目标预留数", "需求数量", "数量")
+    proj_cols = ("项目", "项目号")
+    loc_cols = ("库位", "存储地点")
+    pri_cols = ("优先级", "分配优先级")
+    rem_cols = ("备注", "备注说明", "调控原因")
+
+    if not any(c in cols for c in code_cols):
+        raise HTTPException(status_code=400, detail="表格缺少物料编码列（请包含「物料编码*」或使用系统模板/导出的预留表）")
+    if not any(c in cols for c in qty_cols):
+        raise HTTPException(status_code=400, detail="表格缺少预留数量列（请包含「预留数量*」或使用系统模板/导出的预留表）")
+
+    has_remark_col = any(c in cols for c in rem_cols)
+    has_pri_col = any(c in cols for c in pri_cols)
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    to_add: list[dict] = []
+    to_update: list[dict] = []
+    to_delete_zero: list[dict] = []
+    skipped_zero_new: list[dict] = []
+    to_delete_replace: list[dict] = []
+
+    seen_keys: dict[tuple[str, str, str], int] = {}
+    valid_replace_saps: set[str] = set()
+    total_data_rows = 0
+
+    for idx, r in df.iterrows():
+        row_no = int(idx) + 2
+        raw_code = ""
+        for c in code_cols:
+            if c in cols:
+                v = clean_str(r.get(c))
+                if v:
+                    raw_code = v
+                    break
+
+        raw_qty_val = None
+        for qcol in qty_cols:
+            if qcol in cols:
+                v = r.get(qcol)
+                if v is not None and not pd.isna(v) and str(v).strip() != "":
+                    raw_qty_val = str(v).strip()
+                    break
+
+        if not raw_code and raw_qty_val is None:
+            continue
+        total_data_rows += 1
+        if not raw_code:
+            errors.append(f"第 {row_no} 行缺少物料编码")
+            continue
+
+        row_proj = ""
+        for pc in proj_cols:
+            if pc in cols:
+                v = clean_str(r.get(pc)).upper()
+                if v:
+                    row_proj = v
+                    break
+        proj = row_proj or def_proj
+        if not proj or proj == "ALL":
+            errors.append(f"第 {row_no} 行（{raw_code}）未填写项目号，且未选择默认项目")
+            continue
+        if mode_norm == "replace_project" and proj != def_proj:
+            errors.append(f"第 {row_no} 行（{raw_code}）所属项目为「{proj}」，与全量覆盖目标项目「{def_proj}」不一致，已拦截防误操作")
+            continue
+
+        row_loc_raw = ""
+        for lc in loc_cols:
+            if lc in cols:
+                v = clean_str(r.get(lc))
+                if v:
+                    row_loc_raw = v
+                    break
+        if by_file_loc:
+            if not row_loc_raw:
+                errors.append(f"第 {row_no} 行（{raw_code}）未填写「库位」列")
+                continue
+            row_loc = row_loc_raw
+        else:
+            if row_loc_raw and row_loc_raw != loc_arg:
+                errors.append(f"第 {row_no} 行（{raw_code}）表格库位为「{row_loc_raw}」，与所选目标库位「{loc_arg}」不一致，请核对库位选择")
+                continue
+            row_loc = loc_arg
+
+        try:
+            if raw_qty_val is None:
+                raise ValueError("空数量")
+            qty = round(float(raw_qty_val.replace(",", "")), 4)
+        except (ValueError, TypeError):
+            errors.append(f"第 {row_no} 行（{raw_code}）预留数量非法（{raw_qty_val}）")
+            continue
+        if not math.isfinite(qty) or qty < 0:
+            errors.append(f"第 {row_no} 行（{raw_code}）预留数量必须为非负有限数值（{raw_qty_val}）")
+            continue
+
+        pri_val: Optional[int] = None
+        if has_pri_col:
+            raw_pri = ""
+            for prc in pri_cols:
+                if prc in cols:
+                    v = clean_str(r.get(prc))
+                    if v:
+                        raw_pri = v
+                        break
+            if raw_pri:
+                try:
+                    pri_f = float(raw_pri.replace("P", "").replace("p", ""))
+                    if not math.isfinite(pri_f) or pri_f != int(pri_f) or not (1 <= int(pri_f) <= 99):
+                        raise ValueError("优先级超范围")
+                    pri_val = int(pri_f)
+                except (ValueError, TypeError):
+                    errors.append(f"第 {row_no} 行（{raw_code}）优先级必须为 1~99 的整数（当前：{raw_pri}）")
+                    continue
+
+        remark_val: Optional[str] = None
+        if has_remark_col:
+            rem_found = ""
+            for rc in rem_cols:
+                if rc in cols:
+                    v = r.get(rc)
+                    if v is not None and not pd.isna(v):
+                        rem_found = clean_str(v)
+                        break
+            remark_val = rem_found
+
+        m = resolve_material_from_ai_master(conn, raw_code)
+        sap_code = m["sap_code"] if m else raw_code
+        design_code = (m["design_code"] if m else "") or raw_code
+        material_name = (m["material_name"] if m else "") or ""
+        if not m:
+            warnings.append(f"第 {row_no} 行 {raw_code} 未在 AI-Material Data 主数据匹配到映射，将按原编码写入")
+
+        dedup_key = (proj, sap_code, row_loc)
+        if dedup_key in seen_keys:
+            errors.append(f"第 {row_no} 行（{raw_code} → {sap_code}）与第 {seen_keys[dedup_key]} 行重复（同项目/同库位/同物料），请合并后再导入")
+            continue
+        seen_keys[dedup_key] = row_no
+
+        existing = conn.execute(
+            "SELECT * FROM project_reservation WHERE UPPER(project_code)=UPPER(?) AND sap_code=? AND storage_loc=?",
+            (proj, sap_code, row_loc),
+        ).fetchone()
+
+        if qty == 0 and delete_on_zero:
+            if existing:
+                old_target = float(existing["target_qty"] or 0)
+                old_rem = float(existing["remaining_qty"] or 0)
+                consumed = float(existing["consumed_qty"] or 0)
+                to_delete_zero.append({
+                    "row_no": row_no,
+                    "id": int(existing["id"]),
+                    "project_code": existing["project_code"],
+                    "storage_loc": existing["storage_loc"],
+                    "design_code": design_code,
+                    "sap_code": sap_code,
+                    "material_name": material_name,
+                    "old_target": old_target,
+                    "new_target": 0.0,
+                    "old_remaining": old_rem,
+                    "consumed_qty": consumed,
+                    "action": "delete_zero",
+                    "note": f"预留数量为 0，将直接删除该预留" + (f"（含历史已消耗 {consumed:g}）" if consumed > 0 else ""),
+                })
+            else:
+                skipped_zero_new.append({
+                    "row_no": row_no,
+                    "project_code": proj,
+                    "storage_loc": row_loc,
+                    "design_code": design_code,
+                    "sap_code": sap_code,
+                    "material_name": material_name,
+                    "old_target": 0.0,
+                    "new_target": 0.0,
+                    "consumed_qty": 0.0,
+                    "action": "skip_zero_new",
+                    "note": "预留数量为 0 且当前无此预留，将跳过不新增",
+                })
+            continue
+
+        if mode_norm == "replace_project":
+            valid_replace_saps.add(sap_code)
+
+        if existing:
+            old_target = float(existing["target_qty"] or 0)
+            old_rem = float(existing["remaining_qty"] or 0)
+            consumed = float(existing["consumed_qty"] or 0)
+            old_pri = int(existing["priority"] or 1)
+            old_rem_txt = str(existing["remark"] or "")
+            eff_pri = pri_val if pri_val is not None else old_pri
+            eff_rem = remark_val if remark_val is not None else old_rem_txt
+            new_rem = max(0.0, round(qty - consumed, 4))
+            changed = (abs(qty - old_target) > 1e-6) or (eff_pri != old_pri) or (eff_rem != old_rem_txt)
+            to_update.append({
+                "row_no": row_no,
+                "id": int(existing["id"]),
+                "project_code": existing["project_code"],
+                "storage_loc": existing["storage_loc"],
+                "design_code": design_code,
+                "sap_code": sap_code,
+                "material_name": material_name,
+                "old_target": old_target,
+                "new_target": qty,
+                "old_remaining": old_rem,
+                "new_remaining": new_rem,
+                "consumed_qty": consumed,
+                "priority": eff_pri,
+                "remark": eff_rem,
+                "changed": changed,
+                "action": "update",
+                "note": f"目标 {old_target:g} → {qty:g}" + (f" · P{eff_pri}" if eff_pri != old_pri else "") + ("" if changed else "（无变化）"),
+            })
+        else:
+            eff_pri = pri_val if pri_val is not None else 1
+            eff_rem = remark_val or ""
+            to_add.append({
+                "row_no": row_no,
+                "project_code": proj,
+                "storage_loc": row_loc,
+                "design_code": design_code,
+                "sap_code": sap_code,
+                "material_name": material_name,
+                "old_target": 0.0,
+                "new_target": qty,
+                "old_remaining": 0.0,
+                "new_remaining": qty,
+                "consumed_qty": 0.0,
+                "priority": eff_pri,
+                "remark": eff_rem,
+                "action": "add",
+                "note": f"新增预留 {qty:g}（P{eff_pri}）",
+            })
+
+    if mode_norm == "replace_project":
+        del_zero_ids = {x["id"] for x in to_delete_zero}
+        existing_proj_rows = conn.execute(
+            """
+            SELECT r.*, COALESCE(m.design_code, '') AS design_code, COALESCE(m.material_name, '') AS material_name
+            FROM project_reservation r
+            LEFT JOIN mdm_material_map m ON r.sap_code = m.sap_code
+            WHERE UPPER(r.project_code) = UPPER(?) AND r.storage_loc = ?
+            ORDER BY r.id ASC
+            """,
+            (def_proj, loc_arg),
+        ).fetchall()
+        for ex in existing_proj_rows:
+            if ex["sap_code"] in valid_replace_saps or int(ex["id"]) in del_zero_ids:
+                continue
+            consumed = float(ex["consumed_qty"] or 0)
+            to_delete_replace.append({
+                "row_no": None,
+                "id": int(ex["id"]),
+                "project_code": ex["project_code"],
+                "storage_loc": ex["storage_loc"],
+                "design_code": ex["design_code"] or ex["sap_code"],
+                "sap_code": ex["sap_code"],
+                "material_name": ex["material_name"] or "",
+                "old_target": float(ex["target_qty"] or 0),
+                "new_target": 0.0,
+                "old_remaining": float(ex["remaining_qty"] or 0),
+                "consumed_qty": consumed,
+                "action": "delete_replace",
+                "note": "整项目覆盖：表格中未包含此物料，将被清理删除" + (f"（含历史已消耗 {consumed:g}）" if consumed > 0 else ""),
+            })
+
+    if total_data_rows == 0 and mode_norm == "merge":
+        errors.append("上传的 Excel 未包含有效数据行")
+
+    changed_update_cnt = sum(1 for x in to_update if x["changed"])
+    unchanged_update_cnt = len(to_update) - changed_update_cnt
+    consumed_delete_cnt = sum(1 for x in (to_delete_zero + to_delete_replace) if float(x.get("consumed_qty") or 0) > 0)
+
+    preview_rows = (to_delete_zero + to_delete_replace + to_add + [x for x in to_update if x["changed"]] + [x for x in to_update if not x["changed"]] + skipped_zero_new)[:300]
+
+    return {
+        "ok": len(errors) == 0,
+        "can_commit": len(errors) == 0,
+        "mode": mode_norm,
+        "delete_on_zero": bool(delete_on_zero),
+        "default_project": def_proj,
+        "storage_loc": loc_arg,
+        "total_rows": total_data_rows,
+        "summary": {
+            "to_add": len(to_add),
+            "to_update": len(to_update),
+            "to_update_changed": changed_update_cnt,
+            "to_update_unchanged": unchanged_update_cnt,
+            "to_delete_zero": len(to_delete_zero),
+            "to_delete_replace": len(to_delete_replace),
+            "skipped_zero_new": len(skipped_zero_new),
+            "consumed_delete_cnt": consumed_delete_cnt,
+            "error_cnt": len(errors),
+            "warning_cnt": len(warnings),
+        },
+        "errors": errors[:50],
+        "warnings": warnings[:50],
+        "preview_rows": preview_rows,
+        "_plan": {
+            "to_add": to_add,
+            "to_update": to_update,
+            "to_delete_zero": to_delete_zero,
+            "to_delete_replace": to_delete_replace,
+            "skipped_zero_new": skipped_zero_new,
+        },
+    }
+
+
+@app.post("/api/reservations/batch-import-preview")
+def preview_batch_import_reservations(
+    file: UploadFile = File(...),
+    default_project: str = Query(default="HB"),
+    storage_loc: str = Query(default="1001"),
+    mode: str = Query(default="merge"),
+    delete_on_zero: bool = Query(default=True),
+    admin: dict = Depends(require_admin),
+):
+    _validate_upload_filename(file.filename)
+    content = file.file.read()
+    with db_read() as conn:
+        analysis = _analyze_reservation_import_excel(
+            conn, content, default_project=default_project, storage_loc=storage_loc, mode=mode, delete_on_zero=delete_on_zero
+        )
+    analysis.pop("_plan", None)
+    analysis["file_name"] = file.filename or ""
+    return analysis
+
+
 @app.post("/api/reservations/batch-import")
 def batch_import_reservations(
     file: UploadFile = File(...),
     default_project: str = Query(default="HB"),
     storage_loc: str = Query(default="1001"),
+    mode: str = Query(default="merge"),
+    delete_on_zero: bool = Query(default=True),
     admin: dict = Depends(require_admin),
 ):
     safe_fname = _validate_upload_filename(file.filename)
     content = file.file.read()
-    try:
-        df = pd.read_excel(io.BytesIO(content), dtype=str)
-    except (zipfile.BadZipFile, OSError, ValueError, KeyError, Exception):
-        raise HTTPException(status_code=400, detail=_EXCEL_PARSE_ERROR_MSG)
     ts = now_str()
-    ok_cnt, warn_list = 0, []
+
     with db_write() as conn:
-        for idx, r in df.iterrows():
-            proj = clean_str(r.get("项目") or r.get("项目号") or default_project).upper()
-            raw_code = clean_str(r.get("物料编码*") or r.get("物料编码") or r.get("内控料号") or r.get("SAP编码") or r.get("SAP料号") or r.get("MDM编码"))
-            remark = clean_str(r.get("备注"))
-            if not raw_code:
-                continue
-            raw_qty_val = None
-            for qcol in ("预留数量*", "预留数量", "目标预留数", "需求数量", "数量"):
-                if qcol in df.columns:
-                    v = r.get(qcol)
-                    if v is not None and not pd.isna(v) and str(v).strip() != "":
-                        raw_qty_val = str(v).strip()
-                        break
-            try:
-                if raw_qty_val is None:
-                    raise ValueError("空数量")
-                qty = float(raw_qty_val.replace(",", ""))
-            except (ValueError, TypeError):
-                warn_list.append(f"第{idx+2}行 {raw_code} 预留数量非法({raw_qty_val})，已跳过")
-                continue
-            if not math.isfinite(qty) or qty < 0:
-                warn_list.append(f"第{idx+2}行 {raw_code} 预留数量必须为非负有限数值({raw_qty_val})，已跳过")
-                continue
-            m = resolve_material_from_ai_master(conn, raw_code)
-            sap_code = m["sap_code"] if m else raw_code
-            if not m:
-                warn_list.append(f"第{idx+2}行 {raw_code} 未在主数据匹配到映射，已按原编码写入")
-            existing = conn.execute("SELECT * FROM project_reservation WHERE UPPER(project_code)=UPPER(?) AND sap_code=? AND storage_loc=?", (proj, sap_code, storage_loc)).fetchone()
-            before_q = float(existing["remaining_qty"]) if existing else 0.0
-            consumed = float(existing["consumed_qty"]) if existing else 0.0
-            new_rem = max(0.0, round(qty - consumed, 4))
-            if existing:
-                conn.execute(
-                    "UPDATE project_reservation SET target_qty=?, remaining_qty=?, arrived_locked_qty=MIN(COALESCE(arrived_locked_qty, 0), ?), remark=?, updated_by=?, updated_at=? WHERE id=?",
-                    (qty, new_rem, new_rem, remark, admin["real_name"], ts, existing["id"]),
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO project_reservation (project_code, sap_code, storage_loc, target_qty, consumed_qty, remaining_qty, priority, remark, updated_by, updated_at) VALUES (?,?,?,?,0,?,1,?,?,?)",
-                    (proj, sap_code, storage_loc, qty, new_rem, remark, admin["real_name"], ts),
-                )
-            conn.execute(
-                "INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                (proj, sap_code, storage_loc, "批量导入", before_q, new_rem, f"导入文件:{file.filename}", admin["real_name"], ts),
+        analysis = _analyze_reservation_import_excel(
+            conn, content, default_project=default_project, storage_loc=storage_loc, mode=mode, delete_on_zero=delete_on_zero
+        )
+        if not analysis["can_commit"]:
+            err_preview = "；".join(analysis["errors"][:5])
+            raise HTTPException(
+                status_code=400,
+                detail=f"导入校验未通过（共 {len(analysis['errors'])} 处错误）：{err_preview}",
             )
-            ok_cnt += 1
-    return {"ok": True, "imported": ok_cnt, "warnings": warn_list[:20]}
+
+        plan = analysis["_plan"]
+        to_add = plan["to_add"]
+        to_update = plan["to_update"]
+        to_delete_zero = plan["to_delete_zero"]
+        to_delete_replace = plan["to_delete_replace"]
+        skipped_zero_new = plan["skipped_zero_new"]
+
+        for item in to_add:
+            conn.execute(
+                """
+                INSERT INTO project_reservation
+                (project_code, sap_code, storage_loc, target_qty, consumed_qty, remaining_qty, priority, remark, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item["project_code"],
+                    item["sap_code"],
+                    item["storage_loc"],
+                    item["new_target"],
+                    item["new_remaining"],
+                    item["priority"],
+                    item["remark"],
+                    admin["real_name"],
+                    ts,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at)
+                VALUES (?, ?, ?, '批量导入新增', 0, ?, ?, ?, ?)
+                """,
+                (item["project_code"], item["sap_code"], item["storage_loc"], item["new_remaining"], f"导入文件:{safe_fname}", admin["real_name"], ts),
+            )
+
+        for item in to_update:
+            conn.execute(
+                """
+                UPDATE project_reservation
+                SET target_qty = ?, remaining_qty = ?, arrived_locked_qty = MIN(COALESCE(arrived_locked_qty, 0), ?),
+                    priority = ?, remark = ?, updated_by = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    item["new_target"],
+                    item["new_remaining"],
+                    item["new_remaining"],
+                    item["priority"],
+                    item["remark"],
+                    admin["real_name"],
+                    ts,
+                    item["id"],
+                ),
+            )
+            if item["changed"]:
+                conn.execute(
+                    """
+                    INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at)
+                    VALUES (?, ?, ?, '批量导入更新', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item["project_code"],
+                        item["sap_code"],
+                        item["storage_loc"],
+                        item["old_remaining"],
+                        item["new_remaining"],
+                        f"导入文件:{safe_fname}（目标 {item['old_target']:g}→{item['new_target']:g}）",
+                        admin["real_name"],
+                        ts,
+                    ),
+                )
+
+        for item in to_delete_zero:
+            conn.execute("DELETE FROM project_reservation WHERE id = ?", (item["id"],))
+            conn.execute(
+                """
+                INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at)
+                VALUES (?, ?, ?, '批量导入调零删除', ?, 0, ?, ?, ?)
+                """,
+                (
+                    item["project_code"],
+                    item["sap_code"],
+                    item["storage_loc"],
+                    item["old_remaining"],
+                    f"导入文件:{safe_fname}（数量为 0 自动删除，原目标={item['old_target']:g}, 已消耗={item['consumed_qty']:g}）",
+                    admin["real_name"],
+                    ts,
+                ),
+            )
+
+        for item in to_delete_replace:
+            conn.execute("DELETE FROM project_reservation WHERE id = ?", (item["id"],))
+            conn.execute(
+                """
+                INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at)
+                VALUES (?, ?, ?, '批量导入覆盖删除', ?, 0, ?, ?, ?)
+                """,
+                (
+                    item["project_code"],
+                    item["sap_code"],
+                    item["storage_loc"],
+                    item["old_remaining"],
+                    f"导入文件:{safe_fname}（整项目全量覆盖清理，原目标={item['old_target']:g}, 已消耗={item['consumed_qty']:g}）",
+                    admin["real_name"],
+                    ts,
+                ),
+            )
+
+        _record_admin_audit(
+            conn,
+            admin,
+            "RESERVATION_BATCH_IMPORT",
+            f"{analysis['default_project']}:{analysis['storage_loc']}",
+            safe_fname,
+            f"模式={analysis['mode']}，新增 {len(to_add)}，更新 {len(to_update)}，数量为0删除 {len(to_delete_zero)}，覆盖删除 {len(to_delete_replace)}，跳过0新行 {len(skipped_zero_new)}",
+        )
+
+    parts = []
+    if to_add:
+        parts.append(f"新增 {len(to_add)} 条")
+    if to_update:
+        chg = sum(1 for x in to_update if x["changed"])
+        parts.append(f"更新 {chg} 条" + (f"（另有 {len(to_update) - chg} 条无变化）" if len(to_update) > chg else ""))
+    if to_delete_zero:
+        parts.append(f"因数量为 0 直接删除 {len(to_delete_zero)} 条")
+    if to_delete_replace:
+        parts.append(f"整项目覆盖清理 {len(to_delete_replace)} 条")
+    if skipped_zero_new:
+        parts.append(f"跳过 {len(skipped_zero_new)} 条数量为 0 的未建记录")
+    msg = "项目预留导入完成：" + ("，".join(parts) if parts else "无数据变更")
+
+    return {
+        "ok": True,
+        "mode": analysis["mode"],
+        "imported": len(to_add) + len(to_update),
+        "added": len(to_add),
+        "updated": len(to_update),
+        "deleted_zero": len(to_delete_zero),
+        "deleted_replace": len(to_delete_replace),
+        "skipped_zero_new": len(skipped_zero_new),
+        "deleted_zero_codes": [x["design_code"] or x["sap_code"] for x in to_delete_zero[:30]],
+        "warnings": analysis["warnings"][:20],
+        "message": msg,
+    }
+
+
+@app.get("/api/reservations/export")
+def export_reservations_excel(
+    project_code: str = "",
+    storage_loc: str = "1001",
+    q: str = "",
+    only_shortage: bool = False,
+    user: dict = Depends(require_module("reservations")),
+):
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    data = list_reservations(project_code=project_code, storage_loc=storage_loc, q=q, only_shortage=only_shortage, user=user)
+    items = data.get("items") or []
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "项目预留明细"
+    headers = [
+        "项目",
+        "库位",
+        "物料编码*",
+        "SAP编码(参考)",
+        "物料名称(参考)",
+        "已消耗(参考)",
+        "原预留数量(参考)",
+        "预留数量*",
+        "优先级",
+        "备注",
+    ]
+    ws.append(headers)
+    fill_key = PatternFill("solid", fgColor="1D4ED8")
+    fill_ref = PatternFill("solid", fgColor="475569")
+    fill_edit = PatternFill("solid", fgColor="0F766E")
+    font_hdr = Font(name="微软雅黑", size=10, bold=True, color="FFFFFF")
+    font_body = Font(name="微软雅黑", size=10)
+    align_c = Alignment(horizontal="center", vertical="center")
+    align_l = Alignment(horizontal="left", vertical="center")
+
+    ref_cols = {4, 5, 6, 7}
+    edit_cols = {8, 9, 10}
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.font = font_hdr
+        cell.alignment = align_c
+        cell.fill = fill_ref if col_idx in ref_cols else (fill_edit if col_idx in edit_cols else fill_key)
+    ws.row_dimensions[1].height = 24
+    ws.freeze_panes = "A2"
+
+    for row_idx, r in enumerate(items, start=2):
+        code_val = str(r.get("design_code") or r.get("sap_code") or "")
+        sap_val = str(r.get("sap_code") or "")
+        ws.append([
+            str(r.get("project_code") or ""),
+            str(r.get("storage_loc") or ""),
+            code_val,
+            sap_val,
+            str(r.get("material_name") or ""),
+            float(r.get("consumed_qty") or 0),
+            float(r.get("target_qty") or 0),
+            float(r.get("target_qty") or 0),
+            int(r.get("priority") or 1),
+            str(r.get("remark") or ""),
+        ])
+        for c_i in range(1, len(headers) + 1):
+            c = ws.cell(row=row_idx, column=c_i)
+            c.font = font_body
+            c.alignment = align_l if c_i in (3, 4, 5, 10) else align_c
+
+    max_txt_row = max(len(items) + 200, 500)
+    for r_i in range(2, max_txt_row + 1):
+        for c_i in (1, 2, 3, 4):
+            ws.cell(row=r_i, column=c_i).number_format = "@"
+
+    widths = [12, 10, 24, 18, 30, 14, 16, 14, 10, 28]
+    for i, w in enumerate(widths, start=1):
+        ws.column_dimensions[chr(64 + i)].width = w
+
+    ws2 = wb.create_sheet("填写与导入说明")
+    notes = [
+        ["PMCS 项目预留导出与回导操作说明"],
+        ["1. 直接修改「预留数量*」「优先级」「备注」列，保存后即可在「项目预留调控 → 批量导入」中直接重新上传。"],
+        ["2. 将任意行的「预留数量*」改为 0 并重新导入时，系统将直接删除该条预留记录，并在导入前预览与完成后均给出明确提示。"],
+        ["3. 新增预留可在表格末尾直接追加新行，填写「项目」「库位」「物料编码*」「预留数量*」（带(参考)的列无需填写）。"],
+        ["4. 如需整项目全量重置，可在批量导入弹窗选择「整项目全量覆盖」模式：表格中未列出的该项目旧预留将被自动清理。"],
+        ["5. 物料编码列已预设为文本格式(@)，防止前导零丢失；系统将自动按 AI-Material Data 主数据映射至 SAP 编码。"],
+    ]
+    for r_idx, line in enumerate(notes, start=1):
+        ws2.append(line)
+        ws2.cell(row=r_idx, column=1).font = Font(name="微软雅黑", size=11 if r_idx == 1 else 10, bold=(r_idx == 1))
+    ws2.column_dimensions["A"].width = 96
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    proj_tag = (project_code or "ALL").strip() or "ALL"
+    loc_tag = (storage_loc or "ALL").strip() or "ALL"
+    day_tag = datetime.now().strftime("%Y%m%d")
+    ascii_name = f"pmcs_reservations_{proj_tag}_{loc_tag}_{day_tag}.xlsx"
+    utf8_name = quote(f"PMCS_项目预留导出_{proj_tag}_{loc_tag}_{day_tag}.xlsx")
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename={ascii_name}; filename*=UTF-8''{utf8_name}"},
+    )
 
 
 @app.get("/api/reservations/template")
 def download_reservation_template(user: dict = Depends(get_current_user)):
-    df = pd.DataFrame([
-        {"项目": "HB", "物料编码*": "0767-60200-007-P01", "预留数量*": 10, "备注": "HB机台一期备料锁定（以物料编码唯一为准，系统自动映射SAP编码）"},
-        {"项目": "FB", "物料编码*": "0766-60200-001-P01", "预留数量*": 5, "备注": "FB核心气动件锁定"},
-    ])
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "项目预留导入模版"
+    headers = ["项目", "物料编码*", "预留数量*", "优先级", "备注"]
+    ws.append(headers)
+    fill_hdr = PatternFill("solid", fgColor="1D4ED8")
+    font_hdr = Font(name="微软雅黑", size=10, bold=True, color="FFFFFF")
+    font_body = Font(name="微软雅黑", size=10)
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.font = font_hdr
+        cell.fill = fill_hdr
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 24
+    ws.freeze_panes = "A2"
+
+    samples = [
+        ["HB", "0767-60200-007-P01", 10, 1, "HB机台一期备料锁定（以物料编码唯一为准，系统自动映射SAP编码）"],
+        ["FB", "0766-60200-001-P01", 5, 1, "FB核心气动件锁定（如将预留数量改为0导入则直接删除该预留）"],
+    ]
+    for r_idx, row in enumerate(samples, start=2):
+        ws.append(row)
+        for c_i in range(1, len(headers) + 1):
+            ws.cell(row=r_idx, column=c_i).font = font_body
+
+    for r_i in range(2, 502):
+        ws.cell(row=r_i, column=1).number_format = "@"
+        ws.cell(row=r_i, column=2).number_format = "@"
+
+    for col_letter, w in [("A", 14), ("B", 24), ("C", 14), ("D", 10), ("E", 48)]:
+        ws.column_dimensions[col_letter].width = w
+
+    ws2 = wb.create_sheet("填写说明")
+    for idx_n, text in enumerate([
+        "1. 必填列：物料编码*、预留数量*；「项目」留空时使用导入弹窗所选默认项目；「优先级」留空默认 P1（数字越小越优先）。",
+        "2. 预留数量填 0 且勾选「数量为 0 直接删除」时，系统将直接删除该物料的已有预留，并在导入前预览中明确标红提示。",
+        "3. 同一项目+库位下若出现重复物料编码（含设计编码与SAP编码重复指向同一料号），系统将在预览阶段自动拦截提示。",
+        "4. 如需批量修改现有预留，建议直接点击页面「导出当前预留」按钮，在导出的 Excel 中修改后原样导回。",
+    ], start=1):
+        ws2.cell(row=idx_n, column=1, value=text).font = Font(name="微软雅黑", size=10)
+    ws2.column_dimensions["A"].width = 96
+
     buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as w:
-        df.to_excel(w, index=False, sheet_name="项目预留导入模版")
+    wb.save(buf)
     buf.seek(0)
     return StreamingResponse(
         buf,

@@ -2264,6 +2264,15 @@
       return;
     }
 
+    const logTone = (act) => {
+      const s = String(act || "");
+      if (s.includes("删除") || s.includes("清空")) return "rose";
+      if (s.includes("释放")) return "amber";
+      if (s.includes("新增")) return "lime";
+      if (s.includes("调控") || s.includes("更新") || s.includes("调增")) return "blue";
+      return "neutral";
+    };
+
     const renderTab = (tabId) => {
       const body = $("#rl-body");
       if (!body) return;
@@ -2279,7 +2288,7 @@
                     <td class="muted tabular-nums" style="font-size:11.5px;">${esc((l.created_at || "").slice(0, 16))}</td>
                     <td>${Chip(l.project_code, "blue", "caption")} <span class="muted">${esc(l.storage_loc)}</span></td>
                     <td class="code-sap">${esc(l.sap_code)}</td>
-                    <td>${Chip(l.action_type || "-", String(l.action_type || "").includes("释放") ? "amber" : "neutral", "caption")}</td>
+                    <td>${Chip(l.action_type || "-", logTone(l.action_type), "caption")}</td>
                     <td class="num tabular-nums">${fmt(l.before_qty)} → <b>${fmt(l.after_qty)}</b></td>
                     <td class="col-wrap">${esc(l.reason || "-")} <span class="muted">(${esc(l.operator_name || "-")})</span></td>
                   </tr>`
@@ -2426,54 +2435,546 @@
       }, "保存中…");
   }
 
-  function openResvImportModal(onDone) {
+  function openResvImportModal(onDone, initProject = "") {
     const projects = getProjectChoices();
+    const defProj = initProject && initProject !== "ALL" && projects.includes(initProject) ? initProject : projects[0] || "HB";
     const curLoc = getConcreteLoc(state.storageLoc);
+    let selectedFile = null;
+    let lastPreview = null;
+
     const m = openModal({
-      title: "批量导入项目预留",
-      subtitle: "上传 Excel 批量设置项目预留配额",
-      size: "sm",
+      title: "批量导入项目预留（带预览校验）",
+      subtitle: "支持模板导入或「导出当前预留 → Excel 修改 → 重新导入」闭环；预留数量填 0 将直接删除该预留",
+      size: "lg",
       body: `
-        <div class="form-grid">
+        <div class="form-grid" style="margin-bottom:10px;">
           <label class="field">
-            <span>默认项目号</span>
+            <span>导入模式 <b>*</b></span>
+            <select id="ri-mode">
+              <option value="merge" selected>增量更新（仅新增/修改表格中涉及的物料）</option>
+              <option value="replace_project">整项目全量覆盖（表格未列出的该项目旧预留将自动删除）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span id="ri-proj-lbl">默认项目号</span>
             <select id="ri-proj">
-              ${projects.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("")}
+              ${projects.map((p) => `<option value="${esc(p)}" ${p === defProj ? "selected" : ""}>${esc(p)}</option>`).join("")}
             </select>
           </label>
           <label class="field">
-            <span>目标库位</span>
+            <span>目标库位 <b>*</b></span>
             <select id="ri-loc">
-              ${CONCRETE_LOCS.map((l) => `<option value="${l}" ${l === curLoc ? "selected" : ""}>${esc(l)}</option>`).join("")}
+              ${CONCRETE_LOCS.map((l) => `<option value="${l}" ${l === curLoc ? "selected" : ""}>${esc(LOC_NAMES[l] || l)}</option>`).join("")}
+              <option value="BY_FILE">按表格「库位」列（适合导出全部库位后回导）</option>
             </select>
           </label>
+          <div class="field" style="justify-content:flex-end;">
+            <label class="check" style="margin-top:20px;">
+              <input type="checkbox" id="ri-del-zero" checked>
+              <span><b>预留数量为 0 时直接删除该条预留</b>（默认开启，预览与完成后均提示）</span>
+            </label>
+          </div>
         </div>
-        <div class="bui-dropzone" id="ri-dz">
+
+        <div id="ri-mode-warn" class="alert-banner hidden" style="margin-bottom:10px;">
+          <h4>注意：已选择「整项目全量覆盖」模式</h4>
+          <p>系统将严格以本次上传的 Excel 为准，目标项目 + 目标库位下未出现在表格中的旧预留记录将被自动删除（全量留痕）。</p>
+        </div>
+
+        <div class="bui-dropzone" id="ri-dz" style="padding:18px 16px;">
           <input type="file" accept=".xlsx,.xls" class="hidden">
           ${ICONS.upload}
-          <h4>点击或拖拽上传预留导入 Excel</h4>
-          <p>请先使用右上角「下载模板」获取标准表头</p>
-        </div>`,
-      footer: `<button type="button" class="btn" id="ri-close">关闭</button>`,
+          <h4 id="ri-dz-title">点击或拖拽上传 Excel 预留表进行预览校验</h4>
+          <p id="ri-dz-sub">上传后先预览变更明细（新增 / 更新 / 数量=0删除 / 错误拦截），确认无误后再写入系统</p>
+        </div>
+
+        <div id="ri-preview-box" class="hidden" style="margin-top:12px;"></div>`,
+      footer: `
+        <a class="btn btn-sm" href="javascript:void(0)" data-auth-href="/api/reservations/template" data-auth-mode="download" data-auth-name="项目预留导入模板.xlsx" style="margin-right:auto;">${ICONS.download}<span>下载导入模板</span></a>
+        <button type="button" class="btn" id="ri-close">取消</button>
+        <button type="button" class="btn btn-primary" id="ri-commit" disabled>确认执行导入</button>`,
     });
     if (!m) return;
-    $("#ri-close").onclick = closeModal;
-    bindFileDropzone($("#ri-dz"), async (file) => {
+    enhanceCheckboxes(m.el);
+
+    const modeEl = $("#ri-mode");
+    const projEl = $("#ri-proj");
+    const locEl = $("#ri-loc");
+    const delZeroEl = $("#ri-del-zero");
+    const projLbl = $("#ri-proj-lbl");
+    const modeWarn = $("#ri-mode-warn");
+    const previewBox = $("#ri-preview-box");
+    const commitBtn = $("#ri-commit");
+
+    const syncModeUi = () => {
+      const isRep = modeEl.value === "replace_project";
+      if (projLbl) projLbl.innerHTML = isRep ? "全量覆盖目标项目 <b>*</b>" : "默认项目号（表格未填时生效）";
+      if (modeWarn) modeWarn.classList.toggle("hidden", !isRep);
+      const byFileOpt = locEl.querySelector('option[value="BY_FILE"]');
+      if (byFileOpt) {
+        byFileOpt.disabled = isRep;
+        if (isRep && locEl.value === "BY_FILE") locEl.value = curLoc;
+      }
+    };
+    syncModeUi();
+
+    const buildQuery = () =>
+      new URLSearchParams({
+        default_project: projEl.value,
+        storage_loc: locEl.value,
+        mode: modeEl.value,
+        delete_on_zero: String(!!delZeroEl.checked),
+      }).toString();
+
+    const actChip = (act) => {
+      if (act === "delete_zero") return Chip("数量=0删除", "rose", "bold");
+      if (act === "delete_replace") return Chip("覆盖清理", "rose", "bold");
+      if (act === "add") return Chip("新增", "lime", "caption");
+      if (act === "update") return Chip("更新", "blue", "caption");
+      if (act === "skip_zero_new") return Chip("跳过(0)", "neutral", "caption");
+      return Chip(act || "-", "neutral", "caption");
+    };
+
+    const renderPreview = (res) => {
+      lastPreview = res;
+      const s = res.summary || {};
+      const delTotal = Number(s.to_delete_zero || 0) + Number(s.to_delete_replace || 0);
+      previewBox.classList.remove("hidden");
+
+      let html = `
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px;padding:10px 12px;border-radius:10px;background:var(--color-surface-secondary);border:1px solid var(--color-separator-border);">
+          <span style="font-weight:600;font-size:13px;">预检结果（共解析 ${res.total_rows || 0} 行）：</span>
+          ${Chip(`新增 ${s.to_add || 0}`, "lime", "subtle")}
+          ${Chip(`更新 ${s.to_update_changed || 0}${s.to_update_unchanged ? `（无变化 ${s.to_update_unchanged}）` : ""}`, "blue", "subtle")}
+          ${Number(s.to_delete_zero || 0) > 0 ? Chip(`数量=0直接删除 ${s.to_delete_zero}`, "rose", "bold") : ""}
+          ${Number(s.to_delete_replace || 0) > 0 ? Chip(`覆盖清理 ${s.to_delete_replace}`, "rose", "bold") : ""}
+          ${Number(s.skipped_zero_new || 0) > 0 ? Chip(`跳过0新行 ${s.skipped_zero_new}`, "neutral", "subtle") : ""}
+          ${Number(s.error_cnt || 0) > 0 ? Chip(`校验错误 ${s.error_cnt}`, "rose", "bold") : ""}
+          ${Number(s.warning_cnt || 0) > 0 ? Chip(`主数据提醒 ${s.warning_cnt}`, "amber", "subtle") : ""}
+        </div>`;
+
+      if ((res.errors || []).length) {
+        html += `
+          <div class="alert-banner" style="margin-bottom:10px;border-color:var(--color-text-error-primary);">
+            <h4 style="color:var(--color-text-error-primary);">发现 ${res.errors.length} 处校验错误，请修正表格后重新上传</h4>
+            <ul style="margin:6px 0 0;padding-left:18px;font-size:12.5px;max-height:120px;overflow:auto;">
+              ${res.errors.map((e) => `<li>${esc(e)}</li>`).join("")}
+            </ul>
+          </div>`;
+      }
+
+      if (Number(s.to_delete_zero || 0) > 0) {
+        html += `
+          <div class="alert-banner" style="margin-bottom:10px;background:rgba(225,29,72,0.06);border-color:rgba(225,29,72,0.35);">
+            <h4 style="color:var(--color-text-error-primary);">删除提示：检测到 ${s.to_delete_zero} 条预留数量为 0 的记录</h4>
+            <p>点击「确认执行导入」后，系统将直接删除这 <b>${s.to_delete_zero}</b> 条已有预留${Number(s.consumed_delete_cnt || 0) > 0 ? `（含 <b>${s.consumed_delete_cnt}</b> 条已有历史消耗记录，均保留完整变更日志）` : ""}，请核对下方标红行。</p>
+          </div>`;
+      }
+
+      if (Number(s.to_delete_replace || 0) > 0) {
+        html += `
+          <div class="alert-banner" style="margin-bottom:10px;background:rgba(225,29,72,0.06);border-color:rgba(225,29,72,0.35);">
+            <h4 style="color:var(--color-text-error-primary);">全量覆盖提示：将清理 ${s.to_delete_replace} 条表格未包含的旧预留</h4>
+            <p>项目 <b>${esc(res.default_project)}</b> / 库位 <b>${esc(res.storage_loc)}</b> 下共有 ${s.to_delete_replace} 条旧记录未出现在本次表格中，确认后将被删除。</p>
+          </div>`;
+      }
+
+      if ((res.warnings || []).length) {
+        html += `
+          <div style="margin-bottom:10px;padding:8px 12px;border-radius:8px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.3);font-size:12px;">
+            <b>主数据映射提醒（${res.warnings.length} 条）：</b>
+            <div style="max-height:80px;overflow:auto;margin-top:4px;color:var(--color-text-secondary);">
+              ${res.warnings.map((w) => `<div>• ${esc(w)}</div>`).join("")}
+            </div>
+          </div>`;
+      }
+
+      const rows = res.preview_rows || [];
+      if (rows.length) {
+        html += `
+          <div class="tbl-shell" style="max-height:260px;overflow:auto;">
+            <table class="tbl bui-table" style="font-size:12px;">
+              <thead>
+                <tr>
+                  <th style="width:52px;">行号</th>
+                  <th style="width:94px;">变更动作</th>
+                  <th style="width:96px;">项目 / 库位</th>
+                  <th>物料编码</th>
+                  <th>原预留 → 新预留</th>
+                  <th>变更说明</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${rows
+                  .map((r) => {
+                    const isDel = r.action === "delete_zero" || r.action === "delete_replace";
+                    return `<tr style="${isDel ? "background:rgba(225,29,72,0.05);" : ""}">
+                      <td class="muted tabular-nums">${r.row_no ? `L${r.row_no}` : "库内"}</td>
+                      <td>${actChip(r.action)}</td>
+                      <td>${Chip(r.project_code, "neutral", "caption")} <span class="muted">${esc(r.storage_loc)}</span></td>
+                      <td>
+                        <div class="mono" style="font-weight:600;">${esc(r.design_code || r.sap_code)}</div>
+                        ${r.material_name ? `<div class="muted" style="font-size:11px;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(r.material_name)}</div>` : ""}
+                      </td>
+                      <td class="num tabular-nums">${fmt(r.old_target)} → <b style="${isDel ? "color:var(--color-text-error-primary);" : ""}">${fmt(r.new_target)}</b></td>
+                      <td class="col-wrap" style="${isDel ? "color:var(--color-text-error-primary);" : ""}">${esc(r.note || "-")}</td>
+                    </tr>`;
+                  })
+                  .join("")}
+              </tbody>
+            </table>
+          </div>`;
+      }
+
+      previewBox.innerHTML = html;
+      commitBtn.disabled = !res.can_commit;
+      commitBtn.classList.toggle("btn-danger", !!(res.can_commit && delTotal > 0));
+      commitBtn.classList.toggle("btn-primary", !(res.can_commit && delTotal > 0));
+      commitBtn.textContent = res.can_commit
+        ? delTotal > 0
+          ? `确认导入（含直接删除 ${delTotal} 条）`
+          : "确认执行导入"
+        : "存在校验错误，无法导入";
+    };
+
+    const runPreview = async (file) => {
+      if (!file) return;
+      selectedFile = file;
+      $("#ri-dz-title").textContent = `已选择文件：${file.name}`;
+      $("#ri-dz-sub").textContent = "正在解析并比对当前项目预留数据…";
+      commitBtn.disabled = true;
       const fd = new FormData();
       fd.append("file", file);
       try {
-        const res = await api(
-          `/api/reservations/batch-import?default_project=${encodeURIComponent($("#ri-proj").value)}&storage_loc=${encodeURIComponent($("#ri-loc").value)}`,
-          { method: "POST", body: fd }
-        );
-        toast(`成功导入 ${res.imported} 条项目预留`, "ok");
-        closeModal();
-        if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
-        if (typeof onDone === "function") await onDone();
+        const res = await api(`/api/reservations/batch-import-preview?${buildQuery()}`, {
+          method: "POST",
+          body: fd,
+        });
+        $("#ri-dz-sub").textContent = "点击或拖拽可重新选择文件；修改上方参数将自动重新预检";
+        renderPreview(res);
       } catch (err) {
+        $("#ri-dz-sub").textContent = "点击或拖拽重新选择文件";
+        previewBox.classList.remove("hidden");
+        previewBox.innerHTML = `<div class="alert-banner"><h4>预检失败</h4><p>${esc(err.message)}</p></div>`;
+        commitBtn.disabled = true;
         toast(err.message, "error");
       }
+    };
+
+    modeEl.onchange = () => {
+      syncModeUi();
+      if (selectedFile) runPreview(selectedFile);
+    };
+    projEl.onchange = () => {
+      if (selectedFile) runPreview(selectedFile);
+    };
+    locEl.onchange = () => {
+      if (selectedFile) runPreview(selectedFile);
+    };
+    delZeroEl.onchange = () => {
+      if (selectedFile) runPreview(selectedFile);
+    };
+
+    $("#ri-close").onclick = closeModal;
+    bindFileDropzone($("#ri-dz"), (file) => runPreview(file));
+
+    commitBtn.onclick = () =>
+      withButtonLock(
+        commitBtn,
+        async () => {
+          if (!selectedFile || !lastPreview || !lastPreview.can_commit) return;
+          const fd = new FormData();
+          fd.append("file", selectedFile);
+          try {
+            const res = await api(`/api/reservations/batch-import?${buildQuery()}`, {
+              method: "POST",
+              body: fd,
+            });
+            const hasDel = Number(res.deleted_zero || 0) > 0 || Number(res.deleted_replace || 0) > 0;
+            toast(res.message || `成功导入 ${res.imported} 条项目预留`, hasDel ? "warn" : "ok", hasDel ? 6000 : 3500);
+            closeModal();
+            if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+            if (typeof onDone === "function") await onDone();
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        },
+        "导入执行中…"
+      );
+  }
+
+  function openResvBatchUpdateModal(selectedRows, onDone) {
+    const ids = selectedRows.map((r) => Number(r.id)).filter((x) => Number.isFinite(x) && x > 0);
+    if (!ids.length) return;
+    const m = openModal({
+      title: `批量调整项目预留（已选 ${ids.length} 条）`,
+      subtitle: "可同时或单独批量修改目标预留数量、分配优先级及备注说明",
+      size: "md",
+      body: `
+        <div class="form-grid">
+          <label class="field">
+            <span>目标预留数量调整</span>
+            <select id="rbu-qmode">
+              <option value="keep" selected>保持原数量不变</option>
+              <option value="set">统一设为固定目标数</option>
+              <option value="delta">在原目标数上统一增减（+/-）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span id="rbu-qval-lbl">调整数值</span>
+            <input type="number" id="rbu-qval" step="any" placeholder="请先选择调整方式" disabled>
+          </label>
+          <div class="field full hidden" id="rbu-delzero-wrap">
+            <label class="check">
+              <input type="checkbox" id="rbu-delzero" checked>
+              <span><b>调整后目标预留为 0 时直接删除该记录</b>（勾选后数量降为 0 会直接删除并提示）</span>
+            </label>
+          </div>
+          <label class="field">
+            <span>分配优先级（留空不改）</span>
+            <input type="number" id="rbu-pri" min="1" max="99" placeholder="不修改（1~99，越小越优先）">
+          </label>
+          <label class="field">
+            <span>备注调整方式</span>
+            <select id="rbu-rmode">
+              <option value="keep" selected>保持原备注不变</option>
+              <option value="replace">统一覆盖为新备注</option>
+              <option value="append">在原备注后追加内容</option>
+            </select>
+          </label>
+          <label class="field full">
+            <span>备注内容</span>
+            <input type="text" id="rbu-rem" placeholder="输入新的备注说明…" disabled>
+          </label>
+          <label class="field full">
+            <span>批量调整原因（写入变更日志）</span>
+            <input type="text" id="rbu-reason" value="管理员批量调控" placeholder="如：机台方案变更批量调减">
+          </label>
+        </div>`,
+      footer: `
+        <button type="button" class="btn" id="rbu-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="rbu-save">确认批量调整 (${ids.length} 条)</button>`,
     });
+    if (!m) return;
+    enhanceCheckboxes(m.el);
+
+    const qMode = $("#rbu-qmode");
+    const qVal = $("#rbu-qval");
+    const qLbl = $("#rbu-qval-lbl");
+    const dzWrap = $("#rbu-delzero-wrap");
+    const rMode = $("#rbu-rmode");
+    const remEl = $("#rbu-rem");
+
+    qMode.onchange = () => {
+      const v = qMode.value;
+      qVal.disabled = v === "keep";
+      dzWrap.classList.toggle("hidden", v === "keep");
+      if (v === "set") {
+        qLbl.textContent = "统一目标预留数（填 0 将直接删除）";
+        qVal.min = "0";
+        qVal.placeholder = "如：10 或 0";
+      } else if (v === "delta") {
+        qLbl.textContent = "增减数量（正数增加，负数减少）";
+        qVal.removeAttribute("min");
+        qVal.placeholder = "如：+5 或 -3";
+      } else {
+        qLbl.textContent = "调整数值";
+        qVal.value = "";
+        qVal.placeholder = "请先选择调整方式";
+      }
+    };
+    rMode.onchange = () => {
+      remEl.disabled = rMode.value === "keep";
+      if (rMode.value === "keep") remEl.value = "";
+    };
+
+    $("#rbu-cancel").onclick = closeModal;
+    $("#rbu-save").onclick = () =>
+      withButtonLock(
+        $("#rbu-save"),
+        async () => {
+          const qm = qMode.value;
+          const qvRaw = qVal.value.trim();
+          const priRaw = $("#rbu-pri").value.trim();
+          const rm = rMode.value;
+          if (qm === "keep" && !priRaw && rm === "keep") {
+            toast("请至少选择一项需要批量修改的字段（数量、优先级或备注）", "error");
+            return;
+          }
+          let qtyValue = null;
+          if (qm !== "keep") {
+            if (!qvRaw || Number.isNaN(Number(qvRaw))) {
+              toast("请输入有效的数量调整数值", "error");
+              return;
+            }
+            qtyValue = Number(qvRaw);
+            if (qm === "set" && qtyValue < 0) {
+              toast("目标预留数不能为负数", "error");
+              return;
+            }
+          }
+          let priVal = null;
+          if (priRaw) {
+            priVal = parseInt(priRaw, 10);
+            if (Number.isNaN(priVal) || priVal < 1 || priVal > 99) {
+              toast("分配优先级必须为 1~99 的整数", "error");
+              return;
+            }
+          }
+          try {
+            const res = await api("/api/reservations/batch-update", {
+              method: "POST",
+              body: {
+                ids,
+                qty_mode: qm,
+                qty_value: qtyValue,
+                delete_on_zero: !!$("#rbu-delzero").checked,
+                priority: priVal,
+                remark_mode: rm,
+                remark: remEl.value.trim(),
+                reason: $("#rbu-reason").value.trim() || "管理员批量调控",
+              },
+            });
+            const hasDel = Number(res.deleted_zero || 0) > 0;
+            toast(res.message || "批量调整完成", hasDel ? "warn" : "ok", hasDel ? 5500 : 3200);
+            closeModal();
+            if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+            if (typeof onDone === "function") await onDone();
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        },
+        "批量调整中…"
+      );
+  }
+
+  function openResvProjectCleanModal(allItems, initProj, onDone) {
+    const projSet = new Set(getProjectChoices());
+    (allItems || []).forEach((r) => {
+      if (r.project_code) projSet.add(r.project_code);
+    });
+    const projList = Array.from(projSet);
+    const defProj = initProj && initProj !== "ALL" && projList.includes(initProj) ? initProj : projList[0] || "HB";
+
+    const m = openModal({
+      title: "按项目批量清理预留",
+      subtitle: "一键清空或释放指定项目（及库位）下的全部预留记录，操作将全量写入审计日志",
+      size: "md",
+      body: `
+        <div class="form-grid">
+          <label class="field">
+            <span>目标项目 <b>*</b></span>
+            <select id="rpc-proj">
+              ${projList.map((p) => `<option value="${esc(p)}" ${p === defProj ? "selected" : ""}>${esc(p)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="field">
+            <span>库位范围 <b>*</b></span>
+            <select id="rpc-loc">
+              ${Object.entries(LOC_NAMES)
+                .map(([k, lbl]) => `<option value="${k}" ${k === state.storageLoc ? "selected" : ""}>${esc(lbl)}</option>`)
+                .join("")}
+            </select>
+          </label>
+          <label class="field full">
+            <span>清理方式 <b>*</b></span>
+            <select id="rpc-mode">
+              <option value="delete" selected>物理清空删除（直接移除全部预留行，便于重新批量导入）</option>
+              <option value="release">仅释放剩余预留（保留记录行，剩余锁定清零）</option>
+            </select>
+          </label>
+          <div class="field full">
+            <div id="rpc-stat" style="padding:10px 12px;border-radius:8px;background:var(--color-surface-secondary);border:1px solid var(--color-separator-border);font-size:13px;">
+              正在统计该范围内预留条数…
+            </div>
+          </div>
+          <label class="field full">
+            <span>清理原因（写入变更日志）</span>
+            <input type="text" id="rpc-reason" placeholder="如：原批量导入有误，清空后重新导入">
+          </label>
+          <label class="field full">
+            <span>二次确认：请输入目标项目号 <b id="rpc-expect" class="mono">${esc(defProj)}</b> <b>*</b></span>
+            <input type="text" id="rpc-confirm" placeholder="输入项目号以解锁确认按钮" autocomplete="off">
+          </label>
+        </div>`,
+      footer: `
+        <button type="button" class="btn" id="rpc-cancel">取消</button>
+        <button type="button" class="btn btn-danger" id="rpc-ok" disabled>确认执行清理</button>`,
+    });
+    if (!m) return;
+
+    const projEl = $("#rpc-proj");
+    const locEl = $("#rpc-loc");
+    const modeEl = $("#rpc-mode");
+    const statEl = $("#rpc-stat");
+    const expectEl = $("#rpc-expect");
+    const confirmInp = $("#rpc-confirm");
+    const okBtn = $("#rpc-ok");
+    let matchedCount = 0;
+
+    const syncBtn = () => {
+      const matched = confirmInp.value.trim().toUpperCase() === projEl.value.trim().toUpperCase();
+      okBtn.disabled = !matched || matchedCount === 0;
+    };
+
+    const refreshStat = async () => {
+      const p = projEl.value;
+      const l = locEl.value;
+      expectEl.textContent = p;
+      confirmInp.value = "";
+      matchedCount = 0;
+      okBtn.disabled = true;
+      statEl.textContent = "正在统计该范围内预留条数…";
+      try {
+        const res = await api(`/api/reservations?project_code=${encodeURIComponent(p)}&storage_loc=${encodeURIComponent(l)}`);
+        const list = res.items || [];
+        matchedCount = list.length;
+        const consumedCnt = list.filter((x) => Number(x.consumed_qty || 0) > 0).length;
+        const totalRem = list.reduce((acc, x) => acc + Number(x.remaining_qty || 0), 0);
+        if (!matchedCount) {
+          statEl.innerHTML = `<span class="muted">当前项目 <b>${esc(p)}</b>（${esc(LOC_NAMES[l] || l)}）下暂无预留记录，无需清理。</span>`;
+        } else {
+          statEl.innerHTML = `
+            <div>将影响项目 <b>${esc(p)}</b>（${esc(LOC_NAMES[l] || l)}）下共 <b style="color:var(--color-text-error-primary);">${matchedCount}</b> 条预留记录（合计剩余锁定 <b>${fmt(totalRem)}</b>）。</div>
+            ${consumedCnt > 0 ? `<div style="margin-top:4px;color:var(--color-text-error-primary);font-size:12px;">⚠️ 其中有 <b>${consumedCnt}</b> 条包含历史领料消耗记录；删除后所有记录均会自动保留在「变更日志」中。</div>` : ""}`;
+        }
+        syncBtn();
+      } catch (err) {
+        statEl.innerHTML = `<span style="color:var(--color-text-error-primary);">统计失败：${esc(err.message)}</span>`;
+      }
+    };
+
+    projEl.onchange = refreshStat;
+    locEl.onchange = refreshStat;
+    confirmInp.oninput = syncBtn;
+    $("#rpc-cancel").onclick = closeModal;
+
+    okBtn.onclick = () =>
+      withButtonLock(
+        okBtn,
+        async () => {
+          try {
+            const res = await api("/api/reservations/batch-delete", {
+              method: "POST",
+              body: {
+                project_code: projEl.value,
+                storage_loc: locEl.value,
+                mode: modeEl.value,
+                reason: $("#rpc-reason").value.trim(),
+              },
+            });
+            toast(res.message || "清理完成", "ok", 4500);
+            closeModal();
+            if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+            if (typeof onDone === "function") await onDone();
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        },
+        "清理执行中…"
+      );
+
+    refreshStat();
   }
 
   async function viewReservations() {
@@ -2486,15 +2987,18 @@
     let onlyShort = false;
     let dt = null;
     let curItems = [];
+    const selectedKeys = new Set();
 
     main.innerHTML = `
       <div class="page-head">
         <div>
-          <h1 class="page-title"><span class="page-title-row">项目预留调控 ${HelpTip("管理项目专属锁定配额、到货自动锁库与齐套缺口；点击查看图标查看备注与锁定来源")}</span></h1>
+          <h1 class="page-title"><span class="page-title-row">项目预留调控 ${HelpTip("管理项目专属锁定配额、批量删除与调整、Excel 导出修改后回导及齐套缺口分析")}</span></h1>
         </div>
         <div class="page-actions">
           ${isAdmin() ? `<button type="button" class="btn btn-primary" id="r-add">${ICONS.plus}<span>新增/调控预留</span></button>` : ""}
           ${isAdmin() ? `<button type="button" class="btn" id="r-imp">${ICONS.upload}<span>批量导入</span></button>` : ""}
+          <button type="button" class="btn" id="r-exp">${ICONS.download}<span>导出当前预留</span></button>
+          ${isAdmin() ? `<button type="button" class="btn" id="r-clean" style="color:var(--color-text-error-primary);">${ICONS.trash}<span>按项目清理</span></button>` : ""}
           ${isAdmin() ? `<a class="btn" href="javascript:void(0)" data-auth-href="/api/reservations/template" data-auth-mode="download" data-auth-name="项目预留导入模板.xlsx">${ICONS.download}<span>下载模板</span></a>` : ""}
           <button type="button" class="btn" id="r-logs">${ICONS.fileText}<span>变更日志</span></button>
         </div>
@@ -2514,9 +3018,123 @@
         <button type="button" class="btn btn-sm btn-tonal" id="r-go">查询</button>
       </div>
 
+      ${
+        isAdmin()
+          ? `<div id="r-bulk-bar" class="hidden" style="display:none;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;padding:10px 14px;border-radius:10px;background:var(--color-accent-50, rgba(37,99,235,0.08));border:1px solid var(--color-accent-200, rgba(37,99,235,0.28));">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <span style="font-weight:600;font-size:13px;" id="r-bulk-cnt">已勾选 0 条</span>
+                <button type="button" class="btn btn-xs" id="r-bulk-all-flt">全选当前筛选结果</button>
+                <button type="button" class="btn btn-xs" id="r-bulk-clear">清空勾选</button>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-sm btn-tonal" id="r-bulk-edit">${ICONS.edit}<span>批量调整</span></button>
+                <button type="button" class="btn btn-sm" id="r-bulk-release">批量释放剩余</button>
+                <button type="button" class="btn btn-sm btn-danger" id="r-bulk-del">${ICONS.trash}<span>批量删除</span></button>
+              </div>
+            </div>`
+          : ""
+      }
+
       <div id="r-dt"></div>`;
 
     enhanceCheckboxes(main);
+
+    const getSelectedRows = () => curItems.filter((r) => selectedKeys.has(String(r.id)));
+
+    const syncBulkBar = () => {
+      const bar = $("#r-bulk-bar");
+      if (!bar) return;
+      const cnt = selectedKeys.size;
+      bar.classList.toggle("hidden", cnt === 0);
+      bar.style.display = cnt === 0 ? "none" : "flex";
+      const cntEl = $("#r-bulk-cnt");
+      if (cntEl) cntEl.textContent = `已勾选 ${cnt} 条预留`;
+      const allFltBtn = $("#r-bulk-all-flt");
+      if (allFltBtn && dt) {
+        const fltCnt = dt.getFilteredRows().length;
+        allFltBtn.textContent = `全选当前筛选结果 (${fltCnt} 条)`;
+      }
+    };
+
+    const doDeleteRows = async (rowsToDel, triggerBtn = null, customTitle = "") => {
+      if (!rowsToDel || !rowsToDel.length) return;
+      const ids = rowsToDel.map((r) => Number(r.id));
+      const consumedCnt = rowsToDel.filter((r) => Number(r.consumed_qty || 0) > 0).length;
+      const isSingle = rowsToDel.length === 1;
+      const singleDesc = isSingle
+        ? `项目 ${rowsToDel[0].project_code} 对物料 ${rowsToDel[0].design_code || rowsToDel[0].sap_code}（库位 ${rowsToDel[0].storage_loc}，目标 ${fmt(rowsToDel[0].target_qty)} / 剩余 ${fmt(rowsToDel[0].remaining_qty)}）`
+        : `已勾选的 ${rowsToDel.length} 条项目预留记录`;
+      const detail = consumedCnt > 0
+        ? `⚠️ 警告：其中包含 ${consumedCnt} 条已有历史消耗记录（consumed_qty > 0）。物理删除后记录将从预留表移除，但完整删除轨迹会自动保留在「变更日志」中。`
+        : "删除后这些记录将从项目预留表中永久移除，系统会自动写入「变更日志」留痕。";
+      const ok = await openConfirmModal({
+        title: customTitle || (isSingle ? "删除该项目预留" : `批量删除 ${rowsToDel.length} 条预留`),
+        message: `确定物理删除${singleDesc}吗？`,
+        detail,
+        confirmText: isSingle ? "确认删除" : `确认删除 (${rowsToDel.length} 条)`,
+        tone: "danger",
+      });
+      if (!ok) return;
+      await withButtonLock(
+        triggerBtn,
+        async () => {
+          try {
+            const res = await api("/api/reservations/batch-delete", {
+              method: "POST",
+              body: {
+                ids,
+                mode: "delete",
+                reason: isSingle ? "管理员单行删除" : "管理员勾选批量删除",
+              },
+            });
+            toast(res.message || `已删除 ${res.deleted} 条项目预留`, "ok", 4000);
+            selectedKeys.clear();
+            closeDrawer();
+            if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+            await loadData();
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        },
+        "删除中…"
+      );
+    };
+
+    const doBatchReleaseRows = async (rowsToRel, triggerBtn = null) => {
+      if (!rowsToRel || !rowsToRel.length) return;
+      const ids = rowsToRel.map((r) => Number(r.id));
+      const activeCnt = rowsToRel.filter((r) => Number(r.remaining_qty || 0) > 0).length;
+      const ok = await openConfirmModal({
+        title: `批量释放剩余预留 (${rowsToRel.length} 条)`,
+        message: `确定释放已勾选 ${rowsToRel.length} 条记录的剩余预留锁定（其中 ${activeCnt} 条当前有剩余锁定）吗？`,
+        detail: "释放后保留原记录行，仅将目标预留调整至已消耗数、剩余锁定清零，库存立即回流公共池。",
+        confirmText: "确认批量释放",
+        tone: "danger",
+      });
+      if (!ok) return;
+      await withButtonLock(
+        triggerBtn,
+        async () => {
+          try {
+            const res = await api("/api/reservations/batch-delete", {
+              method: "POST",
+              body: {
+                ids,
+                mode: "release",
+                reason: "管理员勾选批量释放剩余",
+              },
+            });
+            toast(res.message || `已批量释放 ${res.released} 条剩余预留`, "ok");
+            selectedKeys.clear();
+            if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+            await loadData();
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        },
+        "释放中…"
+      );
+    };
 
     async function loadData() {
       curProj = $("#r-proj").value;
@@ -2535,6 +3153,10 @@
       }
       const items = res.items || [];
       curItems = items;
+      const validIds = new Set(items.map((r) => String(r.id)));
+      Array.from(selectedKeys).forEach((k) => {
+        if (!validIds.has(k)) selectedKeys.delete(k);
+      });
 
       const kitTone = (st) => (st === "现货充足" ? "lime" : st === "在途可覆盖" ? "blue" : "rose");
 
@@ -2545,7 +3167,10 @@
           totalLabel: "项目预留记录",
           searchPlaceholder: "搜索项目 / 物料编码 / 名称…",
           searchKeys: ["project_code", "design_code", "sap_code", "material_name", "remark"],
-          rowKey: (r, i) => `${r.project_code}_${r.sap_code}_${r.storage_loc}_${i}`,
+          selectable: isAdmin(),
+          selectedKeys,
+          onSelectionChange: () => syncBulkBar(),
+          rowKey: (r) => String(r.id),
           columns: [
             {
               key: "design_code",
@@ -2634,12 +3259,13 @@
                 <div class="row-ops">
                   ${isAdmin() ? `<button type="button" class="btn btn-xs btn-tonal" data-r-edit="${esc(r.id)}">调控</button>` : ""}
                   <button type="button" class="btn-icon-sm" data-r-view="${esc(r.id)}" data-tip="查看预留详情">${ICONS.eye}</button>
-                  ${isAdmin() && Number(r.remaining_qty) > 0 ? `<button type="button" class="btn-icon-sm" data-r-more="${esc(r.id)}" data-tip="更多操作">${ICONS.more}</button>` : ""}
+                  ${isAdmin() ? `<button type="button" class="btn-icon-sm" data-r-more="${esc(r.id)}" data-tip="更多操作">${ICONS.more}</button>` : ""}
                 </div>`,
             },
           ],
           rows: items,
           onAfterRender: (bodyEl) => {
+            syncBulkBar();
             const doRelease = async (row, triggerBtn = null) => {
               const ok = await openConfirmModal({
                 title: "释放项目预留",
@@ -2690,14 +3316,17 @@
                     <div class="dr-kv full"><small>备注说明</small><span>${esc(row.remark || "无")}</span></div>
                   </div>`,
                 footer: isAdmin()
-                  ? `${Number(row.remaining_qty) > 0 ? `<button type="button" class="btn btn-sm" id="dr-r-rel" style="color:var(--color-text-error-primary);">释放剩余预留</button>` : ""}
+                  ? `<button type="button" class="btn btn-sm btn-danger" id="dr-r-del" style="margin-right:auto;">删除该预留</button>
+                     ${Number(row.remaining_qty) > 0 ? `<button type="button" class="btn btn-sm" id="dr-r-rel" style="color:var(--color-text-error-primary);">释放剩余预留</button>` : ""}
                      <button type="button" class="btn btn-sm btn-primary" id="dr-r-edit">调控配额</button>`
                   : "",
               });
               const eb = $("#dr-r-edit");
               const rb = $("#dr-r-rel");
+              const db = $("#dr-r-del");
               if (eb) eb.onclick = () => { closeDrawer(); openResvModal(row, loadData); };
               if (rb) rb.onclick = () => doRelease(row, rb);
+              if (db) db.onclick = () => doDeleteRows([row], db);
             };
             bodyEl.querySelectorAll("[data-r-view]").forEach((el) => {
               el.onclick = () => {
@@ -2716,12 +3345,16 @@
                 ev.stopPropagation();
                 const row = curItems.find((x) => String(x.id) === btn.dataset.rMore);
                 if (!row) return;
-                openRowActionMenu(btn, [
+                const menuItems = [
                   { label: "查看预留详情", icon: ICONS.eye, onClick: () => openResvDetail(row) },
                   { label: "调控配额", icon: ICONS.edit, onClick: () => openResvModal(row, loadData) },
-                  { sep: true },
-                  { label: "释放剩余预留", icon: ICONS.trash, danger: true, onClick: () => doRelease(row) },
-                ]);
+                ];
+                if (Number(row.remaining_qty) > 0) {
+                  menuItems.push({ label: "释放剩余预留", icon: ICONS.refresh, onClick: () => doRelease(row) });
+                }
+                menuItems.push({ sep: true });
+                menuItems.push({ label: "删除该预留", icon: ICONS.trash, danger: true, onClick: () => doDeleteRows([row]) });
+                openRowActionMenu(btn, menuItems);
               };
             });
           },
@@ -2729,19 +3362,80 @@
       } else {
         dt.setRows(items, { clearFilters: true });
       }
+      syncBulkBar();
     }
 
     $("#r-go").onclick = loadData;
-    $("#r-proj").onchange = loadData;
+    $("#r-proj").onchange = () => {
+      selectedKeys.clear();
+      loadData();
+    };
     $("#r-short").onchange = loadData;
     $("#r-loc").onchange = () => {
+      selectedKeys.clear();
       saveUserLoc($("#r-loc").value);
       if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
       loadData();
     };
     $("#r-logs").onclick = openResvLogsDrawer;
+    $("#r-exp").onclick = () =>
+      withButtonLock(
+        $("#r-exp"),
+        async () => {
+          const qs = new URLSearchParams({
+            project_code: $("#r-proj").value,
+            storage_loc: state.storageLoc,
+            only_shortage: String($("#r-short").checked),
+            q: dt ? dt.getSearch().trim() : "",
+          });
+          try {
+            await PMCS.downloadAuthedFile(
+              `/api/reservations/export?${qs.toString()}`,
+              `PMCS_项目预留导出_${$("#r-proj").value}_${state.storageLoc}.xlsx`
+            );
+            toast("已导出当前预留 Excel（修改后可直接重新导入，预留数量改 0 即删除）", "ok", 4000);
+          } catch (err) {
+            toast(err.message || "导出失败", "error");
+          }
+        },
+        "导出中…"
+      );
+
     if ($("#r-add")) $("#r-add").onclick = () => openResvModal(null, loadData);
-    if ($("#r-imp")) $("#r-imp").onclick = () => openResvImportModal(loadData);
+    if ($("#r-imp")) $("#r-imp").onclick = () => openResvImportModal(loadData, $("#r-proj").value);
+    if ($("#r-clean")) $("#r-clean").onclick = () => openResvProjectCleanModal(curItems, $("#r-proj").value, loadData);
+
+    if ($("#r-bulk-all-flt")) {
+      $("#r-bulk-all-flt").onclick = () => {
+        if (!dt) return;
+        dt.getFilteredRows().forEach((r) => selectedKeys.add(String(r.id)));
+        dt.render(false);
+        syncBulkBar();
+      };
+    }
+    if ($("#r-bulk-clear")) {
+      $("#r-bulk-clear").onclick = () => {
+        selectedKeys.clear();
+        if (dt) dt.render(false);
+        syncBulkBar();
+      };
+    }
+    if ($("#r-bulk-edit")) {
+      $("#r-bulk-edit").onclick = () => {
+        const rows = getSelectedRows();
+        if (!rows.length) return;
+        openResvBatchUpdateModal(rows, async () => {
+          selectedKeys.clear();
+          await loadData();
+        });
+      };
+    }
+    if ($("#r-bulk-release")) {
+      $("#r-bulk-release").onclick = () => doBatchReleaseRows(getSelectedRows(), $("#r-bulk-release"));
+    }
+    if ($("#r-bulk-del")) {
+      $("#r-bulk-del").onclick = () => doDeleteRows(getSelectedRows(), $("#r-bulk-del"));
+    }
 
     await loadData();
   }
