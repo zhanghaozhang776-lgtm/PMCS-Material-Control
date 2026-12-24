@@ -1633,7 +1633,7 @@
       !["SUCCESS", "CANCELLED", "EXPIRED"].includes(r.flowStatus) &&
       (sapAppr.toUpperCase() === "APPROVED" || sapAppr === "批准" || sapAppr.includes("已批准"));
     if (isApprovedPendingPost) {
-      return Chip("已批准·待核销", "ok", "caption", r.rpa_step_msg || r.sap_error_msg || "SAP 审批已通过，待仓库过账核销");
+      return Chip("已批准·待过账", "ok", "caption", r.rpa_step_msg || r.sap_error_msg || "SAP 审批已通过，仓库在 SAP 过账发货同步后系统将自动核销");
     }
     const map = {
       DRAFT: ["待手动执行", "purple"],
@@ -1906,8 +1906,7 @@
         <a class="btn btn-sm" href="javascript:void(0)" data-auth-href="/api/permits/${encodeURIComponent(r.flow_no)}/sap-excel" data-auth-mode="download" data-auth-name="${esc(r.flow_no)}_SAP导入表.xlsx">${ICONS.fileText}<span>下载 SAP 表</span></a>
         ${r.sap_pdf_path ? `<a class="btn btn-sm" href="javascript:void(0)" data-auth-href="/api/permits/${encodeURIComponent(r.flow_no)}/pdf" data-auth-mode="open" data-auth-name="${esc(r.flow_no)}.pdf">${ICONS.download}<span>查看已归档 PDF</span></a>` : ""}
         ${canUploadPdf ? `<button type="button" class="btn btn-sm" id="dr-pf-pdf">${ICONS.upload}<span>补传 PDF</span></button>` : ""}
-        ${canDispatch ? `<button type="button" class="btn btn-sm btn-primary" id="dr-pf-dispatch">立即执行 SAP 领料</button>` : ""}
-        ${!isTerminal && r.flowStatus !== "DRAFT" && canConfirmRole ? `<button type="button" class="btn btn-sm btn-primary" id="dr-pf-ok">确认核销</button>` : ""}`;
+        ${canDispatch ? `<button type="button" class="btn btn-sm btn-primary" id="dr-pf-dispatch">立即执行 SAP 领料</button>` : ""}`;
 
       const dr = openDrawer({
         title: `领料流程单 ${r.flow_no}`,
@@ -1973,8 +1972,6 @@
             );
             if (canDispatchRow) {
               primaryBtn = `<button type="button" class="btn btn-xs btn-tonal" data-pf-dispatch="${esc(r.flow_no)}" data-tip="立即推入 SAP 队列执行领料">执行 SAP</button>`;
-            } else if (!isTerminal && r.flowStatus !== "DRAFT" && canConfirmRole) {
-              primaryBtn = `<button type="button" class="btn btn-xs btn-tonal" data-pf-ok="${esc(r.flow_no)}">核销</button>`;
             } else if (r.sap_pdf_path) {
               primaryBtn = `<a class="btn btn-xs btn-tonal" href="javascript:void(0)" data-auth-href="/api/permits/${encodeURIComponent(r.flow_no)}/pdf" data-auth-mode="open" data-auth-name="${esc(r.flow_no)}.pdf">PDF</a>`;
             } else if (sapNo && canExportRow) {
@@ -4566,9 +4563,605 @@
     await fetchAll();
   }
 
+  // ==================== 9. General PDF Print Approval & Traceability Center (文件打印申请) ====================
+  function _fmtFileSize(bytes) {
+    const n = Number(bytes || 0);
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${n} B`;
+  }
+
+  function _printApprovalChip(status) {
+    if (status === "PENDING") return Chip("待审批", "amber", "bold");
+    if (status === "APPROVED") return Chip("已批准", "lime", "bold");
+    if (status === "REJECTED") return Chip("已驳回", "rose", "caption");
+    if (status === "CANCELLED") return Chip("已取消", "neutral", "caption");
+    return Chip(status || "-", "neutral", "caption");
+  }
+
+  function _printJobChip(row) {
+    const st = String(row.print_status || "NONE").toUpperCase();
+    const cnt = Number(row.print_count || 0);
+    const tipParts = [];
+    if (row.last_printer) tipParts.push(`打印机：${row.last_printer}`);
+    if (row.last_printed_by) tipParts.push(`打印人：${row.last_printed_by}`);
+    if (row.last_printed_at) tipParts.push(`时间：${row.last_printed_at}`);
+    if (row.last_print_error) tipParts.push(`异常：${row.last_print_error}`);
+    const tip = tipParts.join(" · ");
+    if (st === "QUEUED") return Chip("排队出纸中…", "blue", "subtle", row.live_message || tip);
+    if (st === "RUNNING") return Chip("正在出纸…", "blue", "bold", row.live_message || tip);
+    if (st === "FAILED") return Chip("出纸失败", "rose", "caption", tip || "打印失败，点击详情查看原因");
+    if (cnt > 0 || st === "PRINTED") return Chip(`已出纸 ${Math.max(1, cnt)} 次`, "lime", "subtle", tip);
+    if (row.status === "APPROVED") return Chip("待打印", "neutral", "caption", "已批准，可点击打印纸质单");
+    return `<span class="muted">-</span>`;
+  }
+
+  function openNewPrintReqModal(limits, onDone) {
+    const projects = getProjectChoices();
+    const maxMb = limits?.max_mb || (isAdmin() ? 50 : 20);
+    const maxPages = limits?.max_pages || (isAdmin() ? 200 : 50);
+    const maxCopies = limits?.max_copies || 5;
+    let pickedFile = null;
+
+    const m = openModal({
+      title: "新建文件打印申请",
+      subtitle: "上传 PDF 文件提交管理员审核，审核通过后可通过内网实体打印机直接出纸并全程留痕",
+      size: "md",
+      body: `
+        <div class="bui-dropzone" id="pr-dz" style="padding:18px 16px;margin-bottom:14px;">
+          <input type="file" accept=".pdf,application/pdf" class="hidden">
+          ${ICONS.upload}
+          <h4 id="pr-dz-title">点击或拖拽上传待打印的 PDF 文件</h4>
+          <p id="pr-dz-sub">仅限 .pdf 格式 · 上限 ≤ ${maxMb} MB 且 ≤ ${maxPages} 页${isAdmin() ? "" : "（超大文件请联系管理员）"}</p>
+        </div>
+        <div class="form-grid">
+          <label class="field full">
+            <span>文件标题 <b>*</b></span>
+            <input type="text" id="pr-title" maxlength="80" placeholder="选择 PDF 后自动带出文件名，也可自行修改">
+          </label>
+          <label class="field">
+            <span>关联项目（选填）</span>
+            <select id="pr-proj">
+              <option value="">不关联特定项目</option>
+              ${projects.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("")}
+            </select>
+          </label>
+          <label class="field">
+            <span>打印份数（1~${maxCopies} 份） <b>*</b></span>
+            <input type="number" id="pr-copies" min="1" max="${maxCopies}" value="1">
+          </label>
+          <label class="field full">
+            <span>打印用途 / 审批说明</span>
+            <input type="text" id="pr-purpose" maxlength="300" placeholder="如：HB 机台装配工艺图纸、外协件检验清单等（便于管理员快速审核）">
+          </label>
+        </div>`,
+      footer: `
+        <button type="button" class="btn" id="pr-cancel">取消</button>
+        <button type="button" class="btn btn-primary" id="pr-submit" disabled>提交打印申请</button>`,
+    });
+    if (!m) return;
+
+    const titleEl = $("#pr-title");
+    const submitBtn = $("#pr-submit");
+
+    bindFileDropzone($("#pr-dz"), (file) => {
+      if (!file) return;
+      if (!String(file.name || "").toLowerCase().endsWith(".pdf")) {
+        toast("仅支持上传 PDF 文件（.pdf）", "error");
+        return;
+      }
+      if (file.size > maxMb * 1024 * 1024) {
+        toast(`文件超过 ${maxMb} MB 上限${isAdmin() ? "" : "，超大文件请联系管理员协助处理"}`, "error", 5000);
+        return;
+      }
+      pickedFile = file;
+      $("#pr-dz-title").textContent = `已选择：${file.name}`;
+      $("#pr-dz-sub").textContent = `文件大小 ${_fmtFileSize(file.size)} · 点击可重新选择`;
+      if (!titleEl.value.trim()) {
+        titleEl.value = file.name.replace(/\.pdf$/i, "").slice(0, 80);
+      }
+      submitBtn.disabled = false;
+    });
+
+    $("#pr-cancel").onclick = closeModal;
+    submitBtn.onclick = () =>
+      withButtonLock(
+        submitBtn,
+        async () => {
+          if (!pickedFile) {
+            toast("请先选择需要打印的 PDF 文件", "error");
+            return;
+          }
+          const title = titleEl.value.trim();
+          if (!title) {
+            toast("请填写文件标题", "error");
+            return;
+          }
+          const copies = parseInt($("#pr-copies").value || "1", 10);
+          if (Number.isNaN(copies) || copies < 1 || copies > maxCopies) {
+            toast(`打印份数必须在 1 ~ ${maxCopies} 份之间`, "error");
+            return;
+          }
+          const fd = new FormData();
+          fd.append("file", pickedFile);
+          fd.append("title", title);
+          fd.append("project_code", $("#pr-proj").value);
+          fd.append("copies", String(copies));
+          fd.append("purpose", $("#pr-purpose").value.trim());
+          try {
+            const res = await api("/api/print-requests", { method: "POST", body: fd });
+            toast(res.message || "打印申请已提交", "ok", 4500);
+            closeModal();
+            if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+            if (typeof onDone === "function") await onDone();
+          } catch (err) {
+            toast(err.message || "提交失败", "error", 5000);
+          }
+        },
+        "上传并提交中…"
+      );
+  }
+
+  async function viewPrintCenter() {
+    setCrumbs("文件打印申请", "日常业务");
+    const main = $("#main");
+    if (!main) return;
+
+    const projects = getProjectChoices();
+    let curStatus = "ALL";
+    let curProj = "ALL";
+    let dt = null;
+    let curItems = [];
+    let curLimits = null;
+    let robotOnline = false;
+    const activePollTimers = new Map();
+
+    const clearAllPolls = () => {
+      activePollTimers.forEach((t) => clearInterval(t));
+      activePollTimers.clear();
+    };
+
+    main.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title"><span class="page-title-row">文件打印申请 ${HelpTip("设计师上传 PDF 文件发起打印申请，管理员在线预览审核通过后方可通过内网实体打印机出纸，全链路自动留痕可追溯")}</span></h1>
+        </div>
+        <div class="page-actions">
+          <span id="pr-robot-badge"></span>
+          <button type="button" class="btn btn-primary" id="pr-new">${ICONS.plus}<span>新建打印申请</span></button>
+          <button type="button" class="btn" id="pr-ref">${ICONS.refresh}<span>刷新</span></button>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <select id="pr-status" style="min-width:140px;">
+          <option value="ALL">全部审批状态</option>
+          <option value="PENDING">待审批</option>
+          <option value="APPROVED">已批准</option>
+          <option value="REJECTED">已驳回</option>
+          <option value="CANCELLED">已取消</option>
+        </select>
+        <select id="pr-proj" style="min-width:140px;">
+          <option value="ALL">全部项目</option>
+          ${projects.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join("")}
+        </select>
+        <button type="button" class="btn btn-sm btn-tonal" id="pr-go">查询</button>
+      </div>
+
+      <div id="pr-dt"></div>`;
+
+    const pollPrintJob = (requestNo) => {
+      if (activePollTimers.has(requestNo)) return;
+      let tries = 0;
+      const timer = setInterval(async () => {
+        tries += 1;
+        if (!document.getElementById("pr-dt") || tries > 60) {
+          clearInterval(timer);
+          activePollTimers.delete(requestNo);
+          return;
+        }
+        try {
+          const st = await api(`/api/print-requests/${encodeURIComponent(requestNo)}/print-status`);
+          const s = String(st.status || "").toUpperCase();
+          if (s === "PRINTED") {
+            clearInterval(timer);
+            activePollTimers.delete(requestNo);
+            toast(`文件 ${requestNo} 已成功发送至实体打印机「${st.printer_name || "内网打印机"}」出纸`, "ok", 5000);
+            await loadData();
+          } else if (s === "FAILED") {
+            clearInterval(timer);
+            activePollTimers.delete(requestNo);
+            toast(`文件 ${requestNo} 打印失败：${st.error || st.message || "请检查打印机状态"}`, "error", 6000);
+            await loadData();
+          }
+        } catch (_) {}
+      }, 1500);
+      activePollTimers.set(requestNo, timer);
+    };
+
+    const triggerPrint = async (row, triggerBtn = null) => {
+      const isReprint = Number(row.print_count || 0) >= 1;
+      const ok = await openConfirmModal({
+        title: isReprint ? `补打纸质文件 · ${row.request_no}` : `打印纸质文件 · ${row.request_no}`,
+        message: `确定将已批准文件《${row.title}》（${row.page_count ? `${row.page_count} 页 · ` : ""}${row.copies} 份）发送至内网实体打印机出纸吗？`,
+        detail: isReprint
+          ? `该文件此前已打印 ${row.print_count} 次，本次为管理员补打，系统将自动累计打印次数并写入审计日志。`
+          : "请确认打印完成后及时到打印机处取走纸质材料；出纸结果与打印人将自动留痕。",
+        confirmText: isReprint ? "确认补打" : "确认立即打印",
+      });
+      if (!ok) return;
+      await withButtonLock(
+        triggerBtn,
+        async () => {
+          try {
+            const res = await api(`/api/print-requests/${encodeURIComponent(row.request_no)}/print`, {
+              method: "POST",
+            });
+            toast(res.message || "已下发至内网实体打印机", "ok", 4500);
+            closeDrawer();
+            await loadData();
+            pollPrintJob(row.request_no);
+          } catch (err) {
+            toast(err.message || "下发打印失败", "error", 5000);
+          }
+        },
+        "下发中…"
+      );
+    };
+
+    const doCancel = async (row, triggerBtn = null) => {
+      const ok = await openConfirmModal({
+        title: "取消打印申请",
+        message: `确定取消打印申请 ${row.request_no}（《${row.title}》）吗？`,
+        confirmText: "确认取消",
+        tone: "danger",
+      });
+      if (!ok) return;
+      await withButtonLock(
+        triggerBtn,
+        async () => {
+          try {
+            const res = await api(`/api/print-requests/${encodeURIComponent(row.request_no)}/cancel`, { method: "POST" });
+            toast(res.message || "已取消申请", "ok");
+            closeDrawer();
+            if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+            await loadData();
+          } catch (err) {
+            toast(err.message || "取消失败", "error");
+          }
+        },
+        "处理中…"
+      );
+    };
+
+    const openReviewModal = (row) => {
+      const m = openModal({
+        title: `审核文件打印申请 · ${row.request_no}`,
+        subtitle: `申请人：${row.applicant_name}${row.applicant_dept ? ` (${row.applicant_dept})` : ""} · 提交于 ${(row.created_at || "").slice(0, 16)}`,
+        size: "md",
+        body: `
+          <div class="dr-kv-grid" style="margin-bottom:12px;">
+            <div class="dr-kv full"><small>文件标题 / 原始文件名</small><b>${esc(row.title)}</b><div class="muted" style="font-size:12px;">${esc(row.file_name)}</div></div>
+            <div class="dr-kv"><small>页数 / 份数 / 大小</small><b class="tabular-nums">${row.page_count ? `${row.page_count} 页` : "未知页数"} · ${row.copies} 份 · ${_fmtFileSize(row.file_size)}</b></div>
+            <div class="dr-kv"><small>关联项目</small><div>${row.project_code ? Chip(row.project_code, "blue", "caption") : "<span class='muted'>未指定</span>"}</div></div>
+            <div class="dr-kv full"><small>打印用途 / 说明</small><span>${esc(row.purpose || "无")}</span></div>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:10px;background:var(--color-surface-secondary);border:1px solid var(--color-separator-border);margin-bottom:12px;">
+            <span style="font-size:13px;">建议先在线预览 PDF 确认内容与页数后再审批</span>
+            <button type="button" class="btn btn-sm btn-tonal" id="prv-open-pdf">${ICONS.eye}<span>在线预览 PDF</span></button>
+          </div>
+          <label class="field">
+            <span>审批意见 / 驳回原因（驳回时必填）</span>
+            <input type="text" id="prv-note" maxlength="300" placeholder="通过可留空，驳回请写明原因">
+          </label>`,
+        footer: `
+          <button type="button" class="btn btn-danger" id="prv-reject" style="margin-right:auto;">驳回</button>
+          <button type="button" class="btn" id="prv-cancel">取消</button>
+          <button type="button" class="btn btn-tonal" id="prv-approve-only">仅批准</button>
+          <button type="button" class="btn btn-primary" id="prv-approve-print">${ICONS.printer}<span>批准并立即打印</span></button>`,
+      });
+      if (!m) return;
+
+      $("#prv-open-pdf").onclick = () =>
+        PMCS.openAuthedFile(`/api/print-requests/${encodeURIComponent(row.request_no)}/pdf`, row.file_name || `${row.request_no}.pdf`).catch((e) =>
+          toast(e.message, "error")
+        );
+      $("#prv-cancel").onclick = closeModal;
+
+      const submitReview = (decision, printNow, btnEl) =>
+        withButtonLock(
+          btnEl,
+          async () => {
+            const note = $("#prv-note").value.trim();
+            if (decision === "REJECT" && !note) {
+              toast("驳回打印申请时请填写驳回原因", "error");
+              $("#prv-note").focus();
+              return;
+            }
+            try {
+              const res = await api(`/api/print-requests/${encodeURIComponent(row.request_no)}/review`, {
+                method: "POST",
+                body: { decision, approve_note: note, print_now: printNow },
+              });
+              toast(res.message || "审批已处理", res.print_dispatched || decision === "APPROVE" ? "ok" : "warn", 5000);
+              closeModal();
+              closeDrawer();
+              if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
+              await loadData();
+              if (res.print_dispatched) pollPrintJob(row.request_no);
+            } catch (err) {
+              toast(err.message || "审批提交失败", "error");
+            }
+          },
+          "提交中…"
+        );
+
+      $("#prv-reject").onclick = () => submitReview("REJECT", false, $("#prv-reject"));
+      $("#prv-approve-only").onclick = () => submitReview("APPROVE", false, $("#prv-approve-only"));
+      $("#prv-approve-print").onclick = () => submitReview("APPROVE", true, $("#prv-approve-print"));
+    };
+
+    const openDetailDrawer = async (row) => {
+      const dr = openDrawer({
+        title: `打印申请详情 · ${row.request_no}`,
+        subtitle: `${row.title} · ${row.applicant_name}`,
+        size: "lg",
+        body: `<div class="bui-skeleton" style="height:260px;"></div>`,
+      });
+      if (!dr) return;
+
+      let detail = row;
+      let logs = [];
+      try {
+        const res = await api(`/api/print-requests/${encodeURIComponent(row.request_no)}`);
+        detail = res.item || row;
+        logs = res.logs || [];
+      } catch (err) {
+        if (dr.bodyEl) dr.bodyEl.innerHTML = `<div class="alert-banner"><h4>加载失败</h4><p>${esc(err.message)}</p></div>`;
+        return;
+      }
+
+      const isMine = Number(detail.applicant_id) === Number(state.user?.id);
+      const canPrint = detail.status === "APPROVED" && (isAdmin() || (isMine && Number(detail.print_count || 0) === 0));
+      const canCancel = (detail.status === "PENDING" && (isMine || isAdmin())) || (isAdmin() && detail.status === "APPROVED" && Number(detail.print_count || 0) === 0);
+
+      const logTone = (a) => {
+        const s = String(a || "");
+        if (s.includes("通过") || s.includes("成功")) return "lime";
+        if (s.includes("驳回") || s.includes("失败")) return "rose";
+        if (s.includes("打印") || s.includes("补打")) return "blue";
+        if (s.includes("撤回") || s.includes("取消")) return "neutral";
+        return "amber";
+      };
+
+      if (dr.bodyEl) {
+        dr.bodyEl.innerHTML = `
+          <div class="dr-kv-grid" style="margin-bottom:16px;">
+            <div class="dr-kv"><small>打印单号</small><b class="mono">${esc(detail.request_no)}</b></div>
+            <div class="dr-kv"><small>审批状态</small><div>${_printApprovalChip(detail.status)}</div></div>
+            <div class="dr-kv full"><small>文件标题 / 原始文件名</small><b>${esc(detail.title)}</b><div class="muted" style="font-size:12px;">${esc(detail.file_name)}</div></div>
+            <div class="dr-kv"><small>申请人 / 部门</small><span>${esc(detail.applicant_name)}${detail.applicant_dept ? ` · ${esc(detail.applicant_dept)}` : ""}</span></div>
+            <div class="dr-kv"><small>关联项目</small><div>${detail.project_code ? Chip(detail.project_code, "blue", "caption") : "<span class='muted'>未指定</span>"}</div></div>
+            <div class="dr-kv"><small>页数 / 份数 / 大小</small><b class="tabular-nums">${detail.page_count ? `${detail.page_count} 页` : "未知"} · ${detail.copies} 份 · ${_fmtFileSize(detail.file_size)}</b></div>
+            <div class="dr-kv"><small>出纸状态 / 累计次数</small><div>${_printJobChip(detail)}</div></div>
+            <div class="dr-kv full"><small>打印用途 / 备注</small><span>${esc(detail.purpose || "无")}</span></div>
+            <div class="dr-kv"><small>审批人 / 审批时间</small><span>${esc(detail.approver_name || "-")}${detail.approved_at ? ` · ${esc(detail.approved_at.slice(0, 16))}` : ""}</span></div>
+            <div class="dr-kv"><small>审批意见</small><span>${esc(detail.approve_note || "-")}</span></div>
+            <div class="dr-kv"><small>最近打印人 / 时间</small><span>${esc(detail.last_printed_by || "-")}${detail.last_printed_at ? ` · ${esc(detail.last_printed_at.slice(0, 16))}` : ""}</span></div>
+            <div class="dr-kv"><small>使用实体打印机</small><span>${esc(detail.last_printer || "-")}</span></div>
+            ${detail.last_print_error ? `<div class="dr-kv full"><small style="color:var(--color-text-error-primary);">最近打印异常</small><span style="color:var(--color-text-error-primary);">${esc(detail.last_print_error)}</span></div>` : ""}
+          </div>
+          <h4 style="margin:0 0 8px;font-size:13.5px;">全链路留痕与追溯日志（${logs.length} 条）</h4>
+          ${
+            logs.length
+              ? `<div class="tbl-shell"><div class="tbl-in"><table class="tbl bui-table" style="font-size:12px;">
+                  <thead><tr><th style="width:128px;">时间</th><th style="width:92px;">动作</th><th style="width:92px;">操作人</th><th>详情</th></tr></thead>
+                  <tbody>
+                    ${logs
+                      .map(
+                        (l) => `<tr>
+                          <td class="muted tabular-nums">${esc((l.created_at || "").slice(0, 16))}</td>
+                          <td>${Chip(l.action_type || "-", logTone(l.action_type), "caption")}</td>
+                          <td>${esc(l.operator_name || "-")}</td>
+                          <td class="col-wrap">${esc(l.detail || "-")}</td>
+                        </tr>`
+                      )
+                      .join("")}
+                  </tbody>
+                </table></div></div>`
+              : `<div class="muted" style="padding:18px;text-align:center;">暂无日志记录</div>`
+          }`;
+      }
+
+      const foot = document.createElement("div");
+      foot.className = "bui-drawer-foot";
+      foot.innerHTML = `
+        ${canCancel ? `<button type="button" class="btn btn-sm btn-danger-outline" id="dr-pr-cancel" style="margin-right:auto;">取消申请</button>` : ""}
+        <a class="btn btn-sm" href="javascript:void(0)" data-auth-href="/api/print-requests/${encodeURIComponent(detail.request_no)}/pdf" data-auth-mode="open" data-auth-name="${esc(detail.file_name || `${detail.request_no}.pdf`)}">${ICONS.eye}<span>预览 PDF</span></a>
+        <a class="btn btn-sm" href="javascript:void(0)" data-auth-href="/api/print-requests/${encodeURIComponent(detail.request_no)}/pdf?download=true" data-auth-mode="download" data-auth-name="${esc(detail.file_name || `${detail.request_no}.pdf`)}">${ICONS.download}<span>下载原件</span></a>
+        ${isAdmin() && detail.status === "PENDING" ? `<button type="button" class="btn btn-sm btn-primary" id="dr-pr-review">立即审核</button>` : ""}
+        ${canPrint ? `<button type="button" class="btn btn-sm btn-primary" id="dr-pr-print">${ICONS.printer}<span>${Number(detail.print_count || 0) > 0 ? "管理员补打" : "打印纸质单"}</span></button>` : ""}`;
+      if (dr.el) {
+        const oldFoot = dr.el.querySelector(".bui-drawer-foot");
+        if (oldFoot) oldFoot.remove();
+        dr.el.appendChild(foot);
+      }
+      const cBtn = foot.querySelector("#dr-pr-cancel");
+      const rBtn = foot.querySelector("#dr-pr-review");
+      const pBtn = foot.querySelector("#dr-pr-print");
+      if (cBtn) cBtn.onclick = () => doCancel(detail, cBtn);
+      if (rBtn) rBtn.onclick = () => openReviewModal(detail);
+      if (pBtn) pBtn.onclick = () => triggerPrint(detail, pBtn);
+    };
+
+    async function loadData() {
+      curStatus = $("#pr-status").value;
+      curProj = $("#pr-proj").value;
+      const qs = new URLSearchParams({ status: curStatus, project_code: curProj });
+      let res;
+      try {
+        res = await api(`/api/print-requests?${qs.toString()}`);
+      } catch (err) {
+        toast(err.message || "加载文件打印申请失败", "error");
+        return;
+      }
+      curItems = res.items || [];
+      curLimits = res.limits || null;
+      robotOnline = !!res.robot_online;
+
+      const rb = $("#pr-robot-badge");
+      if (rb) {
+        rb.innerHTML = robotOnline
+          ? Chip("内网打印机在线 · 3秒出纸", "lime", "subtle", "skzb39 打印助手已连接")
+          : Chip("打印助手离线", "amber", "subtle", "请先启动连接实体打印机的 SAP 自动领料助手");
+      }
+
+      curItems.forEach((it) => {
+        if (["QUEUED", "RUNNING"].includes(String(it.print_status || "").toUpperCase())) {
+          pollPrintJob(it.request_no);
+        }
+      });
+
+      if (!dt) {
+        dt = mountDataTable($("#pr-dt"), {
+          stateKey: "print_center",
+          pageSize: 30,
+          totalLabel: "文件打印申请",
+          searchPlaceholder: "搜索单号 / 标题 / 文件名 / 申请人 / 用途…",
+          searchKeys: ["request_no", "title", "file_name", "applicant_name", "project_code", "purpose"],
+          rowKey: (r) => r.request_no,
+          columns: [
+            {
+              key: "request_no",
+              label: "申请单号",
+              render: (r) =>
+                CellStack(
+                  `<button type="button" class="cell-link" data-pr-view="${esc(r.request_no)}">${esc(r.request_no)}</button>`,
+                  esc((r.created_at || "").slice(5, 16)),
+                  { maxWidth: "148px", mono: true, title: `${r.request_no} · ${r.created_at || ""}` }
+                ),
+            },
+            {
+              key: "title",
+              label: "打印文件",
+              render: (r) =>
+                CellStack(esc(r.title || "-"), esc(r.file_name || "-"), {
+                  maxWidth: "220px",
+                  title: [r.title, r.file_name, r.purpose ? `用途：${r.purpose}` : ""].filter(Boolean).join(" | "),
+                }),
+            },
+            {
+              key: "project_code",
+              label: "项目",
+              render: (r) => (r.project_code ? Chip(r.project_code, "neutral", "caption") : `<span class="muted">-</span>`),
+            },
+            {
+              key: "copies",
+              label: "页数 / 份数",
+              sortVal: (r) => Number(r.page_count || 0) * Number(r.copies || 1),
+              render: (r) =>
+                `<span class="tabular-nums">${r.page_count ? `${r.page_count}页` : "未知"} × <b>${r.copies || 1}份</b></span><div class="muted" style="font-size:11px;">${_fmtFileSize(r.file_size)}</div>`,
+            },
+            {
+              key: "applicant_name",
+              label: "申请人",
+              render: (r) => CellStack(esc(r.applicant_name || "-"), esc(r.applicant_dept || "-"), { maxWidth: "110px" }),
+            },
+            {
+              key: "status",
+              label: "审批状态",
+              filterVal: (r) =>
+                r.status === "PENDING" ? "待审批" : r.status === "APPROVED" ? "已批准" : r.status === "REJECTED" ? "已驳回" : "已取消",
+              render: (r) => _printApprovalChip(r.status),
+            },
+            {
+              key: "print_status",
+              label: "出纸状态",
+              filterVal: (r) =>
+                Number(r.print_count || 0) > 0 || r.print_status === "PRINTED"
+                  ? "已出纸"
+                  : r.print_status === "FAILED"
+                  ? "出纸失败"
+                  : ["QUEUED", "RUNNING"].includes(r.print_status)
+                  ? "打印中"
+                  : "未出纸",
+              render: (r) => _printJobChip(r),
+            },
+            {
+              key: "_ops",
+              label: "操作",
+              thClass: "ops",
+              tdClass: "ops",
+              filterable: false,
+              render: (r) => {
+                const isMine = Number(r.applicant_id) === Number(state.user?.id);
+                const canPrint = r.status === "APPROVED" && (isAdmin() || (isMine && Number(r.print_count || 0) === 0));
+                const isBusy = ["QUEUED", "RUNNING"].includes(String(r.print_status || "").toUpperCase());
+                let primaryBtn = "";
+                if (isAdmin() && r.status === "PENDING") {
+                  primaryBtn = `<button type="button" class="btn btn-xs btn-primary" data-pr-review="${esc(r.request_no)}">审核</button>`;
+                } else if (canPrint && !isBusy) {
+                  const lbl = Number(r.print_count || 0) > 0 ? "补打" : "打印";
+                  primaryBtn = `<button type="button" class="btn btn-xs btn-tonal" data-pr-print="${esc(r.request_no)}" data-tip="发送至内网实体打印机出纸">${ICONS.printer}<span>${lbl}</span></button>`;
+                } else if (r.status === "PENDING" && isMine) {
+                  primaryBtn = `<button type="button" class="btn btn-xs" data-pr-cancel="${esc(r.request_no)}">撤回</button>`;
+                }
+                return `
+                  <div class="row-ops">
+                    ${primaryBtn}
+                    <a class="btn-icon-sm" href="javascript:void(0)" data-auth-href="/api/print-requests/${encodeURIComponent(r.request_no)}/pdf" data-auth-mode="open" data-auth-name="${esc(r.file_name || `${r.request_no}.pdf`)}" data-tip="在线预览 PDF 原件">${ICONS.fileText}</a>
+                    <button type="button" class="btn-icon-sm" data-pr-view="${esc(r.request_no)}" data-tip="查看详情与全链路追溯日志">${ICONS.eye}</button>
+                  </div>`;
+              },
+            },
+          ],
+          rows: curItems,
+          onAfterRender: (bodyEl) => {
+            bodyEl.querySelectorAll("[data-pr-view]").forEach((el) => {
+              el.onclick = () => {
+                const row = curItems.find((x) => x.request_no === el.dataset.prView);
+                if (row) openDetailDrawer(row);
+              };
+            });
+            bodyEl.querySelectorAll("[data-pr-review]").forEach((btn) => {
+              btn.onclick = () => {
+                const row = curItems.find((x) => x.request_no === btn.dataset.prReview);
+                if (row) openReviewModal(row);
+              };
+            });
+            bodyEl.querySelectorAll("[data-pr-print]").forEach((btn) => {
+              btn.onclick = () => {
+                const row = curItems.find((x) => x.request_no === btn.dataset.prPrint);
+                if (row) triggerPrint(row, btn);
+              };
+            });
+            bodyEl.querySelectorAll("[data-pr-cancel]").forEach((btn) => {
+              btn.onclick = () => {
+                const row = curItems.find((x) => x.request_no === btn.dataset.prCancel);
+                if (row) doCancel(row, btn);
+              };
+            });
+          },
+        });
+      } else {
+        dt.setRows(curItems, { clearFilters: true });
+      }
+    }
+
+    $("#pr-go").onclick = loadData;
+    $("#pr-status").onchange = loadData;
+    $("#pr-proj").onchange = loadData;
+    $("#pr-ref").onclick = loadData;
+    $("#pr-new").onclick = () => openNewPrintReqModal(curLimits, loadData);
+
+    await loadData();
+    return clearAllPolls;
+  }
+
   PMCS.views = Object.assign(PMCS.views || {}, {
     inventory: viewInventory,
     picking: viewPicking,
+    printCenter: viewPrintCenter,
     reservations: viewReservations,
     sapPicking: () => viewSapAndUnposted("sap-picking"),
     unposted: () => viewSapAndUnposted("unposted"),

@@ -5,6 +5,7 @@
     "dashboard",
     "inventory",
     "picking",
+    "print-center",
     "rpa-monitor",
     "reservations",
     "sap-picking",
@@ -718,7 +719,7 @@
     if (isAdmin()) return true;
     const perms = state.user.permissions;
     if (Array.isArray(perms)) return perms.includes(mod);
-    return ["inventory", "picking"].includes(mod);
+    return ["inventory", "picking", "print-center"].includes(mod);
   }
 
   function canAccessRoute(route) {
@@ -733,6 +734,7 @@
       "dashboard",
       "inventory",
       "picking",
+      "print-center",
       "rpa-monitor",
       "reservations",
       "sap-picking",

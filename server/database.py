@@ -371,6 +371,48 @@ CREATE TABLE IF NOT EXISTS admin_audit_log (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_log(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS print_request (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_no TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    project_code TEXT DEFAULT '',
+    file_name TEXT NOT NULL,
+    pdf_path TEXT NOT NULL,
+    file_size INTEGER NOT NULL DEFAULT 0,
+    page_count INTEGER NOT NULL DEFAULT 0,
+    copies INTEGER NOT NULL DEFAULT 1,
+    purpose TEXT DEFAULT '',
+    applicant_id INTEGER NOT NULL,
+    applicant_name TEXT NOT NULL,
+    applicant_dept TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    approver_id INTEGER DEFAULT 0,
+    approver_name TEXT DEFAULT '',
+    approve_note TEXT DEFAULT '',
+    approved_at TEXT DEFAULT '',
+    print_status TEXT NOT NULL DEFAULT 'NONE',
+    print_count INTEGER NOT NULL DEFAULT 0,
+    last_printer TEXT DEFAULT '',
+    last_printed_by TEXT DEFAULT '',
+    last_printed_at TEXT DEFAULT '',
+    last_print_error TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_print_req_status ON print_request(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_print_req_applicant ON print_request(applicant_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS print_request_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_no TEXT NOT NULL,
+    action_type TEXT NOT NULL,
+    operator_id INTEGER DEFAULT 0,
+    operator_name TEXT NOT NULL DEFAULT '',
+    detail TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_print_log_no ON print_request_log(request_no, id DESC);
 """
 
 

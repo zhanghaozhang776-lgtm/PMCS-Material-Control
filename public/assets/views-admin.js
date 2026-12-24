@@ -34,6 +34,7 @@
     dashboard: { label: "概览看板", group: "日常" },
     inventory: { label: "物料库存", group: "日常" },
     picking: { label: "领料提单", group: "日常" },
+    "print-center": { label: "文件打印", group: "日常" },
     reservations: { label: "项目预留", group: "日常" },
     "sap-picking": { label: "SAP 领料", group: "协同" },
     unposted: { label: "未过账卡单", group: "协同" },

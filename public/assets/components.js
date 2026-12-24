@@ -1711,6 +1711,7 @@
       { id: "dashboard", label: "概览看板", group: "日常业务", ic: ICONS.dashboard },
       { id: "inventory", label: "物料库存详情", group: "日常业务", ic: ICONS.inventory },
       { id: "picking", label: "领料申请与提单", group: "日常业务", ic: ICONS.picking },
+      { id: "print-center", label: "文件打印申请", group: "日常业务", ic: ICONS.printer },
       { id: "reservations", label: "项目预留调控", group: "日常业务", ic: ICONS.reservations },
       {
         id: hasPerm("unposted") ? "unposted" : "sap-picking",

@@ -123,15 +123,21 @@ def _aggregate_by_pick_no(
             ((r.get("material_doc") or "").strip() for r in non_deleted if (r.get("material_doc") or "").strip()),
             "",
         )
-        # 按 (sap_code, storage_loc) 聚合实际过账数量 posted_qty，防止部分过账时多扣项目预留
+        # 按 (sap_code, storage_loc) 聚合实际过账数量 posted_qty，防止部分过账时多扣项目预留，并支持行级自动核销
         posted_qty_by_item: dict[tuple[str, str], float] = {}
+        posted_items: set[tuple[str, str]] = set()
+        posted_doc_by_item: dict[tuple[str, str], str] = {}
         flow_tags: set[str] = set()
         for r in non_deleted:
             if (r.get("posted_flag") or "").strip().upper() == "X":
                 k_item = (str(r.get("sap_code") or "").strip(), str(r.get("storage_loc") or "").strip())
+                posted_items.add(k_item)
                 pq = float(r.get("posted_qty") or 0)
                 if pq > 0:
                     posted_qty_by_item[k_item] = round(posted_qty_by_item.get(k_item, 0.0) + pq, 4)
+                mdoc_r = (r.get("material_doc") or "").strip()
+                if mdoc_r and k_item not in posted_doc_by_item:
+                    posted_doc_by_item[k_item] = mdoc_r
             hr = str(r.get("header_remark") or "")
             for m_tag in _PMCS_FLOW_RE.findall(hr):
                 if m_tag:
@@ -143,6 +149,8 @@ def _aggregate_by_pick_no(
             "all_closed": all_closed,
             "material_doc": mat_doc or pick_no,
             "posted_qty_by_item": posted_qty_by_item,
+            "posted_items": posted_items,
+            "posted_doc_by_item": posted_doc_by_item,
             "flow_tags": flow_tags,
         }
     return result
@@ -294,9 +302,12 @@ def sync_approval_from_picking_records() -> dict:
                     stats["skipped"] += 1
                 continue
 
-            # [优先 1] SAP 已过账发料（posted_flag='X'）→ 即使已有 PDF 也自动核销放行单并核减项目预留
-            if info["all_posted"]:
-                final_doc = (p.get("sap_doc_no") or "").strip() or info["material_doc"] or pick_no
+            # [优先 1] SAP 已过账发料（整单全过账，或该明细行已标 posted_flag='X'）→ 自动核销放行单并核减项目预留
+            item_key = (str(p["sap_code"] or "").strip(), str(p["storage_loc"] or "").strip())
+            item_posted = item_key in (info.get("posted_items") or set())
+            if info["all_posted"] or item_posted:
+                item_doc = (info.get("posted_doc_by_item") or {}).get(item_key, "")
+                final_doc = (p.get("sap_doc_no") or "").strip() or item_doc or info["material_doc"] or pick_no
                 conn.execute(
                     "UPDATE issue_permit SET status='SUCCESS', sap_approval_status='批准', sap_doc_no=?, sap_error_msg='', updated_at=? WHERE permit_no=?",
                     (final_doc, ts, p["permit_no"]),
@@ -310,15 +321,31 @@ def sync_approval_from_picking_records() -> dict:
                     """,
                     (final_doc, p["permit_no"], batch_id or p["permit_no"], p["sap_code"], p["storage_loc"]),
                 )
-                conn.execute(
-                    """
-                    UPDATE sap_rpa_queue
-                    SET status='SUCCESS', approval_status='批准', sap_doc_no=?,
-                        step_msg='SAP 已过账发料，系统自动核销', finished_at=COALESCE(NULLIF(finished_at,''), ?), updated_at=?
-                    WHERE permit_no=? OR sap_pick_no=? OR (? != '' AND batch_id=?)
-                    """,
-                    (final_doc, ts, ts, p["permit_no"], pick_no, batch_id, batch_id),
-                )
+                if info["all_posted"]:
+                    conn.execute(
+                        """
+                        UPDATE sap_rpa_queue
+                        SET status='SUCCESS', approval_status='批准', sap_doc_no=?,
+                            step_msg='SAP 已过账发料，系统自动核销', finished_at=COALESCE(NULLIF(finished_at,''), ?), updated_at=?
+                        WHERE permit_no=? OR sap_pick_no=? OR (? != '' AND batch_id=?)
+                        """,
+                        (final_doc, ts, ts, p["permit_no"], pick_no, batch_id, batch_id),
+                    )
+                else:
+                    rem_open = conn.execute(
+                        "SELECT COUNT(*) FROM issue_permit WHERE ((? != '' AND rpa_batch_id=?) OR permit_no=?) AND status NOT IN ('SUCCESS', 'CANCELLED', 'EXPIRED')",
+                        (batch_id, batch_id, p["permit_no"]),
+                    ).fetchone()[0]
+                    if int(rem_open or 0) == 0:
+                        conn.execute(
+                            """
+                            UPDATE sap_rpa_queue
+                            SET status='SUCCESS', approval_status='批准', sap_doc_no=?,
+                                step_msg='SAP 已过账发料，系统自动核销', finished_at=COALESCE(NULLIF(finished_at,''), ?), updated_at=?
+                            WHERE permit_no=? OR sap_pick_no=? OR (? != '' AND batch_id=?)
+                            """,
+                            (final_doc, ts, ts, p["permit_no"], pick_no, batch_id, batch_id),
+                        )
                 resv = conn.execute(
                     "SELECT * FROM project_reservation WHERE UPPER(project_code)=UPPER(?) AND sap_code=? AND storage_loc=?",
                     (p["project_code"], p["sap_code"], p["storage_loc"]),
@@ -326,10 +353,7 @@ def sync_approval_from_picking_records() -> dict:
                 if resv and float(resv["remaining_qty"]) > 0:
                     # 优先按 SAP 实际过账数量 posted_qty 核减预留，避免部分发料时按申请量多扣项目预留
                     posted_map = info.get("posted_qty_by_item") or {}
-                    actual_posted = float(
-                        posted_map.get((str(p["sap_code"] or "").strip(), str(p["storage_loc"] or "").strip()), 0.0)
-                        or 0.0
-                    )
+                    actual_posted = float(posted_map.get(item_key, 0.0) or 0.0)
                     req_q = float(p["req_qty"] or 0)
                     deduct_base = min(req_q, actual_posted) if actual_posted > 0 else req_q
                     deduct = min(float(resv["remaining_qty"]), deduct_base)
