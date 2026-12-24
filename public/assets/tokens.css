@@ -78,6 +78,7 @@
   --color-stat-card-icon-background: #f8fafc;
   --color-surface-elevated: #ffffff;
   --color-surface-subtle: #f8fafc;
+  --color-surface-secondary: #f8fafc;
 
   /* Semantic Text */
   --color-text-primary: #0f172a;
@@ -244,6 +245,7 @@
   --color-stat-card-icon-background: #262626;
   --color-surface-elevated: #222224;
   --color-surface-subtle: #171717;
+  --color-surface-secondary: #171717;
 
   /* Semantic Text (Dark) */
   --color-text-primary: #fafafa;

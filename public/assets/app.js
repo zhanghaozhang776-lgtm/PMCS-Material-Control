@@ -373,10 +373,21 @@
 
   let _routeSeq = 0;
   let _metaSeq = 0;
+  let _currentRouteCleanup = null;
+
+  function _runRouteCleanup() {
+    if (typeof _currentRouteCleanup === "function") {
+      try {
+        _currentRouteCleanup();
+      } catch (_) {}
+    }
+    _currentRouteCleanup = null;
+  }
 
   async function renderRoute() {
     if (!state.user) return;
     const mySeq = ++_routeSeq;
+    _runRouteCleanup();
     if (PMCS.views && typeof PMCS.views.stopRpaMonitorTimer === "function") {
       PMCS.views.stopRpaMonitorTimer();
     }
@@ -423,8 +434,16 @@
         mn.classList.remove("bui-view-in");
         delete mn.dataset.manualEnter;
       }
-      await fn();
-      if (mySeq !== _routeSeq) return;
+      const cleanupFn = await fn();
+      if (mySeq !== _routeSeq) {
+        if (typeof cleanupFn === "function") {
+          try { cleanupFn(); } catch (_) {}
+        }
+        return;
+      }
+      if (typeof cleanupFn === "function") {
+        _currentRouteCleanup = cleanupFn;
+      }
       if (mn) {
         if (typeof enhanceCheckboxes === "function") enhanceCheckboxes(mn);
         if (mn.dataset.manualEnter !== "1" && !(PMCS.motion && PMCS.motion.prefersReducedMotion())) {

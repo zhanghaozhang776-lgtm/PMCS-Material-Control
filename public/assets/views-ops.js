@@ -1771,31 +1771,6 @@
 
     const canConfirmRole = isAdmin() || state.user?.role === "WAREHOUSE";
 
-    async function handleConfirmFlow(r, triggerBtn = null) {
-      const docNo = await openPromptModal({
-        title: "确认过账核销",
-        message: `确认对流程单 ${r.flow_no}（共 ${r.lines.length} 项物料）执行过账核销并核减项目预留吗？`,
-        label: "SAP 领料凭证号（可选）",
-        placeholder: "留空默认标记整单已过账核销",
-        required: false,
-        confirmText: "确认核销",
-      });
-      if (docNo === null) return;
-      await withButtonLock(triggerBtn, async () => {
-        try {
-          const url = r.isBatch
-            ? `/api/permits/batch/${encodeURIComponent(r.batchId)}/confirm-issued`
-            : `/api/permits/${encodeURIComponent(r.lines[0].permit_no)}/confirm-issued`;
-          await api(url, { method: "POST", body: { sap_doc_no: docNo } });
-          toast(`流程单 ${r.flow_no} 已确认过账核销`, "ok");
-          closeDrawer();
-          await loadData();
-        } catch (err) {
-          toast(err.message, "error");
-        }
-      }, "核销中…");
-    }
-
     async function handleCancelFlow(r, triggerBtn = null) {
       const ok = await openConfirmModal({
         title: "取消领料流程单",
@@ -1876,6 +1851,7 @@
             ${sapNo ? renderSapPickPdfButtons(sapNo, !!(r.sap_pdf_path || r.has_pdf), r.lines[0]?.plant || state.sapDefaults?.default_plant || "3300", canExportPdf, r.sap_approval_status) : ""}
           </div></div>
         </div>
+        ${!isTerminal && canExportPdf && r.flowStatus !== "DRAFT" ? `<div style="margin:10px 0 6px;padding:8px 12px;border-radius:8px;background:var(--color-status-blue-bg);color:var(--color-status-blue-fg);font-size:12px;">自动核销说明：仓库在 SAP 完成过账发货并同步《物料数据汇总》后，系统将自动完成核销并核减项目预留，无需手动核销。</div>` : ""}
         ${r.sap_error_msg ? `<div class="dr-sec-title">SAP 异常详情</div><div class="dr-err-box">${esc(r.sap_error_msg)}</div>` : ""}
         <div class="dr-sec-title"><span>物料明细（共 ${r.lines.length} 项）</span></div>
         <div class="tbl-shell"><div class="tbl-in">
@@ -1917,11 +1893,9 @@
       });
       if (dr && dr.bodyEl) bindSapPickPdfButtons(dr.bodyEl, loadData);
       if (dr && dr.footEl) {
-        const okBtn = dr.footEl.querySelector("#dr-pf-ok");
         const canBtn = dr.footEl.querySelector("#dr-pf-can");
         const pdfBtn = dr.footEl.querySelector("#dr-pf-pdf");
         const dispBtn = dr.footEl.querySelector("#dr-pf-dispatch");
-        if (okBtn) okBtn.onclick = () => handleConfirmFlow(r, okBtn);
         if (canBtn) canBtn.onclick = () => handleCancelFlow(r, canBtn);
         if (pdfBtn) pdfBtn.onclick = () => openUploadPermitPdfModal(r, () => { closeDrawer(); loadData(); });
         if (dispBtn) dispBtn.onclick = () => handleDispatchFlow(r, dispBtn);
@@ -2097,13 +2071,6 @@
         btn.onclick = () => {
           const r = allFlows.find((x) => x.flow_no === btn.dataset.pfDispatch);
           if (r) handleDispatchFlow(r, btn);
-        };
-      });
-
-      bodyEl.querySelectorAll("[data-pf-ok]").forEach((btn) => {
-        btn.onclick = () => {
-          const r = allFlows.find((x) => x.flow_no === btn.dataset.pfOk);
-          if (r) handleConfirmFlow(r, btn);
         };
       });
 
@@ -5003,10 +4970,18 @@
       );
     };
 
+    const calcTotalSheets = (flist, fallbackPages, fallbackCopies) => {
+      if (Array.isArray(flist) && flist.length) {
+        return flist.reduce((acc, f) => acc + Number(f.page_count || 0) * Number(f.copies || 1), 0);
+      }
+      return Number(fallbackPages || 0) * Number(fallbackCopies || 1);
+    };
+
     const openReviewModal = (row) => {
       const flist = Array.isArray(row.files) && row.files.length
         ? row.files
         : [{ id: 0, file_seq: 1, file_name: row.file_name, page_count: row.page_count, copies: row.copies, file_size: row.file_size }];
+      const totalSheets = calcTotalSheets(flist, row.page_count, row.copies);
       const m = openModal({
         title: `审核文件打印申请 · ${row.request_no}`,
         subtitle: `申请人：${row.applicant_name}${row.applicant_dept ? ` (${row.applicant_dept})` : ""} · 提交于 ${(row.created_at || "").slice(0, 16)}`,
@@ -5014,7 +4989,7 @@
         body: `
           <div class="dr-kv-grid" style="margin-bottom:12px;">
             <div class="dr-kv full"><small>申请标题</small><b>${esc(row.title)}</b></div>
-            <div class="dr-kv"><small>附件数量 / 总页数 / 总大小</small><b class="tabular-nums">${flist.length} 个 PDF · 共 ${row.page_count || "?"} 页 · ${_fmtFileSize(row.file_size)}</b></div>
+            <div class="dr-kv"><small>附件数 / 总页数 / 预计出纸</small><b class="tabular-nums">${flist.length} 个 PDF · 共 ${row.page_count || "?"} 页${totalSheets > 0 ? ` · <span style="color:var(--color-accent-600);">预计出纸 ${totalSheets} 张</span>` : ""}</b><div class="muted" style="font-size:11.5px;">文件合计 ${_fmtFileSize(row.file_size)}</div></div>
             <div class="dr-kv"><small>关联项目</small><div>${row.project_code ? Chip(row.project_code, "blue", "caption") : "<span class='muted'>未指定</span>"}</div></div>
             <div class="dr-kv full"><small>打印用途 / 说明</small><span>${esc(row.purpose || "无")}</span></div>
           </div>
@@ -5153,7 +5128,7 @@
             <div class="dr-kv full"><small>申请标题</small><b>${esc(detail.title)}</b></div>
             <div class="dr-kv"><small>申请人 / 部门</small><span>${esc(detail.applicant_name)}${detail.applicant_dept ? ` · ${esc(detail.applicant_dept)}` : ""}</span></div>
             <div class="dr-kv"><small>关联项目</small><div>${detail.project_code ? Chip(detail.project_code, "blue", "caption") : "<span class='muted'>未指定</span>"}</div></div>
-            <div class="dr-kv"><small>附件总数 / 合计页数 / 总大小</small><b class="tabular-nums">${files.length || 1} 个 PDF · 共 ${detail.page_count || "?"} 页 · ${_fmtFileSize(detail.file_size)}</b></div>
+            <div class="dr-kv"><small>附件数 / 页数 / 预计出纸</small><b class="tabular-nums">${files.length || 1} 个 PDF · 共 ${detail.page_count || "?"} 页${calcTotalSheets(files, detail.page_count, detail.copies) > 0 ? ` · 预计 ${calcTotalSheets(files, detail.page_count, detail.copies)} 张` : ""}</b><div class="muted" style="font-size:11.5px;">${_fmtFileSize(detail.file_size)}</div></div>
             <div class="dr-kv"><small>整单出纸状态</small><div>${_printJobChip(Object.assign({}, detail, { files, printed_files: files.filter((f) => Number(f.print_count || 0) > 0 || f.print_status === "PRINTED").length, failed_files: files.filter((f) => f.print_status === "FAILED").length }))}</div></div>
             <div class="dr-kv full"><small>打印用途 / 备注</small><span>${esc(detail.purpose || "无")}</span></div>
             <div class="dr-kv"><small>审批人 / 审批时间</small><span>${esc(detail.approver_name || "-")}${detail.approved_at ? ` · ${esc(detail.approved_at.slice(0, 16))}` : ""}</span></div>
@@ -5310,13 +5285,14 @@
             },
             {
               key: "copies",
-              label: "页数 / 份数",
-              sortVal: (r) => Number(r.page_count || 0),
+              label: "页数 / 耗纸",
+              sortVal: (r) => calcTotalSheets(r.files, r.page_count, r.copies),
               render: (r) => {
                 const flist = r.files || [];
+                const sheets = calcTotalSheets(flist, r.page_count, r.copies);
                 const uniqCp = new Set(flist.map((x) => Number(x.copies || 1)));
                 const cpTxt = flist.length > 1 && uniqCp.size > 1 ? "逐份设定" : `${r.copies || 1}份`;
-                return `<span class="tabular-nums">${r.page_count ? `共${r.page_count}页` : "未知"} · <b>${cpTxt}</b></span><div class="muted" style="font-size:11px;">${_fmtFileSize(r.file_size)}</div>`;
+                return `<span class="tabular-nums">${r.page_count ? `共${r.page_count}页` : "未知"} · <b>${cpTxt}</b></span><div class="muted" style="font-size:11px;">${sheets > 0 ? `预计 ${sheets} 张 · ` : ""}${_fmtFileSize(r.file_size)}</div>`;
               },
             },
             {

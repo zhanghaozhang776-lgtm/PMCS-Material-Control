@@ -563,10 +563,14 @@ input[type="date"], input[type="search"], input[type="url"], select, textarea, .
 }
 textarea { height: auto; min-height: 90px; padding: 8px 10px; resize: vertical; line-height: 1.55; }
 select, .sel {
-  appearance: none; -webkit-appearance: none; -moz-appearance: none; padding-right: 30px; cursor: pointer;
+  appearance: none !important; -webkit-appearance: none !important; -moz-appearance: none !important;
+  padding-right: 30px; cursor: pointer;
+  background-color: var(--color-background-primary-default);
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23737373' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   background-repeat: no-repeat; background-position: right 9px center; background-size: 15px;
 }
+select::-ms-expand { display: none; }
+select::picker-icon { display: none; }
 input:focus, select:focus, textarea:focus, .in:focus, .sel:focus {
   border-color: var(--color-border-focus-ring);
   box-shadow: 0 0 0 3px rgba(43, 127, 255, 0.16);
@@ -1396,21 +1400,21 @@ th:hover .col-flt-btn .ic, .col-flt-btn:hover .ic, .col-flt-btn.active .ic { opa
   background: var(--bui-backdrop-modal);
   display: flex; align-items: flex-start; justify-content: center;
   padding: 6vh 16px; overflow-y: auto;
-  animation: buiFadeIn 300ms ease-out both;
+  animation: buiFadeIn 150ms ease-out both;
 }
 .bui-modal-backdrop.leaving, .modal-mask.leaving,
 .bui-modal-backdrop[data-exiting="true"], .modal-mask[data-exiting="true"] {
-  animation: buiFadeOut 300ms ease-out forwards; pointer-events: none;
+  animation: buiFadeOut 200ms ease-out forwards; pointer-events: none;
 }
 .bui-modal, .modal {
   position: relative; width: 100%; max-width: 540px;
-  background: var(--color-background-primary-default);
+  background: var(--color-background-primary-default, #ffffff) !important;
   color: var(--color-text-primary);
   border: 1px solid var(--color-border-card);
   border-radius: 20px;
   padding: 24px 26px;
   box-shadow: var(--shadow-modal);
-  animation: buiModalIn 200ms var(--ease-bui-modal) both;
+  animation: buiModalIn 140ms var(--ease-bui-modal) both;
 }
 .bui-modal-sm { max-width: 440px; }
 .bui-modal-wide, .modal-wide { max-width: 880px; }
@@ -1448,23 +1452,23 @@ th:hover .col-flt-btn .ic, .col-flt-btn:hover .ic, .col-flt-btn.active .ic { opa
 .bui-drawer-backdrop {
   position: fixed; inset: 0; z-index: 280;
   background: var(--bui-backdrop-drawer);
-  animation: buiFadeIn 300ms ease-out both;
+  animation: buiFadeIn 150ms ease-out both;
 }
 .bui-drawer-backdrop.leaving,
 .bui-drawer-backdrop[data-exiting="true"] {
-  animation: buiFadeOut 300ms ease-out forwards; pointer-events: none;
+  animation: buiFadeOut 200ms ease-out forwards; pointer-events: none;
 }
 
 .bui-drawer {
   position: fixed; top: 12px; right: 12px; bottom: 12px; z-index: 281;
   width: min(480px, calc(100vw - 24px));
-  background: var(--color-background-primary-default);
+  background: var(--color-background-primary-default, #ffffff) !important;
   color: var(--color-text-primary);
   border: 1px solid var(--color-border-card);
   border-radius: 20px;
   box-shadow: var(--shadow-modal);
   display: flex; flex-direction: column; overflow: hidden;
-  animation: buiDrawerIn 200ms var(--ease-bui-modal) both;
+  animation: buiDrawerIn 140ms var(--ease-bui-modal) both;
 }
 .bui-drawer-sm { width: min(360px, calc(100vw - 24px)); }
 .bui-drawer-md { width: min(480px, calc(100vw - 24px)); }
