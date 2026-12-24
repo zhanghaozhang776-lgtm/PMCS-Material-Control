@@ -4615,9 +4615,11 @@ def download_permit_sap_excel(permit_no: str, user: dict = Depends(require_modul
     )
 
 
-# ==================== General PDF Print Approval & Traceability Center (文件打印申请与审批) ====================
+# ==================== General PDF Print Approval & Traceability Center (文件打印申请与审批 · 支持一单多 PDF) ====================
+_PRINT_REQ_DESIGNER_MAX_FILES = 10
 _PRINT_REQ_DESIGNER_MAX_MB = 20
 _PRINT_REQ_DESIGNER_MAX_PAGES = 50
+_PRINT_REQ_ADMIN_MAX_FILES = 20
 _PRINT_REQ_ADMIN_MAX_MB = 50
 _PRINT_REQ_ADMIN_MAX_PAGES = 200
 _PRINT_REQ_MAX_COPIES = 5
@@ -4662,7 +4664,6 @@ def _count_pdf_pages(raw: bytes) -> int:
     if pages_counts:
         return max(pages_counts)
 
-    # 扫描对象流（仅当未压缩区未找到 /Type /Pages 时）
     re_stream = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.S)
     scanned_streams = 0
     for sm in re_stream.finditer(raw):
@@ -4671,7 +4672,6 @@ def _count_pdf_pages(raw: bytes) -> int:
         chunk = sm.group(1)
         if len(chunk) > 2 * 1024 * 1024:
             continue
-        # 快速过滤仅尝试看似 zlib 头部的流（0x78 ...）
         if len(chunk) < 6 or chunk[0] != 0x78:
             continue
         scanned_streams += 1
@@ -4702,26 +4702,26 @@ def _next_print_request_no(conn) -> str:
     return f"{prefix}{seq:04d}"
 
 
-def _enqueue_print_request_job(request_no: str, copies: int, actor: str) -> dict:
-    """将已审批通过的文件打印申请单入队至远端物理打印机直打队列（复用 skzb39 现有打印通道）"""
+def _enqueue_print_request_job(job_key: str, copies: int, actor: str, label: str = "") -> dict:
+    """将已审批通过的 PDF 附件入队至远端物理打印机直打队列（复用 skzb39 现有打印通道，按入队顺序出纸）"""
     ts = now_str()
     now_ts = time.time()
     n_copies = max(1, min(_PRINT_REQ_MAX_COPIES, int(copies or 1)))
     with _PAPER_PRINT_LOCK:
-        cur = _PAPER_PRINT_JOBS.get(request_no)
+        cur = _PAPER_PRINT_JOBS.get(job_key)
         if cur and cur.get("status") in ("QUEUED", "RUNNING"):
             cur_age = now_ts - float(cur.get("updated_ts") or cur.get("requested_ts") or 0)
             if cur_age < 180.0:
                 return dict(cur)
         job = {
-            "pick_no": request_no,
+            "pick_no": job_key,
             "plant": "3300",
             "copies": n_copies,
             "need_fetch_pdf": False,
             "is_print_request": True,
             "status": "QUEUED",
             "printer_name": "",
-            "message": f"已下发至内网实体打印机（{n_copies} 份），预计 3~5 秒出纸...",
+            "message": f"已下发{label}至内网实体打印机（{n_copies} 份），预计 3~5 秒出纸...",
             "error": "",
             "requested_by": actor,
             "requested_at": ts,
@@ -4729,8 +4729,90 @@ def _enqueue_print_request_job(request_no: str, copies: int, actor: str) -> dict
             "updated_at": ts,
             "updated_ts": now_ts,
         }
-        _PAPER_PRINT_JOBS[request_no] = job
+        _PAPER_PRINT_JOBS[job_key] = job
         return dict(job)
+
+
+def _sync_parent_print_status_from_files(conn, request_no: str, ts: str, prn: str = "", actor_name: str = "") -> None:
+    """根据子表 print_request_file 的最新状态自动汇总父单 print_request 的 print_status / print_count / 错误摘要"""
+    frows = conn.execute(
+        "SELECT * FROM print_request_file WHERE request_no = ? ORDER BY file_seq ASC",
+        (request_no,),
+    ).fetchall()
+    if not frows:
+        return
+    statuses = [str(f["print_status"] or "NONE").upper() for f in frows]
+    counts = [int(f["print_count"] or 0) for f in frows]
+    min_cnt = min(counts) if counts else 0
+
+    if any(s == "RUNNING" for s in statuses):
+        agg_st = "RUNNING"
+    elif any(s == "QUEUED" for s in statuses):
+        agg_st = "QUEUED"
+    elif any(s == "FAILED" for s in statuses):
+        agg_st = "FAILED"
+    elif all(s == "PRINTED" for s in statuses) and min_cnt > 0:
+        agg_st = "PRINTED"
+    elif any(c > 0 for c in counts):
+        agg_st = "PARTIAL"
+    else:
+        agg_st = "NONE"
+
+    err_parts = [
+        f"#{f['file_seq']} {f['file_name']}: {f['last_print_error']}"
+        for f in frows
+        if str(f["print_status"] or "").upper() == "FAILED" and (f["last_print_error"] or "").strip()
+    ]
+    agg_err = "；".join(err_parts[:3])
+    last_prn = prn or next((str(f["last_printer"]) for f in reversed(frows) if f["last_printer"]), "")
+    last_by = actor_name or next((str(f["last_printed_by"]) for f in reversed(frows) if f["last_printed_by"]), "")
+    last_at = max((str(f["last_printed_at"] or "") for f in frows), default="")
+
+    conn.execute(
+        """
+        UPDATE print_request
+        SET print_status = ?, print_count = ?,
+            last_printer = COALESCE(NULLIF(?, ''), last_printer),
+            last_printed_by = COALESCE(NULLIF(?, ''), last_printed_by),
+            last_printed_at = COALESCE(NULLIF(?, ''), last_printed_at),
+            last_print_error = ?, updated_at = ?
+        WHERE request_no = ?
+        """,
+        (agg_st, min_cnt, last_prn, last_by, last_at, agg_err, ts, request_no),
+    )
+
+
+def _get_request_files_in_conn(conn, request_no: str) -> list[dict]:
+    rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM print_request_file WHERE request_no = ? ORDER BY file_seq ASC",
+            (request_no,),
+        ).fetchall()
+    ]
+    if rows:
+        return rows
+    # 兜底兼容：若极端情况下父单存在而无子表行，构造只读视图
+    pr = conn.execute("SELECT * FROM print_request WHERE request_no = ?", (request_no,)).fetchone()
+    if not pr:
+        return []
+    return [{
+        "id": 0,
+        "request_no": pr["request_no"],
+        "file_seq": 1,
+        "job_key": pr["request_no"],
+        "file_name": pr["file_name"],
+        "pdf_path": pr["pdf_path"],
+        "file_size": pr["file_size"],
+        "page_count": pr["page_count"],
+        "copies": pr["copies"],
+        "print_status": pr["print_status"],
+        "print_count": pr["print_count"],
+        "last_printer": pr["last_printer"],
+        "last_printed_by": pr["last_printed_by"],
+        "last_printed_at": pr["last_printed_at"],
+        "last_print_error": pr["last_print_error"],
+    }]
 
 
 def _is_print_admin(user: dict) -> bool:
@@ -4763,8 +4845,12 @@ def list_print_requests(
             params.append(proj_u)
         if kw:
             like = f"%{kw}%"
-            sql += " AND (request_no LIKE ? OR title LIKE ? OR file_name LIKE ? OR applicant_name LIKE ? OR purpose LIKE ? OR project_code LIKE ?)"
-            params.extend([like, like, like, like, like, like])
+            sql += (
+                " AND (request_no LIKE ? OR title LIKE ? OR file_name LIKE ? OR applicant_name LIKE ? "
+                "OR purpose LIKE ? OR project_code LIKE ? "
+                "OR EXISTS (SELECT 1 FROM print_request_file pf WHERE pf.request_no = print_request.request_no AND pf.file_name LIKE ?))"
+            )
+            params.extend([like, like, like, like, like, like, like])
         sql += " ORDER BY CASE WHEN status='PENDING' THEN 0 ELSE 1 END ASC, id DESC LIMIT 1000"
         rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
         pending_cnt = int(
@@ -4776,19 +4862,54 @@ def list_print_requests(
             or 0
         )
 
-    # 合并内存中的实时打印进度，让列表状态与轮询保持同步
+        req_nos = [r["request_no"] for r in rows]
+        files_map: dict[str, list[dict]] = {}
+        for i in range(0, len(req_nos), 400):
+            chunk = req_nos[i : i + 400]
+            ph = ",".join("?" for _ in chunk)
+            for pf in conn.execute(
+                f"SELECT * FROM print_request_file WHERE request_no IN ({ph}) ORDER BY request_no ASC, file_seq ASC",
+                chunk,
+            ).fetchall():
+                files_map.setdefault(pf["request_no"], []).append(dict(pf))
+
+    # 合并内存中的实时打印进度与逐份完成统计
     with _PAPER_PRINT_LOCK:
         for r in rows:
-            job = _PAPER_PRINT_JOBS.get(r["request_no"])
-            if job and job.get("status") in ("QUEUED", "RUNNING"):
-                r["print_status"] = job["status"]
-                r["live_message"] = job.get("message") or ""
+            flist = files_map.get(r["request_no"]) or []
+            r["file_count"] = max(1, len(flist) if flist else int(r.get("file_count") or 1))
+            r["files"] = flist
+            done_files = 0
+            failed_files = 0
+            busy_files = 0
+            for f in flist:
+                job = _PAPER_PRINT_JOBS.get(f["job_key"])
+                if job and job.get("status") in ("QUEUED", "RUNNING"):
+                    f["print_status"] = job["status"]
+                    busy_files += 1
+                fst = str(f.get("print_status") or "NONE").upper()
+                if fst == "PRINTED" or int(f.get("print_count") or 0) > 0:
+                    done_files += 1
+                if fst == "FAILED":
+                    failed_files += 1
+            r["printed_files"] = done_files
+            r["failed_files"] = failed_files
+            if busy_files > 0:
+                r["print_status"] = "RUNNING" if any(f.get("print_status") == "RUNNING" for f in flist) else "QUEUED"
+                r["live_message"] = f"正在按顺序出纸（已完成 {done_files}/{len(flist)} 份）"
+            else:
+                # 兼容旧单无子表时的内存态
+                job_p = _PAPER_PRINT_JOBS.get(r["request_no"])
+                if job_p and job_p.get("status") in ("QUEUED", "RUNNING"):
+                    r["print_status"] = job_p["status"]
+                    r["live_message"] = job_p.get("message") or ""
 
     return {
         "items": rows,
         "pending_count": pending_cnt,
         "robot_online": _is_remote_robot_online(),
         "limits": {
+            "max_files": _PRINT_REQ_ADMIN_MAX_FILES if admin_flag else _PRINT_REQ_DESIGNER_MAX_FILES,
             "max_mb": _PRINT_REQ_ADMIN_MAX_MB if admin_flag else _PRINT_REQ_DESIGNER_MAX_MB,
             "max_pages": _PRINT_REQ_ADMIN_MAX_PAGES if admin_flag else _PRINT_REQ_DESIGNER_MAX_PAGES,
             "max_copies": _PRINT_REQ_MAX_COPIES,
@@ -4798,87 +4919,168 @@ def list_print_requests(
 
 @app.post("/api/print-requests")
 def create_print_request(
-    file: UploadFile = File(...),
+    files: Optional[list[UploadFile]] = File(default=None),
+    file: Optional[UploadFile] = File(default=None),
     title: str = Form(default=""),
     project_code: str = Form(default=""),
     copies: int = Form(default=1),
+    copies_json: str = Form(default=""),
     purpose: str = Form(default=""),
     user: dict = Depends(require_module("print-center")),
 ):
     admin_flag = _is_print_admin(user)
+    max_files = _PRINT_REQ_ADMIN_MAX_FILES if admin_flag else _PRINT_REQ_DESIGNER_MAX_FILES
     max_mb = _PRINT_REQ_ADMIN_MAX_MB if admin_flag else _PRINT_REQ_DESIGNER_MAX_MB
     max_pages = _PRINT_REQ_ADMIN_MAX_PAGES if admin_flag else _PRINT_REQ_DESIGNER_MAX_PAGES
 
-    orig_name = (file.filename or "document.pdf").strip()
-    if not orig_name.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="仅支持上传 PDF 文件（.pdf）")
+    upload_list: list[UploadFile] = []
+    if isinstance(files, (list, tuple)):
+        upload_list.extend(x for x in files if x is not None)
+    if file is not None and hasattr(file, "file"):
+        upload_list.append(file)
+    if not upload_list:
+        raise HTTPException(status_code=400, detail="请至少上传一个 PDF 文件")
+    if len(upload_list) > max_files:
+        hint = "文件数量过多，请联系管理员协助处理或分批提交" if not admin_flag else "请分批提交"
+        raise HTTPException(status_code=400, detail=f"单次申请最多上传 {max_files} 个 PDF（当前 {len(upload_list)} 个）。{hint}")
 
-    if copies < 1 or copies > _PRINT_REQ_MAX_COPIES:
+    copies_int = int(copies) if isinstance(copies, (int, float, str)) else 1
+    if copies_int < 1 or copies_int > _PRINT_REQ_MAX_COPIES:
         raise HTTPException(status_code=400, detail=f"单次打印份数必须在 1 ~ {_PRINT_REQ_MAX_COPIES} 份之间")
 
-    raw = file.file.read()
-    if not raw or not raw.lstrip().startswith(b"%PDF-"):
-        raise HTTPException(status_code=400, detail="上传文件不是有效的 PDF 文档（文件头校验失败）")
+    per_file_copies: list[int] = []
+    cj_str = copies_json.strip() if isinstance(copies_json, str) else ""
+    if cj_str:
+        try:
+            parsed_c = json.loads(cj_str)
+            if not isinstance(parsed_c, list) or len(parsed_c) != len(upload_list):
+                raise ValueError("长度不匹配")
+            for idx_c, cv in enumerate(parsed_c, 1):
+                ci = int(cv)
+                if ci < 1 or ci > _PRINT_REQ_MAX_COPIES:
+                    raise HTTPException(status_code=400, detail=f"第 {idx_c} 个文件的打印份数必须在 1 ~ {_PRINT_REQ_MAX_COPIES} 份之间")
+                per_file_copies.append(ci)
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=400, detail="逐文件份数参数格式无效")
+    else:
+        per_file_copies = [copies_int] * len(upload_list)
 
-    file_size = len(raw)
-    if file_size > max_mb * 1024 * 1024:
-        hint = "超大文件请联系物料管理员协助提交或拆分后上传" if not admin_flag else "文件过大，请拆分后上传"
+    # 原子校验全部 PDF，全部通过后再落盘与入库
+    prepared: list[dict] = []
+    total_size = 0
+    total_pages = 0
+    for idx_f, uf in enumerate(upload_list, 1):
+        orig_name = (uf.filename or f"document_{idx_f}.pdf").strip()
+        if not orig_name.lower().endswith(".pdf"):
+            raise HTTPException(status_code=400, detail=f"第 {idx_f} 个文件「{orig_name}」不是 PDF 格式（仅支持 .pdf）")
+        raw = uf.file.read()
+        if not raw or not raw.lstrip().startswith(b"%PDF-"):
+            raise HTTPException(status_code=400, detail=f"第 {idx_f} 个文件「{orig_name}」不是有效的 PDF 文档（文件头校验失败）")
+        fsize = len(raw)
+        if fsize > max_mb * 1024 * 1024:
+            hint = "超大文件请联系物料管理员协助提交或拆分后上传" if not admin_flag else "文件过大，请拆分后上传"
+            raise HTTPException(
+                status_code=400,
+                detail=f"第 {idx_f} 个文件「{orig_name}」大小为 {fsize / (1024 * 1024):.1f} MB，超出单文件上限（≤ {max_mb} MB）。{hint}",
+            )
+        pcnt = _count_pdf_pages(raw)
+        total_size += fsize
+        total_pages += pcnt
+
+        store_bytes = raw
+        if len(store_bytes) < 1024:
+            pad_len = 1024 - len(store_bytes) + 16
+            store_bytes = store_bytes + b"\n% " + (b" " * pad_len) + b"\n"
+
+        prepared.append({
+            "seq": idx_f,
+            "orig_name": orig_name[:180],
+            "file_size": fsize,
+            "page_count": pcnt,
+            "copies": per_file_copies[idx_f - 1],
+            "store_bytes": store_bytes,
+        })
+
+    if total_pages > max_pages:
+        hint = "超大页数文档请联系物料管理员协助处理或分拆提交" if not admin_flag else "总页数超限，请分拆后上传"
         raise HTTPException(
             status_code=400,
-            detail=f"文件大小为 {file_size / (1024 * 1024):.1f} MB，超出上限（≤ {max_mb} MB）。{hint}",
+            detail=f"本次上传 {len(prepared)} 个 PDF 合计 {total_pages} 页，超出整单上限（≤ {max_pages} 页）。{hint}",
         )
 
-    page_count = _count_pdf_pages(raw)
-    if page_count > max_pages:
-        hint = "超大页数文档请联系物料管理员协助处理或分拆打印" if not admin_flag else "页数超限，请分拆后上传"
-        raise HTTPException(
-            status_code=400,
-            detail=f"检测到该 PDF 共 {page_count} 页，超出单次打印上限（≤ {max_pages} 页）。{hint}",
-        )
-
-    # 兼容机器人最小字节校验（>=1024字节），在 %%EOF 后追加合法 PDF 注释不影响任何 xref 偏移
-    store_bytes = raw
-    if len(store_bytes) < 1024:
-        pad_len = 1024 - len(store_bytes) + 16
-        store_bytes = store_bytes + b"\n% " + (b" " * pad_len) + b"\n"
-
-    clean_title = (title or "").strip() or Path(orig_name).stem[:80]
+    first_name = prepared[0]["orig_name"]
+    default_title = Path(first_name).stem[:64] + (f" 等 {len(prepared)} 个文件" if len(prepared) > 1 else "")
+    clean_title = (title or "").strip()[:80] or default_title
     clean_proj = (project_code or "").strip().upper()[:40]
     clean_purpose = (purpose or "").strip()[:300]
     ts = now_str()
+    actor_name = str(user.get("real_name") or user.get("username") or "")
 
     with db_write() as conn:
         req_no = _next_print_request_no(conn)
         out_dir = _get_print_requests_dir()
-        out_file = _safe_resolve_under(out_dir, out_dir / f"{req_no}.pdf")
-        out_file.write_bytes(store_bytes)
-        rel_path = f"print_requests/{req_no}.pdf"
 
+        first_rel = ""
+        for pf in prepared:
+            jk = f"{req_no}_F{pf['seq']:02d}"
+            out_file = _safe_resolve_under(out_dir, out_dir / f"{jk}.pdf")
+            out_file.write_bytes(pf["store_bytes"])
+            rel_path = f"print_requests/{jk}.pdf"
+            if pf["seq"] == 1:
+                first_rel = rel_path
+            conn.execute(
+                """
+                INSERT INTO print_request_file (
+                    request_no, file_seq, job_key, file_name, pdf_path, file_size, page_count, copies,
+                    print_status, print_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'NONE', 0, ?, ?)
+                """,
+                (
+                    req_no,
+                    pf["seq"],
+                    jk,
+                    pf["orig_name"],
+                    rel_path,
+                    pf["file_size"],
+                    pf["page_count"],
+                    pf["copies"],
+                    ts,
+                    ts,
+                ),
+            )
+
+        summary_fname = first_name if len(prepared) == 1 else f"{first_name} 等 {len(prepared)} 个 PDF"
+        summary_copies = prepared[0]["copies"] if len({x["copies"] for x in prepared}) == 1 else max(x["copies"] for x in prepared)
         conn.execute(
             """
             INSERT INTO print_request (
                 request_no, title, project_code, file_name, pdf_path, file_size, page_count, copies, purpose,
-                applicant_id, applicant_name, applicant_dept, status, print_status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'NONE', ?, ?)
+                applicant_id, applicant_name, applicant_dept, status, print_status, file_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'NONE', ?, ?, ?)
             """,
             (
                 req_no,
                 clean_title,
                 clean_proj,
-                orig_name[:180],
-                rel_path,
-                file_size,
-                page_count,
-                int(copies),
+                summary_fname[:180],
+                first_rel,
+                total_size,
+                total_pages,
+                summary_copies,
                 clean_purpose,
                 int(user["id"]),
-                str(user.get("real_name") or user.get("username") or ""),
+                actor_name,
                 str(user.get("dept") or ""),
+                len(prepared),
                 ts,
                 ts,
             ),
         )
-        pg_txt = f"{page_count} 页" if page_count > 0 else "页数未识别"
+        files_brief = "、".join(
+            f"《{x['orig_name']}》({x['page_count'] or '?'}页×{x['copies']}份)" for x in prepared[:5]
+        ) + (f" 等共 {len(prepared)} 个文件" if len(prepared) > 5 else "")
         conn.execute(
             """
             INSERT INTO print_request_log (request_no, action_type, operator_id, operator_name, detail, created_at)
@@ -4887,9 +5089,9 @@ def create_print_request(
             (
                 req_no,
                 int(user["id"]),
-                str(user.get("real_name") or user.get("username") or ""),
-                f"上传文件《{orig_name}》（{pg_txt} / {file_size / 1024:.1f} KB，申请打印 {copies} 份）"
-                + (f"，用途：{clean_purpose}" if clean_purpose else ""),
+                actor_name,
+                f"上传 {len(prepared)} 个 PDF（合计 {total_pages} 页 / {total_size / 1024:.1f} KB）：{files_brief}"
+                + (f"；用途：{clean_purpose}" if clean_purpose else ""),
                 ts,
             ),
         )
@@ -4897,9 +5099,10 @@ def create_print_request(
     return {
         "ok": True,
         "request_no": req_no,
-        "page_count": page_count,
-        "file_size": file_size,
-        "message": f"打印申请 {req_no} 已提交，等待管理员审核通过后即可出纸",
+        "file_count": len(prepared),
+        "page_count": total_pages,
+        "file_size": total_size,
+        "message": f"打印申请 {req_no} 已提交（共 {len(prepared)} 个 PDF · 合计 {total_pages} 页），等待管理员审核通过后即可出纸",
     }
 
 
@@ -4912,21 +5115,27 @@ def get_print_request_detail(request_no: str, user: dict = Depends(require_modul
             raise HTTPException(status_code=404, detail="打印申请单不存在")
         if not _is_print_admin(user) and int(row["applicant_id"]) != int(user["id"]):
             raise HTTPException(status_code=403, detail="无权查看他人的文件打印申请")
+        files = _get_request_files_in_conn(conn, safe_no)
         logs = [
             dict(x)
             for x in conn.execute(
-                "SELECT * FROM print_request_log WHERE request_no = ? ORDER BY id DESC LIMIT 100",
+                "SELECT * FROM print_request_log WHERE request_no = ? ORDER BY id DESC LIMIT 150",
                 (safe_no,),
             ).fetchall()
         ]
     item = dict(row)
+    item["file_count"] = max(1, len(files))
     with _PAPER_PRINT_LOCK:
-        job = dict(_PAPER_PRINT_JOBS.get(safe_no) or {})
-    if job and job.get("status") in ("QUEUED", "RUNNING"):
-        item["print_status"] = job["status"]
-        item["live_message"] = job.get("message") or ""
+        for f in files:
+            job = _PAPER_PRINT_JOBS.get(f["job_key"])
+            if job and job.get("status") in ("QUEUED", "RUNNING"):
+                f["print_status"] = job["status"]
+                f["live_message"] = job.get("message") or ""
+        if any(f.get("print_status") in ("QUEUED", "RUNNING") for f in files):
+            item["print_status"] = "RUNNING" if any(f.get("print_status") == "RUNNING" for f in files) else "QUEUED"
     return {
         "item": item,
+        "files": files,
         "logs": logs,
         "robot_online": _is_remote_robot_online(),
     }
@@ -4935,27 +5144,47 @@ def get_print_request_detail(request_no: str, user: dict = Depends(require_modul
 @app.get("/api/print-requests/{request_no}/pdf")
 def preview_print_request_pdf(
     request_no: str,
+    file_id: Optional[int] = Query(default=None),
     download: bool = False,
     user: dict = Depends(require_module("print-center")),
 ):
     safe_no = _sanitize_pick_no(request_no)
     with db_read() as conn:
         row = conn.execute("SELECT * FROM print_request WHERE request_no = ?", (safe_no,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="打印申请单不存在")
-    if not _is_print_admin(user) and int(row["applicant_id"]) != int(user["id"]):
-        raise HTTPException(status_code=403, detail="无权查看他人的打印文件")
+        if not row:
+            raise HTTPException(status_code=404, detail="打印申请单不存在")
+        if not _is_print_admin(user) and int(row["applicant_id"]) != int(user["id"]):
+            raise HTTPException(status_code=403, detail="无权查看他人的打印文件")
+        fid_val = int(file_id) if isinstance(file_id, int) else None
+        if fid_val is not None and fid_val > 0:
+            pf = conn.execute(
+                "SELECT * FROM print_request_file WHERE request_no = ? AND id = ?",
+                (safe_no, fid_val),
+            ).fetchone()
+            if not pf:
+                raise HTTPException(status_code=404, detail="指定的 PDF 附件不存在")
+            rel_path = pf["pdf_path"]
+            fname = pf["file_name"] or f"{pf['job_key']}.pdf"
+            dl_ascii = f"{pf['job_key']}.pdf"
+        else:
+            pf0 = conn.execute(
+                "SELECT * FROM print_request_file WHERE request_no = ? ORDER BY file_seq ASC LIMIT 1",
+                (safe_no,),
+            ).fetchone()
+            rel_path = pf0["pdf_path"] if pf0 else row["pdf_path"]
+            fname = (pf0["file_name"] if pf0 else row["file_name"]) or f"{safe_no}.pdf"
+            dl_ascii = f"{safe_no}.pdf"
+
     base_dir = _get_print_requests_dir()
-    pdf_file = _safe_resolve_under(base_dir, _db_mod.DB_PATH.parent / row["pdf_path"])
+    pdf_file = _safe_resolve_under(base_dir, _db_mod.DB_PATH.parent / rel_path)
     if not pdf_file.exists():
         raise HTTPException(status_code=404, detail="归档 PDF 文件不存在")
     disp_mode = "attachment" if download else "inline"
-    fname = row["file_name"] or f"{safe_no}.pdf"
     return FileResponse(
         str(pdf_file),
         media_type="application/pdf",
         headers={
-            "Content-Disposition": f"{disp_mode}; filename={safe_no}.pdf; filename*=UTF-8''{quote(fname)}"
+            "Content-Disposition": f"{disp_mode}; filename={dl_ascii}; filename*=UTF-8''{quote(fname)}"
         },
     )
 
@@ -4983,6 +5212,7 @@ def review_print_request(
     ts = now_str()
     actor = str(admin.get("real_name") or admin.get("username") or "")
     print_dispatched = False
+    dispatched_cnt = 0
     print_warn = ""
 
     with db_write() as conn:
@@ -4992,6 +5222,7 @@ def review_print_request(
         if row["status"] != "PENDING":
             raise HTTPException(status_code=400, detail=f"该申请单当前状态为「{row['status']}」，无法重复审批")
 
+        files = _get_request_files_in_conn(conn, safe_no)
         new_st = "APPROVED" if dec == "APPROVE" else "REJECTED"
         conn.execute(
             """
@@ -5011,7 +5242,7 @@ def review_print_request(
                 "审批通过" if dec == "APPROVE" else "审批驳回",
                 int(admin["id"]),
                 actor,
-                note or ("管理员审核通过" if dec == "APPROVE" else "管理员驳回"),
+                note or (f"管理员整单审核通过（共 {len(files)} 个 PDF）" if dec == "APPROVE" else "管理员驳回"),
                 ts,
             ),
         )
@@ -5021,12 +5252,24 @@ def review_print_request(
             "PRINT_REQUEST_APPROVE" if dec == "APPROVE" else "PRINT_REQUEST_REJECT",
             safe_no,
             f"{row['applicant_name']}:{row['title']}",
-            f"{'审批通过' if dec == 'APPROVE' else '审批驳回'}《{row['title']}》（{row['page_count']}页×{row['copies']}份，备注={note or '无'}）",
+            f"{'审批通过' if dec == 'APPROVE' else '审批驳回'}《{row['title']}》（{len(files)} 个文件 · 共 {row['page_count']} 页，备注={note or '无'}）",
         )
 
         if dec == "APPROVE" and req.print_now:
             if _is_remote_robot_online():
-                _enqueue_print_request_job(safe_no, int(row["copies"] or 1), actor)
+                for f in files:
+                    _enqueue_print_request_job(
+                        f["job_key"],
+                        int(f["copies"] or 1),
+                        actor,
+                        label=f"「#{f['file_seq']} {f['file_name']}」",
+                    )
+                    if f.get("id"):
+                        conn.execute(
+                            "UPDATE print_request_file SET print_status = 'QUEUED', last_print_error = '', updated_at = ? WHERE id = ?",
+                            (ts, f["id"]),
+                        )
+                    dispatched_cnt += 1
                 conn.execute(
                     "UPDATE print_request SET print_status = 'QUEUED', last_print_error = '', updated_at = ? WHERE request_no = ?",
                     (ts, safe_no),
@@ -5036,7 +5279,7 @@ def review_print_request(
                     INSERT INTO print_request_log (request_no, action_type, operator_id, operator_name, detail, created_at)
                     VALUES (?, '下发打印', ?, ?, ?, ?)
                     """,
-                    (safe_no, int(admin["id"]), actor, f"审批通过并立即下发实体打印机（{row['copies']} 份）", ts),
+                    (safe_no, int(admin["id"]), actor, f"审批通过并顺次下发全部 {dispatched_cnt} 个 PDF 至实体打印机", ts),
                 )
                 print_dispatched = True
             else:
@@ -5045,17 +5288,18 @@ def review_print_request(
     if dec == "REJECT":
         msg = f"已驳回打印申请 {safe_no}"
     elif print_dispatched:
-        msg = f"已批准 {safe_no} 并下发至内网实体打印机，预计 3~5 秒出纸"
+        msg = f"已批准 {safe_no} 并按顺序下发全部 {dispatched_cnt} 个 PDF 至内网实体打印机"
     elif print_warn:
         msg = print_warn
     else:
-        msg = f"已批准打印申请 {safe_no}，申请人或管理员可随时点击「打印纸质单」出纸"
+        msg = f"已批准打印申请 {safe_no}（共 {len(files)} 个 PDF），申请人或管理员可随时点击「打印」出纸"
 
     return {
         "ok": True,
         "request_no": safe_no,
         "status": "APPROVED" if dec == "APPROVE" else "REJECTED",
         "print_dispatched": print_dispatched,
+        "dispatched_count": dispatched_cnt,
         "message": msg,
     }
 
@@ -5063,9 +5307,15 @@ def review_print_request(
 @app.post("/api/print-requests/{request_no}/print")
 def trigger_print_request_paper(
     request_no: str,
+    file_id: Optional[int] = Query(default=None),
     user: dict = Depends(require_module("print-center")),
 ):
-    """方案 A：审批通过后，申请人本人（限首次出纸 1 次）与管理员（支持补打并留痕）均可触发实体打印机出纸"""
+    """
+    方案 A（支持一单多附件顺次出纸 + 单附件失败重试/管理员补打）：
+    - 仅审批通过（APPROVED）后允许打印；
+    - 设计师本人：允许打印尚未出纸的附件（若多文件中个别卡纸失败，重按打印仅重试未出纸文件，不重复打已成功的）；全部出纸后需联系管理员补打；
+    - 管理员：支持整单打印/补打，也支持指定 file_id 单份补打，全量写入留痕与审计日志。
+    """
     safe_no = _sanitize_pick_no(request_no)
     admin_flag = _is_print_admin(user)
     actor = str(user.get("real_name") or user.get("username") or "")
@@ -5073,17 +5323,33 @@ def trigger_print_request_paper(
 
     with db_read() as conn:
         row = conn.execute("SELECT * FROM print_request WHERE request_no = ?", (safe_no,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="打印申请单不存在")
+        if not row:
+            raise HTTPException(status_code=404, detail="打印申请单不存在")
+        all_files = _get_request_files_in_conn(conn, safe_no)
+
     if not admin_flag and int(row["applicant_id"]) != int(user["id"]):
         raise HTTPException(status_code=403, detail="无权打印他人的文件申请单")
     if row["status"] != "APPROVED":
         raise HTTPException(status_code=400, detail="仅管理员审批通过（已批准）的文件允许打印")
-    if not admin_flag and int(row["print_count"] or 0) >= 1:
-        raise HTTPException(
-            status_code=400,
-            detail="该申请单已完成首次打印，为防重复浪费纸张，如需补打（如卡纸/缺纸）请联系管理员补打",
-        )
+
+    fid_val = int(file_id) if isinstance(file_id, int) else None
+    if fid_val is not None and fid_val > 0:
+        target_files = [f for f in all_files if int(f.get("id") or 0) == fid_val]
+        if not target_files:
+            raise HTTPException(status_code=404, detail="指定的 PDF 附件不存在")
+    else:
+        target_files = list(all_files)
+
+    if not admin_flag:
+        # 设计师仅允许打印 print_count == 0 的附件（防已成功文件重复出纸浪费）
+        pending_for_designer = [f for f in target_files if int(f.get("print_count") or 0) == 0]
+        if not pending_for_designer:
+            raise HTTPException(
+                status_code=400,
+                detail="该申请单下的文件均已完成首次打印，为防重复浪费纸张，如需补打（如卡纸/缺纸）请联系管理员补打",
+            )
+        target_files = pending_for_designer
+
     if not _is_remote_robot_online():
         raise HTTPException(
             status_code=400,
@@ -5091,16 +5357,35 @@ def trigger_print_request_paper(
         )
 
     base_dir = _get_print_requests_dir()
-    pdf_file = _safe_resolve_under(base_dir, _db_mod.DB_PATH.parent / row["pdf_path"])
-    if not pdf_file.exists():
-        raise HTTPException(status_code=404, detail="归档 PDF 文件丢失，无法打印")
+    for f in target_files:
+        pdf_file = _safe_resolve_under(base_dir, _db_mod.DB_PATH.parent / f["pdf_path"])
+        if not pdf_file.exists():
+            raise HTTPException(status_code=404, detail=f"归档 PDF 文件丢失（#{f['file_seq']} {f['file_name']}），无法打印")
 
-    is_reprint = int(row["print_count"] or 0) >= 1
-    job = _enqueue_print_request_job(safe_no, int(row["copies"] or 1), actor)
+    is_reprint = any(int(f.get("print_count") or 0) >= 1 for f in target_files)
+    for f in target_files:
+        _enqueue_print_request_job(
+            f["job_key"],
+            int(f["copies"] or 1),
+            actor,
+            label=f"「#{f['file_seq']} {f['file_name']}」",
+        )
+
     with db_write() as conn:
+        for f in target_files:
+            if f.get("id"):
+                conn.execute(
+                    "UPDATE print_request_file SET print_status = 'QUEUED', last_print_error = '', updated_at = ? WHERE id = ?",
+                    (ts, f["id"]),
+                )
         conn.execute(
             "UPDATE print_request SET print_status = 'QUEUED', last_print_error = '', updated_at = ? WHERE request_no = ?",
             (ts, safe_no),
+        )
+        scope_txt = (
+            f"单份附件「#{target_files[0]['file_seq']} {target_files[0]['file_name']}」（{target_files[0]['copies']} 份）"
+            if len(target_files) == 1 and len(all_files) > 1
+            else f"共 {len(target_files)} 个 PDF 附件"
         )
         conn.execute(
             """
@@ -5112,7 +5397,7 @@ def trigger_print_request_paper(
                 "管理员补打" if is_reprint else "下发打印",
                 int(user["id"]),
                 actor,
-                f"{'管理员发起补打' if is_reprint else '触发实体打印'}（{row['copies']} 份）",
+                f"{'管理员发起补打' if is_reprint else '按顺序下发实体打印'}：{scope_txt}",
                 ts,
             ),
         )
@@ -5123,14 +5408,15 @@ def trigger_print_request_paper(
                 "PRINT_REQUEST_REPRINT" if is_reprint else "PRINT_REQUEST_PRINT",
                 safe_no,
                 f"{row['applicant_name']}:{row['title']}",
-                f"{'补打' if is_reprint else '打印'}文件《{row['title']}》（{row['copies']} 份）",
+                f"{'补打' if is_reprint else '打印'}《{row['title']}》：{scope_txt}",
             )
 
     return {
         "ok": True,
         "request_no": safe_no,
-        "status": job.get("status") or "QUEUED",
-        "message": job.get("message") or "已下发至内网实体打印机，预计 3~5 秒出纸...",
+        "dispatched_count": len(target_files),
+        "status": "QUEUED",
+        "message": f"已按顺序下发 {len(target_files)} 个 PDF 至内网实体打印机，预计 3~5 秒开始出纸...",
     }
 
 
@@ -5142,32 +5428,63 @@ def get_print_request_print_status(
     safe_no = _sanitize_pick_no(request_no)
     with db_read() as conn:
         row = conn.execute("SELECT * FROM print_request WHERE request_no = ?", (safe_no,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="打印申请单不存在")
-    if not _is_print_admin(user) and int(row["applicant_id"]) != int(user["id"]):
-        raise HTTPException(status_code=403, detail="无权查询该申请单打印状态")
+        if not row:
+            raise HTTPException(status_code=404, detail="打印申请单不存在")
+        if not _is_print_admin(user) and int(row["applicant_id"]) != int(user["id"]):
+            raise HTTPException(status_code=403, detail="无权查询该申请单打印状态")
+        files = _get_request_files_in_conn(conn, safe_no)
 
+    done_cnt = 0
+    fail_cnt = 0
+    busy_cnt = 0
+    running_cnt = 0
     with _PAPER_PRINT_LOCK:
-        job = dict(_PAPER_PRINT_JOBS.get(safe_no) or {})
+        for f in files:
+            job = _PAPER_PRINT_JOBS.get(f["job_key"])
+            if job and job.get("status") in ("QUEUED", "RUNNING"):
+                f["print_status"] = job["status"]
+                busy_cnt += 1
+                if job["status"] == "RUNNING":
+                    running_cnt += 1
+            fst = str(f.get("print_status") or "NONE").upper()
+            if fst == "PRINTED" or int(f.get("print_count") or 0) > 0:
+                done_cnt += 1
+            elif fst == "FAILED":
+                fail_cnt += 1
 
-    if job:
-        return {
-            "ok": True,
-            "request_no": safe_no,
-            "status": job.get("status") or row["print_status"] or "NONE",
-            "printer_name": job.get("printer_name") or row["last_printer"] or "",
-            "message": job.get("message") or "",
-            "error": job.get("error") or row["last_print_error"] or "",
-            "print_count": int(row["print_count"] or 0),
-        }
+    if running_cnt > 0:
+        eff_st = "RUNNING"
+    elif busy_cnt > 0:
+        eff_st = "QUEUED"
+    elif fail_cnt > 0:
+        eff_st = "FAILED"
+    elif files and done_cnt == len(files):
+        eff_st = "PRINTED"
+    else:
+        eff_st = row["print_status"] or "NONE"
+
     return {
         "ok": True,
         "request_no": safe_no,
-        "status": row["print_status"] or "NONE",
+        "status": eff_st,
+        "total_files": len(files),
+        "printed_files": done_cnt,
+        "failed_files": fail_cnt,
         "printer_name": row["last_printer"] or "",
-        "message": "",
+        "message": f"已完成 {done_cnt}/{len(files)} 个 PDF 出纸" if len(files) > 1 else "",
         "error": row["last_print_error"] or "",
         "print_count": int(row["print_count"] or 0),
+        "files": [
+            {
+                "id": f.get("id"),
+                "file_seq": f.get("file_seq"),
+                "file_name": f.get("file_name"),
+                "print_status": f.get("print_status"),
+                "print_count": int(f.get("print_count") or 0),
+                "last_print_error": f.get("last_print_error") or "",
+            }
+            for f in files
+        ],
     }
 
 
@@ -5191,8 +5508,10 @@ def cancel_print_request(
             return {"ok": True, "message": "该申请已取消"}
         if not admin_flag and row["status"] != "PENDING":
             raise HTTPException(status_code=400, detail="仅待审批状态的申请支持自行撤回")
-        if admin_flag and row["status"] == "APPROVED" and int(row["print_count"] or 0) > 0:
-            raise HTTPException(status_code=400, detail="已完成打印出纸的记录不可取消（保留完整追溯留痕）")
+        files = _get_request_files_in_conn(conn, safe_no)
+        any_printed = int(row["print_count"] or 0) > 0 or any(int(f.get("print_count") or 0) > 0 for f in files)
+        if admin_flag and row["status"] == "APPROVED" and any_printed:
+            raise HTTPException(status_code=400, detail="已有附件完成打印出纸的记录不可取消（保留完整追溯留痕）")
         if row["status"] == "REJECTED":
             raise HTTPException(status_code=400, detail="已驳回的申请无需取消")
 
@@ -6620,20 +6939,35 @@ def robot_sync_pending_paper_print(_ok: bool = Depends(_verify_robot_key)):
 
 @app.get("/api/robot-sync/pdf/{pick_no}")
 def robot_sync_download_cached_pdf(pick_no: str, _ok: bool = Depends(_verify_robot_key)):
-    """供独立 SAP 助手下载主平台已缓存的领料单 PDF 或已审批通过的文件打印申请 PDF，实现 3 秒直打实体纸质单"""
+    """供独立 SAP 助手下载主平台已缓存的领料单 PDF 或已审批通过的文件打印申请 PDF（含一单多附件 _F01/_F02），实现 3 秒直打实体纸质单"""
     safe_no = _sanitize_pick_no(pick_no)
     if safe_no.startswith("PRT"):
         with db_read() as conn:
-            pr = conn.execute(
-                "SELECT request_no, status, pdf_path FROM print_request WHERE request_no = ?",
+            pf = conn.execute(
+                """
+                SELECT pf.job_key, pf.pdf_path, pr.request_no, pr.status
+                FROM print_request_file pf
+                JOIN print_request pr ON pr.request_no = pf.request_no
+                WHERE pf.job_key = ?
+                """,
                 (safe_no,),
             ).fetchone()
-        if not pr:
-            raise HTTPException(status_code=404, detail=f"打印申请单 {safe_no} 不存在")
-        if pr["status"] != "APPROVED":
-            raise HTTPException(status_code=403, detail=f"打印申请单 {safe_no} 当前状态为 {pr['status']}，仅审批通过后允许打印")
+            if pf:
+                target_status = pf["status"]
+                target_rel = pf["pdf_path"]
+            else:
+                pr = conn.execute(
+                    "SELECT request_no, status, pdf_path FROM print_request WHERE request_no = ?",
+                    (safe_no,),
+                ).fetchone()
+                if not pr:
+                    raise HTTPException(status_code=404, detail=f"打印申请单 {safe_no} 不存在")
+                target_status = pr["status"]
+                target_rel = pr["pdf_path"]
+        if target_status != "APPROVED":
+            raise HTTPException(status_code=403, detail=f"打印申请单 {safe_no} 当前状态为 {target_status}，仅审批通过后允许打印")
         base_dir = _get_print_requests_dir()
-        pdf_file = _safe_resolve_under(base_dir, _db_mod.DB_PATH.parent / pr["pdf_path"])
+        pdf_file = _safe_resolve_under(base_dir, _db_mod.DB_PATH.parent / target_rel)
         if not pdf_file.exists() or pdf_file.stat().st_size < 1024:
             raise HTTPException(status_code=404, detail=f"打印申请单 {safe_no} PDF 文件缺失")
         return FileResponse(str(pdf_file), media_type="application/pdf", filename=f"{safe_no}.pdf")
@@ -6653,7 +6987,7 @@ class RobotPaperPrintReportReq(BaseModel):
 
 @app.post("/api/robot-sync/report-paper-print")
 def robot_sync_report_paper_print(req: RobotPaperPrintReportReq, _ok: bool = Depends(_verify_robot_key)):
-    """独立 SAP 助手回传纸质打印进度与结果（同时支持 SAP 领料单与 PRT 文件打印申请单）"""
+    """独立 SAP 助手回传纸质打印进度与结果（同时支持 SAP 领料单、PRT 单文件及 PRT_F01 多附件打印申请）"""
     key = (req.sap_pick_no or "").strip().upper()
     ts = now_str()
     actor_name = ""
@@ -6677,56 +7011,115 @@ def robot_sync_report_paper_print(req: RobotPaperPrintReportReq, _ok: bool = Dep
         err_s = (req.error or "").strip()
         msg_s = (req.message or "").strip()
         with db_write() as conn:
-            pr = conn.execute("SELECT id, print_count FROM print_request WHERE request_no = ?", (key,)).fetchone()
-            if pr:
+            pf = conn.execute(
+                "SELECT * FROM print_request_file WHERE job_key = ?",
+                (key,),
+            ).fetchone()
+            if pf:
+                req_no = pf["request_no"]
+                ftag = f"[#{pf['file_seq']} {pf['file_name']}]"
                 if st_u == "PRINTED":
                     conn.execute(
                         """
-                        UPDATE print_request
+                        UPDATE print_request_file
                         SET print_status = 'PRINTED', print_count = print_count + 1,
                             last_printer = COALESCE(NULLIF(?, ''), last_printer),
                             last_printed_by = COALESCE(NULLIF(?, ''), last_printed_by),
                             last_printed_at = ?, last_print_error = '', updated_at = ?
-                        WHERE request_no = ?
+                        WHERE id = ?
                         """,
-                        (prn, actor_name, ts, ts, key),
+                        (prn, actor_name, ts, ts, pf["id"]),
                     )
+                    prn_lbl = prn or "默认"
                     conn.execute(
                         """
                         INSERT INTO print_request_log (request_no, action_type, operator_id, operator_name, detail, created_at)
                         VALUES (?, '出纸成功', 0, ?, ?, ?)
                         """,
-                        (key, actor_name or "打印助手", msg_s or f"实体打印机「{prn or '默认'}」出纸完成", ts),
+                        (req_no, actor_name or "打印助手", f"{ftag} {msg_s or f'实体打印机「{prn_lbl}」出纸完成'}", ts),
                     )
                 elif st_u == "FAILED":
                     conn.execute(
                         """
-                        UPDATE print_request
+                        UPDATE print_request_file
                         SET print_status = 'FAILED',
                             last_printer = COALESCE(NULLIF(?, ''), last_printer),
                             last_print_error = ?, updated_at = ?
-                        WHERE request_no = ?
+                        WHERE id = ?
                         """,
-                        (prn, err_s or msg_s or "打印失败", ts, key),
+                        (prn, err_s or msg_s or "打印失败", ts, pf["id"]),
                     )
                     conn.execute(
                         """
                         INSERT INTO print_request_log (request_no, action_type, operator_id, operator_name, detail, created_at)
                         VALUES (?, '出纸失败', 0, ?, ?, ?)
                         """,
-                        (key, actor_name or "打印助手", err_s or msg_s or "打印失败", ts),
+                        (req_no, actor_name or "打印助手", f"{ftag} {err_s or msg_s or '打印失败'}", ts),
                     )
                 else:
                     conn.execute(
                         """
-                        UPDATE print_request
+                        UPDATE print_request_file
                         SET print_status = 'RUNNING',
                             last_printer = COALESCE(NULLIF(?, ''), last_printer),
                             last_print_error = '', updated_at = ?
-                        WHERE request_no = ?
+                        WHERE id = ?
                         """,
-                        (prn, ts, key),
+                        (prn, ts, pf["id"]),
                     )
+                _sync_parent_print_status_from_files(conn, req_no, ts, prn=prn, actor_name=actor_name)
+            else:
+                # 兜底兼容旧版直接以 request_no 下发的单文件任务
+                pr = conn.execute("SELECT id, print_count FROM print_request WHERE request_no = ?", (key,)).fetchone()
+                if pr:
+                    if st_u == "PRINTED":
+                        conn.execute(
+                            """
+                            UPDATE print_request
+                            SET print_status = 'PRINTED', print_count = print_count + 1,
+                                last_printer = COALESCE(NULLIF(?, ''), last_printer),
+                                last_printed_by = COALESCE(NULLIF(?, ''), last_printed_by),
+                                last_printed_at = ?, last_print_error = '', updated_at = ?
+                            WHERE request_no = ?
+                            """,
+                            (prn, actor_name, ts, ts, key),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO print_request_log (request_no, action_type, operator_id, operator_name, detail, created_at)
+                            VALUES (?, '出纸成功', 0, ?, ?, ?)
+                            """,
+                            (key, actor_name or "打印助手", msg_s or f"实体打印机「{prn or '默认'}」出纸完成", ts),
+                        )
+                    elif st_u == "FAILED":
+                        conn.execute(
+                            """
+                            UPDATE print_request
+                            SET print_status = 'FAILED',
+                                last_printer = COALESCE(NULLIF(?, ''), last_printer),
+                                last_print_error = ?, updated_at = ?
+                            WHERE request_no = ?
+                            """,
+                            (prn, err_s or msg_s or "打印失败", ts, key),
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO print_request_log (request_no, action_type, operator_id, operator_name, detail, created_at)
+                            VALUES (?, '出纸失败', 0, ?, ?, ?)
+                            """,
+                            (key, actor_name or "打印助手", err_s or msg_s or "打印失败", ts),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE print_request
+                            SET print_status = 'RUNNING',
+                                last_printer = COALESCE(NULLIF(?, ''), last_printer),
+                                last_print_error = '', updated_at = ?
+                            WHERE request_no = ?
+                            """,
+                            (prn, ts, key),
+                        )
     if req.status in ("PRINTED", "FAILED"):
         logger.info("纸质打印回报 pick=%s status=%s printer=%s err=%s", key, req.status, req.printer_name, req.error)
     return {"ok": True}
@@ -8283,9 +8676,11 @@ def download_full_excel(user: dict = Depends(require_module("backup"))):
     )
 
 
-# ==================== General PDF Print Approval & Traceability Center (文件打印申请与审批) ====================
+# ==================== General PDF Print Approval & Traceability Center (文件打印申请与审批 · 支持一单多 PDF) ====================
+_PRINT_REQ_DESIGNER_MAX_FILES = 10
 _PRINT_REQ_DESIGNER_MAX_MB = 20
 _PRINT_REQ_DESIGNER_MAX_PAGES = 50
+_PRINT_REQ_ADMIN_MAX_FILES = 20
 _PRINT_REQ_ADMIN_MAX_MB = 50
 _PRINT_REQ_ADMIN_MAX_PAGES = 200
 _PRINT_REQ_MAX_COPIES = 5
@@ -8330,7 +8725,6 @@ def _count_pdf_pages(raw: bytes) -> int:
     if pages_counts:
         return max(pages_counts)
 
-    # 扫描对象流（仅当未压缩区未找到 /Type /Pages 时）
     re_stream = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.S)
     scanned_streams = 0
     for sm in re_stream.finditer(raw):
@@ -8339,7 +8733,6 @@ def _count_pdf_pages(raw: bytes) -> int:
         chunk = sm.group(1)
         if len(chunk) > 2 * 1024 * 1024:
             continue
-        # 快速过滤仅尝试看似 zlib 头部的流（0x78 ...）
         if len(chunk) < 6 or chunk[0] != 0x78:
             continue
         scanned_streams += 1
@@ -8370,26 +8763,26 @@ def _next_print_request_no(conn) -> str:
     return f"{prefix}{seq:04d}"
 
 
-def _enqueue_print_request_job(request_no: str, copies: int, actor: str) -> dict:
-    """将已审批通过的文件打印申请单入队至远端物理打印机直打队列（复用 skzb39 现有打印通道）"""
+def _enqueue_print_request_job(job_key: str, copies: int, actor: str, label: str = "") -> dict:
+    """将已审批通过的 PDF 附件入队至远端物理打印机直打队列（复用 skzb39 现有打印通道，按入队顺序出纸）"""
     ts = now_str()
     now_ts = time.time()
     n_copies = max(1, min(_PRINT_REQ_MAX_COPIES, int(copies or 1)))
     with _PAPER_PRINT_LOCK:
-        cur = _PAPER_PRINT_JOBS.get(request_no)
+        cur = _PAPER_PRINT_JOBS.get(job_key)
         if cur and cur.get("status") in ("QUEUED", "RUNNING"):
             cur_age = now_ts - float(cur.get("updated_ts") or cur.get("requested_ts") or 0)
             if cur_age < 180.0:
                 return dict(cur)
         job = {
-            "pick_no": request_no,
+            "pick_no": job_key,
             "plant": "3300",
             "copies": n_copies,
             "need_fetch_pdf": False,
             "is_print_request": True,
             "status": "QUEUED",
             "printer_name": "",
-            "message": f"已下发至内网实体打印机（{n_copies} 份），预计 3~5 秒出纸...",
+            "message": f"已下发{label}至内网实体打印机（{n_copies} 份），预计 3~5 秒出纸...",
             "error": "",
             "requested_by": actor,
             "requested_at": ts,
@@ -8397,8 +8790,90 @@ def _enqueue_print_request_job(request_no: str, copies: int, actor: str) -> dict
             "updated_at": ts,
             "updated_ts": now_ts,
         }
-        _PAPER_PRINT_JOBS[request_no] = job
+        _PAPER_PRINT_JOBS[job_key] = job
         return dict(job)
+
+
+def _sync_parent_print_status_from_files(conn, request_no: str, ts: str, prn: str = "", actor_name: str = "") -> None:
+    """根据子表 print_request_file 的最新状态自动汇总父单 print_request 的 print_status / print_count / 错误摘要"""
+    frows = conn.execute(
+        "SELECT * FROM print_request_file WHERE request_no = ? ORDER BY file_seq ASC",
+        (request_no,),
+    ).fetchall()
+    if not frows:
+        return
+    statuses = [str(f["print_status"] or "NONE").upper() for f in frows]
+    counts = [int(f["print_count"] or 0) for f in frows]
+    min_cnt = min(counts) if counts else 0
+
+    if any(s == "RUNNING" for s in statuses):
+        agg_st = "RUNNING"
+    elif any(s == "QUEUED" for s in statuses):
+        agg_st = "QUEUED"
+    elif any(s == "FAILED" for s in statuses):
+        agg_st = "FAILED"
+    elif all(s == "PRINTED" for s in statuses) and min_cnt > 0:
+        agg_st = "PRINTED"
+    elif any(c > 0 for c in counts):
+        agg_st = "PARTIAL"
+    else:
+        agg_st = "NONE"
+
+    err_parts = [
+        f"#{f['file_seq']} {f['file_name']}: {f['last_print_error']}"
+        for f in frows
+        if str(f["print_status"] or "").upper() == "FAILED" and (f["last_print_error"] or "").strip()
+    ]
+    agg_err = "；".join(err_parts[:3])
+    last_prn = prn or next((str(f["last_printer"]) for f in reversed(frows) if f["last_printer"]), "")
+    last_by = actor_name or next((str(f["last_printed_by"]) for f in reversed(frows) if f["last_printed_by"]), "")
+    last_at = max((str(f["last_printed_at"] or "") for f in frows), default="")
+
+    conn.execute(
+        """
+        UPDATE print_request
+        SET print_status = ?, print_count = ?,
+            last_printer = COALESCE(NULLIF(?, ''), last_printer),
+            last_printed_by = COALESCE(NULLIF(?, ''), last_printed_by),
+            last_printed_at = COALESCE(NULLIF(?, ''), last_printed_at),
+            last_print_error = ?, updated_at = ?
+        WHERE request_no = ?
+        """,
+        (agg_st, min_cnt, last_prn, last_by, last_at, agg_err, ts, request_no),
+    )
+
+
+def _get_request_files_in_conn(conn, request_no: str) -> list[dict]:
+    rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM print_request_file WHERE request_no = ? ORDER BY file_seq ASC",
+            (request_no,),
+        ).fetchall()
+    ]
+    if rows:
+        return rows
+    # 兜底兼容：若极端情况下父单存在而无子表行，构造只读视图
+    pr = conn.execute("SELECT * FROM print_request WHERE request_no = ?", (request_no,)).fetchone()
+    if not pr:
+        return []
+    return [{
+        "id": 0,
+        "request_no": pr["request_no"],
+        "file_seq": 1,
+        "job_key": pr["request_no"],
+        "file_name": pr["file_name"],
+        "pdf_path": pr["pdf_path"],
+        "file_size": pr["file_size"],
+        "page_count": pr["page_count"],
+        "copies": pr["copies"],
+        "print_status": pr["print_status"],
+        "print_count": pr["print_count"],
+        "last_printer": pr["last_printer"],
+        "last_printed_by": pr["last_printed_by"],
+        "last_printed_at": pr["last_printed_at"],
+        "last_print_error": pr["last_print_error"],
+    }]
 
 
 def _is_print_admin(user: dict) -> bool:
@@ -8431,8 +8906,12 @@ def list_print_requests(
             params.append(proj_u)
         if kw:
             like = f"%{kw}%"
-            sql += " AND (request_no LIKE ? OR title LIKE ? OR file_name LIKE ? OR applicant_name LIKE ? OR purpose LIKE ? OR project_code LIKE ?)"
-            params.extend([like, like, like, like, like, like])
+            sql += (
+                " AND (request_no LIKE ? OR title LIKE ? OR file_name LIKE ? OR applicant_name LIKE ? "
+                "OR purpose LIKE ? OR project_code LIKE ? "
+                "OR EXISTS (SELECT 1 FROM print_request_file pf WHERE pf.request_no = print_request.request_no AND pf.file_name LIKE ?))"
+            )
+            params.extend([like, like, like, like, like, like, like])
         sql += " ORDER BY CASE WHEN status='PENDING' THEN 0 ELSE 1 END ASC, id DESC LIMIT 1000"
         rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
         pending_cnt = int(
@@ -8444,19 +8923,54 @@ def list_print_requests(
             or 0
         )
 
-    # 合并内存中的实时打印进度，让列表状态与轮询保持同步
+        req_nos = [r["request_no"] for r in rows]
+        files_map: dict[str, list[dict]] = {}
+        for i in range(0, len(req_nos), 400):
+            chunk = req_nos[i : i + 400]
+            ph = ",".join("?" for _ in chunk)
+            for pf in conn.execute(
+                f"SELECT * FROM print_request_file WHERE request_no IN ({ph}) ORDER BY request_no ASC, file_seq ASC",
+                chunk,
+            ).fetchall():
+                files_map.setdefault(pf["request_no"], []).append(dict(pf))
+
+    # 合并内存中的实时打印进度与逐份完成统计
     with _PAPER_PRINT_LOCK:
         for r in rows:
-            job = _PAPER_PRINT_JOBS.get(r["request_no"])
-            if job and job.get("status") in ("QUEUED", "RUNNING"):
-                r["print_status"] = job["status"]
-                r["live_message"] = job.get("message") or ""
+            flist = files_map.get(r["request_no"]) or []
+            r["file_count"] = max(1, len(flist) if flist else int(r.get("file_count") or 1))
+            r["files"] = flist
+            done_files = 0
+            failed_files = 0
+            busy_files = 0
+            for f in flist:
+                job = _PAPER_PRINT_JOBS.get(f["job_key"])
+                if job and job.get("status") in ("QUEUED", "RUNNING"):
+                    f["print_status"] = job["status"]
+                    busy_files += 1
+                fst = str(f.get("print_status") or "NONE").upper()
+                if fst == "PRINTED" or int(f.get("print_count") or 0) > 0:
+                    done_files += 1
+                if fst == "FAILED":
+                    failed_files += 1
+            r["printed_files"] = done_files
+            r["failed_files"] = failed_files
+            if busy_files > 0:
+                r["print_status"] = "RUNNING" if any(f.get("print_status") == "RUNNING" for f in flist) else "QUEUED"
+                r["live_message"] = f"正在按顺序出纸（已完成 {done_files}/{len(flist)} 份）"
+            else:
+                # 兼容旧单无子表时的内存态
+                job_p = _PAPER_PRINT_JOBS.get(r["request_no"])
+                if job_p and job_p.get("status") in ("QUEUED", "RUNNING"):
+                    r["print_status"] = job_p["status"]
+                    r["live_message"] = job_p.get("message") or ""
 
     return {
         "items": rows,
         "pending_count": pending_cnt,
         "robot_online": _is_remote_robot_online(),
         "limits": {
+            "max_files": _PRINT_REQ_ADMIN_MAX_FILES if admin_flag else _PRINT_REQ_DESIGNER_MAX_FILES,
             "max_mb": _PRINT_REQ_ADMIN_MAX_MB if admin_flag else _PRINT_REQ_DESIGNER_MAX_MB,
             "max_pages": _PRINT_REQ_ADMIN_MAX_PAGES if admin_flag else _PRINT_REQ_DESIGNER_MAX_PAGES,
             "max_copies": _PRINT_REQ_MAX_COPIES,
@@ -8466,87 +8980,168 @@ def list_print_requests(
 
 @app.post("/api/print-requests")
 def create_print_request(
-    file: UploadFile = File(...),
+    files: Optional[list[UploadFile]] = File(default=None),
+    file: Optional[UploadFile] = File(default=None),
     title: str = Form(default=""),
     project_code: str = Form(default=""),
     copies: int = Form(default=1),
+    copies_json: str = Form(default=""),
     purpose: str = Form(default=""),
     user: dict = Depends(require_module("print-center")),
 ):
     admin_flag = _is_print_admin(user)
+    max_files = _PRINT_REQ_ADMIN_MAX_FILES if admin_flag else _PRINT_REQ_DESIGNER_MAX_FILES
     max_mb = _PRINT_REQ_ADMIN_MAX_MB if admin_flag else _PRINT_REQ_DESIGNER_MAX_MB
     max_pages = _PRINT_REQ_ADMIN_MAX_PAGES if admin_flag else _PRINT_REQ_DESIGNER_MAX_PAGES
 
-    orig_name = (file.filename or "document.pdf").strip()
-    if not orig_name.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="仅支持上传 PDF 文件（.pdf）")
+    upload_list: list[UploadFile] = []
+    if isinstance(files, (list, tuple)):
+        upload_list.extend(x for x in files if x is not None)
+    if file is not None and hasattr(file, "file"):
+        upload_list.append(file)
+    if not upload_list:
+        raise HTTPException(status_code=400, detail="请至少上传一个 PDF 文件")
+    if len(upload_list) > max_files:
+        hint = "文件数量过多，请联系管理员协助处理或分批提交" if not admin_flag else "请分批提交"
+        raise HTTPException(status_code=400, detail=f"单次申请最多上传 {max_files} 个 PDF（当前 {len(upload_list)} 个）。{hint}")
 
-    if copies < 1 or copies > _PRINT_REQ_MAX_COPIES:
+    copies_int = int(copies) if isinstance(copies, (int, float, str)) else 1
+    if copies_int < 1 or copies_int > _PRINT_REQ_MAX_COPIES:
         raise HTTPException(status_code=400, detail=f"单次打印份数必须在 1 ~ {_PRINT_REQ_MAX_COPIES} 份之间")
 
-    raw = file.file.read()
-    if not raw or not raw.lstrip().startswith(b"%PDF-"):
-        raise HTTPException(status_code=400, detail="上传文件不是有效的 PDF 文档（文件头校验失败）")
+    per_file_copies: list[int] = []
+    cj_str = copies_json.strip() if isinstance(copies_json, str) else ""
+    if cj_str:
+        try:
+            parsed_c = json.loads(cj_str)
+            if not isinstance(parsed_c, list) or len(parsed_c) != len(upload_list):
+                raise ValueError("长度不匹配")
+            for idx_c, cv in enumerate(parsed_c, 1):
+                ci = int(cv)
+                if ci < 1 or ci > _PRINT_REQ_MAX_COPIES:
+                    raise HTTPException(status_code=400, detail=f"第 {idx_c} 个文件的打印份数必须在 1 ~ {_PRINT_REQ_MAX_COPIES} 份之间")
+                per_file_copies.append(ci)
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(status_code=400, detail="逐文件份数参数格式无效")
+    else:
+        per_file_copies = [copies_int] * len(upload_list)
 
-    file_size = len(raw)
-    if file_size > max_mb * 1024 * 1024:
-        hint = "超大文件请联系物料管理员协助提交或拆分后上传" if not admin_flag else "文件过大，请拆分后上传"
+    # 原子校验全部 PDF，全部通过后再落盘与入库
+    prepared: list[dict] = []
+    total_size = 0
+    total_pages = 0
+    for idx_f, uf in enumerate(upload_list, 1):
+        orig_name = (uf.filename or f"document_{idx_f}.pdf").strip()
+        if not orig_name.lower().endswith(".pdf"):
+            raise HTTPException(status_code=400, detail=f"第 {idx_f} 个文件「{orig_name}」不是 PDF 格式（仅支持 .pdf）")
+        raw = uf.file.read()
+        if not raw or not raw.lstrip().startswith(b"%PDF-"):
+            raise HTTPException(status_code=400, detail=f"第 {idx_f} 个文件「{orig_name}」不是有效的 PDF 文档（文件头校验失败）")
+        fsize = len(raw)
+        if fsize > max_mb * 1024 * 1024:
+            hint = "超大文件请联系物料管理员协助提交或拆分后上传" if not admin_flag else "文件过大，请拆分后上传"
+            raise HTTPException(
+                status_code=400,
+                detail=f"第 {idx_f} 个文件「{orig_name}」大小为 {fsize / (1024 * 1024):.1f} MB，超出单文件上限（≤ {max_mb} MB）。{hint}",
+            )
+        pcnt = _count_pdf_pages(raw)
+        total_size += fsize
+        total_pages += pcnt
+
+        store_bytes = raw
+        if len(store_bytes) < 1024:
+            pad_len = 1024 - len(store_bytes) + 16
+            store_bytes = store_bytes + b"\n% " + (b" " * pad_len) + b"\n"
+
+        prepared.append({
+            "seq": idx_f,
+            "orig_name": orig_name[:180],
+            "file_size": fsize,
+            "page_count": pcnt,
+            "copies": per_file_copies[idx_f - 1],
+            "store_bytes": store_bytes,
+        })
+
+    if total_pages > max_pages:
+        hint = "超大页数文档请联系物料管理员协助处理或分拆提交" if not admin_flag else "总页数超限，请分拆后上传"
         raise HTTPException(
             status_code=400,
-            detail=f"文件大小为 {file_size / (1024 * 1024):.1f} MB，超出上限（≤ {max_mb} MB）。{hint}",
+            detail=f"本次上传 {len(prepared)} 个 PDF 合计 {total_pages} 页，超出整单上限（≤ {max_pages} 页）。{hint}",
         )
 
-    page_count = _count_pdf_pages(raw)
-    if page_count > max_pages:
-        hint = "超大页数文档请联系物料管理员协助处理或分拆打印" if not admin_flag else "页数超限，请分拆后上传"
-        raise HTTPException(
-            status_code=400,
-            detail=f"检测到该 PDF 共 {page_count} 页，超出单次打印上限（≤ {max_pages} 页）。{hint}",
-        )
-
-    # 兼容机器人最小字节校验（>=1024字节），在 %%EOF 后追加合法 PDF 注释不影响任何 xref 偏移
-    store_bytes = raw
-    if len(store_bytes) < 1024:
-        pad_len = 1024 - len(store_bytes) + 16
-        store_bytes = store_bytes + b"\n% " + (b" " * pad_len) + b"\n"
-
-    clean_title = (title or "").strip() or Path(orig_name).stem[:80]
+    first_name = prepared[0]["orig_name"]
+    default_title = Path(first_name).stem[:64] + (f" 等 {len(prepared)} 个文件" if len(prepared) > 1 else "")
+    clean_title = (title or "").strip()[:80] or default_title
     clean_proj = (project_code or "").strip().upper()[:40]
     clean_purpose = (purpose or "").strip()[:300]
     ts = now_str()
+    actor_name = str(user.get("real_name") or user.get("username") or "")
 
     with db_write() as conn:
         req_no = _next_print_request_no(conn)
         out_dir = _get_print_requests_dir()
-        out_file = _safe_resolve_under(out_dir, out_dir / f"{req_no}.pdf")
-        out_file.write_bytes(store_bytes)
-        rel_path = f"print_requests/{req_no}.pdf"
 
+        first_rel = ""
+        for pf in prepared:
+            jk = f"{req_no}_F{pf['seq']:02d}"
+            out_file = _safe_resolve_under(out_dir, out_dir / f"{jk}.pdf")
+            out_file.write_bytes(pf["store_bytes"])
+            rel_path = f"print_requests/{jk}.pdf"
+            if pf["seq"] == 1:
+                first_rel = rel_path
+            conn.execute(
+                """
+                INSERT INTO print_request_file (
+                    request_no, file_seq, job_key, file_name, pdf_path, file_size, page_count, copies,
+                    print_status, print_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'NONE', 0, ?, ?)
+                """,
+                (
+                    req_no,
+                    pf["seq"],
+                    jk,
+                    pf["orig_name"],
+                    rel_path,
+                    pf["file_size"],
+                    pf["page_count"],
+                    pf["copies"],
+                    ts,
+                    ts,
+                ),
+            )
+
+        summary_fname = first_name if len(prepared) == 1 else f"{first_name} 等 {len(prepared)} 个 PDF"
+        summary_copies = prepared[0]["copies"] if len({x["copies"] for x in prepared}) == 1 else max(x["copies"] for x in prepared)
         conn.execute(
             """
             INSERT INTO print_request (
                 request_no, title, project_code, file_name, pdf_path, file_size, page_count, copies, purpose,
-                applicant_id, applicant_name, applicant_dept, status, print_status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'NONE', ?, ?)
+                applicant_id, applicant_name, applicant_dept, status, print_status, file_count, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'NONE', ?, ?, ?)
             """,
             (
                 req_no,
                 clean_title,
                 clean_proj,
-                orig_name[:180],
-                rel_path,
-                file_size,
-                page_count,
-                int(copies),
+                summary_fname[:180],
+                first_rel,
+                total_size,
+                total_pages,
+                summary_copies,
                 clean_purpose,
                 int(user["id"]),
-                str(user.get("real_name") or user.get("username") or ""),
+                actor_name,
                 str(user.get("dept") or ""),
+                len(prepared),
                 ts,
                 ts,
             ),
         )
-        pg_txt = f"{page_count} 页" if page_count > 0 else "页数未识别"
+        files_brief = "、".join(
+            f"《{x['orig_name']}》({x['page_count'] or '?'}页×{x['copies']}份)" for x in prepared[:5]
+        ) + (f" 等共 {len(prepared)} 个文件" if len(prepared) > 5 else "")
         conn.execute(
             """
             INSERT INTO print_request_log (request_no, action_type, operator_id, operator_name, detail, created_at)
@@ -8555,9 +9150,9 @@ def create_print_request(
             (
                 req_no,
                 int(user["id"]),
-                str(user.get("real_name") or user.get("username") or ""),
-                f"上传文件《{orig_name}》（{pg_txt} / {file_size / 1024:.1f} KB，申请打印 {copies} 份）"
-                + (f"，用途：{clean_purpose}" if clean_purpose else ""),
+                actor_name,
+                f"上传 {len(prepared)} 个 PDF（合计 {total_pages} 页 / {total_size / 1024:.1f} KB）：{files_brief}"
+                + (f"；用途：{clean_purpose}" if clean_purpose else ""),
                 ts,
             ),
         )
@@ -8565,9 +9160,10 @@ def create_print_request(
     return {
         "ok": True,
         "request_no": req_no,
-        "page_count": page_count,
-        "file_size": file_size,
-        "message": f"打印申请 {req_no} 已提交，等待管理员审核通过后即可出纸",
+        "file_count": len(prepared),
+        "page_count": total_pages,
+        "file_size": total_size,
+        "message": f"打印申请 {req_no} 已提交（共 {len(prepared)} 个 PDF · 合计 {total_pages} 页），等待管理员审核通过后即可出纸",
     }
 
 
@@ -8580,21 +9176,27 @@ def get_print_request_detail(request_no: str, user: dict = Depends(require_modul
             raise HTTPException(status_code=404, detail="打印申请单不存在")
         if not _is_print_admin(user) and int(row["applicant_id"]) != int(user["id"]):
             raise HTTPException(status_code=403, detail="无权查看他人的文件打印申请")
+        files = _get_request_files_in_conn(conn, safe_no)
         logs = [
             dict(x)
             for x in conn.execute(
-                "SELECT * FROM print_request_log WHERE request_no = ? ORDER BY id DESC LIMIT 100",
+                "SELECT * FROM print_request_log WHERE request_no = ? ORDER BY id DESC LIMIT 150",
                 (safe_no,),
             ).fetchall()
         ]
     item = dict(row)
+    item["file_count"] = max(1, len(files))
     with _PAPER_PRINT_LOCK:
-        job = dict(_PAPER_PRINT_JOBS.get(safe_no) or {})
-    if job and job.get("status") in ("QUEUED", "RUNNING"):
-        item["print_status"] = job["status"]
-        item["live_message"] = job.get("message") or ""
+        for f in files:
+            job = _PAPER_PRINT_JOBS.get(f["job_key"])
+            if job and job.get("status") in ("QUEUED", "RUNNING"):
+                f["print_status"] = job["status"]
+                f["live_message"] = job.get("message") or ""
+        if any(f.get("print_status") in ("QUEUED", "RUNNING") for f in files):
+            item["print_status"] = "RUNNING" if any(f.get("print_status") == "RUNNING" for f in files) else "QUEUED"
     return {
         "item": item,
+        "files": files,
         "logs": logs,
         "robot_online": _is_remote_robot_online(),
     }
@@ -8603,27 +9205,47 @@ def get_print_request_detail(request_no: str, user: dict = Depends(require_modul
 @app.get("/api/print-requests/{request_no}/pdf")
 def preview_print_request_pdf(
     request_no: str,
+    file_id: Optional[int] = Query(default=None),
     download: bool = False,
     user: dict = Depends(require_module("print-center")),
 ):
     safe_no = _sanitize_pick_no(request_no)
     with db_read() as conn:
         row = conn.execute("SELECT * FROM print_request WHERE request_no = ?", (safe_no,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="打印申请单不存在")
-    if not _is_print_admin(user) and int(row["applicant_id"]) != int(user["id"]):
-        raise HTTPException(status_code=403, detail="无权查看他人的打印文件")
+        if not row:
+            raise HTTPException(status_code=404, detail="打印申请单不存在")
+        if not _is_print_admin(user) and int(row["applicant_id"]) != int(user["id"]):
+            raise HTTPException(status_code=403, detail="无权查看他人的打印文件")
+        fid_val = int(file_id) if isinstance(file_id, int) else None
+        if fid_val is not None and fid_val > 0:
+            pf = conn.execute(
+                "SELECT * FROM print_request_file WHERE request_no = ? AND id = ?",
+                (safe_no, fid_val),
+            ).fetchone()
+            if not pf:
+                raise HTTPException(status_code=404, detail="指定的 PDF 附件不存在")
+            rel_path = pf["pdf_path"]
+            fname = pf["file_name"] or f"{pf['job_key']}.pdf"
+            dl_ascii = f"{pf['job_key']}.pdf"
+        else:
+            pf0 = conn.execute(
+                "SELECT * FROM print_request_file WHERE request_no = ? ORDER BY file_seq ASC LIMIT 1",
+                (safe_no,),
+            ).fetchone()
+            rel_path = pf0["pdf_path"] if pf0 else row["pdf_path"]
+            fname = (pf0["file_name"] if pf0 else row["file_name"]) or f"{safe_no}.pdf"
+            dl_ascii = f"{safe_no}.pdf"
+
     base_dir = _get_print_requests_dir()
-    pdf_file = _safe_resolve_under(base_dir, _db_mod.DB_PATH.parent / row["pdf_path"])
+    pdf_file = _safe_resolve_under(base_dir, _db_mod.DB_PATH.parent / rel_path)
     if not pdf_file.exists():
         raise HTTPException(status_code=404, detail="归档 PDF 文件不存在")
     disp_mode = "attachment" if download else "inline"
-    fname = row["file_name"] or f"{safe_no}.pdf"
     return FileResponse(
         str(pdf_file),
         media_type="application/pdf",
         headers={
-            "Content-Disposition": f"{disp_mode}; filename={safe_no}.pdf; filename*=UTF-8''{quote(fname)}"
+            "Content-Disposition": f"{disp_mode}; filename={dl_ascii}; filename*=UTF-8''{quote(fname)}"
         },
     )
 
@@ -8651,6 +9273,7 @@ def review_print_request(
     ts = now_str()
     actor = str(admin.get("real_name") or admin.get("username") or "")
     print_dispatched = False
+    dispatched_cnt = 0
     print_warn = ""
 
     with db_write() as conn:
@@ -8660,6 +9283,7 @@ def review_print_request(
         if row["status"] != "PENDING":
             raise HTTPException(status_code=400, detail=f"该申请单当前状态为「{row['status']}」，无法重复审批")
 
+        files = _get_request_files_in_conn(conn, safe_no)
         new_st = "APPROVED" if dec == "APPROVE" else "REJECTED"
         conn.execute(
             """
@@ -8679,7 +9303,7 @@ def review_print_request(
                 "审批通过" if dec == "APPROVE" else "审批驳回",
                 int(admin["id"]),
                 actor,
-                note or ("管理员审核通过" if dec == "APPROVE" else "管理员驳回"),
+                note or (f"管理员整单审核通过（共 {len(files)} 个 PDF）" if dec == "APPROVE" else "管理员驳回"),
                 ts,
             ),
         )
@@ -8689,12 +9313,24 @@ def review_print_request(
             "PRINT_REQUEST_APPROVE" if dec == "APPROVE" else "PRINT_REQUEST_REJECT",
             safe_no,
             f"{row['applicant_name']}:{row['title']}",
-            f"{'审批通过' if dec == 'APPROVE' else '审批驳回'}《{row['title']}》（{row['page_count']}页×{row['copies']}份，备注={note or '无'}）",
+            f"{'审批通过' if dec == 'APPROVE' else '审批驳回'}《{row['title']}》（{len(files)} 个文件 · 共 {row['page_count']} 页，备注={note or '无'}）",
         )
 
         if dec == "APPROVE" and req.print_now:
             if _is_remote_robot_online():
-                _enqueue_print_request_job(safe_no, int(row["copies"] or 1), actor)
+                for f in files:
+                    _enqueue_print_request_job(
+                        f["job_key"],
+                        int(f["copies"] or 1),
+                        actor,
+                        label=f"「#{f['file_seq']} {f['file_name']}」",
+                    )
+                    if f.get("id"):
+                        conn.execute(
+                            "UPDATE print_request_file SET print_status = 'QUEUED', last_print_error = '', updated_at = ? WHERE id = ?",
+                            (ts, f["id"]),
+                        )
+                    dispatched_cnt += 1
                 conn.execute(
                     "UPDATE print_request SET print_status = 'QUEUED', last_print_error = '', updated_at = ? WHERE request_no = ?",
                     (ts, safe_no),
@@ -8704,7 +9340,7 @@ def review_print_request(
                     INSERT INTO print_request_log (request_no, action_type, operator_id, operator_name, detail, created_at)
                     VALUES (?, '下发打印', ?, ?, ?, ?)
                     """,
-                    (safe_no, int(admin["id"]), actor, f"审批通过并立即下发实体打印机（{row['copies']} 份）", ts),
+                    (safe_no, int(admin["id"]), actor, f"审批通过并顺次下发全部 {dispatched_cnt} 个 PDF 至实体打印机", ts),
                 )
                 print_dispatched = True
             else:
@@ -8713,17 +9349,18 @@ def review_print_request(
     if dec == "REJECT":
         msg = f"已驳回打印申请 {safe_no}"
     elif print_dispatched:
-        msg = f"已批准 {safe_no} 并下发至内网实体打印机，预计 3~5 秒出纸"
+        msg = f"已批准 {safe_no} 并按顺序下发全部 {dispatched_cnt} 个 PDF 至内网实体打印机"
     elif print_warn:
         msg = print_warn
     else:
-        msg = f"已批准打印申请 {safe_no}，申请人或管理员可随时点击「打印纸质单」出纸"
+        msg = f"已批准打印申请 {safe_no}（共 {len(files)} 个 PDF），申请人或管理员可随时点击「打印」出纸"
 
     return {
         "ok": True,
         "request_no": safe_no,
         "status": "APPROVED" if dec == "APPROVE" else "REJECTED",
         "print_dispatched": print_dispatched,
+        "dispatched_count": dispatched_cnt,
         "message": msg,
     }
 
@@ -8731,9 +9368,15 @@ def review_print_request(
 @app.post("/api/print-requests/{request_no}/print")
 def trigger_print_request_paper(
     request_no: str,
+    file_id: Optional[int] = Query(default=None),
     user: dict = Depends(require_module("print-center")),
 ):
-    """方案 A：审批通过后，申请人本人（限首次出纸 1 次）与管理员（支持补打并留痕）均可触发实体打印机出纸"""
+    """
+    方案 A（支持一单多附件顺次出纸 + 单附件失败重试/管理员补打）：
+    - 仅审批通过（APPROVED）后允许打印；
+    - 设计师本人：允许打印尚未出纸的附件（若多文件中个别卡纸失败，重按打印仅重试未出纸文件，不重复打已成功的）；全部出纸后需联系管理员补打；
+    - 管理员：支持整单打印/补打，也支持指定 file_id 单份补打，全量写入留痕与审计日志。
+    """
     safe_no = _sanitize_pick_no(request_no)
     admin_flag = _is_print_admin(user)
     actor = str(user.get("real_name") or user.get("username") or "")
@@ -8741,17 +9384,33 @@ def trigger_print_request_paper(
 
     with db_read() as conn:
         row = conn.execute("SELECT * FROM print_request WHERE request_no = ?", (safe_no,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="打印申请单不存在")
+        if not row:
+            raise HTTPException(status_code=404, detail="打印申请单不存在")
+        all_files = _get_request_files_in_conn(conn, safe_no)
+
     if not admin_flag and int(row["applicant_id"]) != int(user["id"]):
         raise HTTPException(status_code=403, detail="无权打印他人的文件申请单")
     if row["status"] != "APPROVED":
         raise HTTPException(status_code=400, detail="仅管理员审批通过（已批准）的文件允许打印")
-    if not admin_flag and int(row["print_count"] or 0) >= 1:
-        raise HTTPException(
-            status_code=400,
-            detail="该申请单已完成首次打印，为防重复浪费纸张，如需补打（如卡纸/缺纸）请联系管理员补打",
-        )
+
+    fid_val = int(file_id) if isinstance(file_id, int) else None
+    if fid_val is not None and fid_val > 0:
+        target_files = [f for f in all_files if int(f.get("id") or 0) == fid_val]
+        if not target_files:
+            raise HTTPException(status_code=404, detail="指定的 PDF 附件不存在")
+    else:
+        target_files = list(all_files)
+
+    if not admin_flag:
+        # 设计师仅允许打印 print_count == 0 的附件（防已成功文件重复出纸浪费）
+        pending_for_designer = [f for f in target_files if int(f.get("print_count") or 0) == 0]
+        if not pending_for_designer:
+            raise HTTPException(
+                status_code=400,
+                detail="该申请单下的文件均已完成首次打印，为防重复浪费纸张，如需补打（如卡纸/缺纸）请联系管理员补打",
+            )
+        target_files = pending_for_designer
+
     if not _is_remote_robot_online():
         raise HTTPException(
             status_code=400,
@@ -8759,16 +9418,35 @@ def trigger_print_request_paper(
         )
 
     base_dir = _get_print_requests_dir()
-    pdf_file = _safe_resolve_under(base_dir, _db_mod.DB_PATH.parent / row["pdf_path"])
-    if not pdf_file.exists():
-        raise HTTPException(status_code=404, detail="归档 PDF 文件丢失，无法打印")
+    for f in target_files:
+        pdf_file = _safe_resolve_under(base_dir, _db_mod.DB_PATH.parent / f["pdf_path"])
+        if not pdf_file.exists():
+            raise HTTPException(status_code=404, detail=f"归档 PDF 文件丢失（#{f['file_seq']} {f['file_name']}），无法打印")
 
-    is_reprint = int(row["print_count"] or 0) >= 1
-    job = _enqueue_print_request_job(safe_no, int(row["copies"] or 1), actor)
+    is_reprint = any(int(f.get("print_count") or 0) >= 1 for f in target_files)
+    for f in target_files:
+        _enqueue_print_request_job(
+            f["job_key"],
+            int(f["copies"] or 1),
+            actor,
+            label=f"「#{f['file_seq']} {f['file_name']}」",
+        )
+
     with db_write() as conn:
+        for f in target_files:
+            if f.get("id"):
+                conn.execute(
+                    "UPDATE print_request_file SET print_status = 'QUEUED', last_print_error = '', updated_at = ? WHERE id = ?",
+                    (ts, f["id"]),
+                )
         conn.execute(
             "UPDATE print_request SET print_status = 'QUEUED', last_print_error = '', updated_at = ? WHERE request_no = ?",
             (ts, safe_no),
+        )
+        scope_txt = (
+            f"单份附件「#{target_files[0]['file_seq']} {target_files[0]['file_name']}」（{target_files[0]['copies']} 份）"
+            if len(target_files) == 1 and len(all_files) > 1
+            else f"共 {len(target_files)} 个 PDF 附件"
         )
         conn.execute(
             """
@@ -8780,7 +9458,7 @@ def trigger_print_request_paper(
                 "管理员补打" if is_reprint else "下发打印",
                 int(user["id"]),
                 actor,
-                f"{'管理员发起补打' if is_reprint else '触发实体打印'}（{row['copies']} 份）",
+                f"{'管理员发起补打' if is_reprint else '按顺序下发实体打印'}：{scope_txt}",
                 ts,
             ),
         )
@@ -8791,14 +9469,15 @@ def trigger_print_request_paper(
                 "PRINT_REQUEST_REPRINT" if is_reprint else "PRINT_REQUEST_PRINT",
                 safe_no,
                 f"{row['applicant_name']}:{row['title']}",
-                f"{'补打' if is_reprint else '打印'}文件《{row['title']}》（{row['copies']} 份）",
+                f"{'补打' if is_reprint else '打印'}《{row['title']}》：{scope_txt}",
             )
 
     return {
         "ok": True,
         "request_no": safe_no,
-        "status": job.get("status") or "QUEUED",
-        "message": job.get("message") or "已下发至内网实体打印机，预计 3~5 秒出纸...",
+        "dispatched_count": len(target_files),
+        "status": "QUEUED",
+        "message": f"已按顺序下发 {len(target_files)} 个 PDF 至内网实体打印机，预计 3~5 秒开始出纸...",
     }
 
 
@@ -8810,32 +9489,63 @@ def get_print_request_print_status(
     safe_no = _sanitize_pick_no(request_no)
     with db_read() as conn:
         row = conn.execute("SELECT * FROM print_request WHERE request_no = ?", (safe_no,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="打印申请单不存在")
-    if not _is_print_admin(user) and int(row["applicant_id"]) != int(user["id"]):
-        raise HTTPException(status_code=403, detail="无权查询该申请单打印状态")
+        if not row:
+            raise HTTPException(status_code=404, detail="打印申请单不存在")
+        if not _is_print_admin(user) and int(row["applicant_id"]) != int(user["id"]):
+            raise HTTPException(status_code=403, detail="无权查询该申请单打印状态")
+        files = _get_request_files_in_conn(conn, safe_no)
 
+    done_cnt = 0
+    fail_cnt = 0
+    busy_cnt = 0
+    running_cnt = 0
     with _PAPER_PRINT_LOCK:
-        job = dict(_PAPER_PRINT_JOBS.get(safe_no) or {})
+        for f in files:
+            job = _PAPER_PRINT_JOBS.get(f["job_key"])
+            if job and job.get("status") in ("QUEUED", "RUNNING"):
+                f["print_status"] = job["status"]
+                busy_cnt += 1
+                if job["status"] == "RUNNING":
+                    running_cnt += 1
+            fst = str(f.get("print_status") or "NONE").upper()
+            if fst == "PRINTED" or int(f.get("print_count") or 0) > 0:
+                done_cnt += 1
+            elif fst == "FAILED":
+                fail_cnt += 1
 
-    if job:
-        return {
-            "ok": True,
-            "request_no": safe_no,
-            "status": job.get("status") or row["print_status"] or "NONE",
-            "printer_name": job.get("printer_name") or row["last_printer"] or "",
-            "message": job.get("message") or "",
-            "error": job.get("error") or row["last_print_error"] or "",
-            "print_count": int(row["print_count"] or 0),
-        }
+    if running_cnt > 0:
+        eff_st = "RUNNING"
+    elif busy_cnt > 0:
+        eff_st = "QUEUED"
+    elif fail_cnt > 0:
+        eff_st = "FAILED"
+    elif files and done_cnt == len(files):
+        eff_st = "PRINTED"
+    else:
+        eff_st = row["print_status"] or "NONE"
+
     return {
         "ok": True,
         "request_no": safe_no,
-        "status": row["print_status"] or "NONE",
+        "status": eff_st,
+        "total_files": len(files),
+        "printed_files": done_cnt,
+        "failed_files": fail_cnt,
         "printer_name": row["last_printer"] or "",
-        "message": "",
+        "message": f"已完成 {done_cnt}/{len(files)} 个 PDF 出纸" if len(files) > 1 else "",
         "error": row["last_print_error"] or "",
         "print_count": int(row["print_count"] or 0),
+        "files": [
+            {
+                "id": f.get("id"),
+                "file_seq": f.get("file_seq"),
+                "file_name": f.get("file_name"),
+                "print_status": f.get("print_status"),
+                "print_count": int(f.get("print_count") or 0),
+                "last_print_error": f.get("last_print_error") or "",
+            }
+            for f in files
+        ],
     }
 
 
@@ -8859,8 +9569,10 @@ def cancel_print_request(
             return {"ok": True, "message": "该申请已取消"}
         if not admin_flag and row["status"] != "PENDING":
             raise HTTPException(status_code=400, detail="仅待审批状态的申请支持自行撤回")
-        if admin_flag and row["status"] == "APPROVED" and int(row["print_count"] or 0) > 0:
-            raise HTTPException(status_code=400, detail="已完成打印出纸的记录不可取消（保留完整追溯留痕）")
+        files = _get_request_files_in_conn(conn, safe_no)
+        any_printed = int(row["print_count"] or 0) > 0 or any(int(f.get("print_count") or 0) > 0 for f in files)
+        if admin_flag and row["status"] == "APPROVED" and any_printed:
+            raise HTTPException(status_code=400, detail="已有附件完成打印出纸的记录不可取消（保留完整追溯留痕）")
         if row["status"] == "REJECTED":
             raise HTTPException(status_code=400, detail="已驳回的申请无需取消")
 

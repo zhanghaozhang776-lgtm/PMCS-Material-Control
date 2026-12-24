@@ -246,19 +246,20 @@ def test_print_center(admin: dict, d1: dict, d2: dict):
     p_res = trigger_print_request_paper(req_no, user=d1)
     assert p_res["ok"] is True and p_res["status"] == "QUEUED"
 
-    # Robot polls pending-paper-print -> sees PRT job with need_fetch_pdf=False & copies=2
+    # Robot polls pending-paper-print -> sees PRT_F01 job with need_fetch_pdf=False & copies=2
     pending = robot_sync_pending_paper_print(_ok=True)
-    matched = [x for x in pending["items"] if x["sap_pick_no"] == req_no]
+    job_key_1 = f"{req_no}_F01"
+    matched = [x for x in pending["items"] if x["sap_pick_no"] == job_key_1]
     assert len(matched) == 1 and matched[0]["need_fetch_pdf"] is False and matched[0]["copies"] == 2
 
     # Robot downloads approved PDF cleanly (padded >= 1024 bytes)
-    fresp = robot_sync_download_cached_pdf(req_no, _ok=True)
+    fresp = robot_sync_download_cached_pdf(job_key_1, _ok=True)
     assert Path(fresp.path).stat().st_size >= 1024
 
     # Robot reports PRINTED -> print_count becomes 1, status PRINTED, log recorded
     robot_sync_report_paper_print(
         RobotPaperPrintReportReq(
-            sap_pick_no=req_no,
+            sap_pick_no=job_key_1,
             status="PRINTED",
             printer_name="HP LaserJet Pro M402-M403 PCL 6",
             message="已成功出纸 4 页 × 2 份",
@@ -275,7 +276,7 @@ def test_print_center(admin: dict, d1: dict, d2: dict):
     assert reprint_res["ok"] is True
     robot_sync_report_paper_print(
         RobotPaperPrintReportReq(
-            sap_pick_no=req_no,
+            sap_pick_no=job_key_1,
             status="PRINTED",
             printer_name="HP LaserJet Pro M402-M403 PCL 6",
             message="管理员补打完成",
@@ -336,6 +337,91 @@ def test_print_center(admin: dict, d1: dict, d2: dict):
     )
     assert rej_res["status"] == "REJECTED"
     print("[PASS] 6. Approve-and-print-now, self-cancel, and mandatory-reason reject verified")
+
+    # 7. Multi-PDF bundle: limits check (11 files blocked, combined 60 pages blocked) + 3-PDF sequential print + partial retry + single-file admin reprint
+    _assert_http_err(
+        lambda: create_print_request(
+            files=[_make_upload(f"f{i}.pdf", _make_fake_pdf(1)) for i in range(11)],
+            title="超数量测试",
+            project_code="HB",
+            copies=1,
+            purpose="测试",
+            user=d1,
+        ),
+        400,
+        "10 个",
+    )
+    _assert_http_err(
+        lambda: create_print_request(
+            files=[_make_upload(f"big{i}.pdf", _make_fake_pdf(20)) for i in range(3)],
+            title="合计超页测试",
+            project_code="HB",
+            copies=1,
+            purpose="测试",
+            user=d1,
+        ),
+        400,
+        "50 页",
+    )
+
+    multi = create_print_request(
+        files=[
+            _make_upload("01_装配图.pdf", _make_fake_pdf(3)),
+            _make_upload("02_BOM清单.pdf", _make_fake_pdf(5)),
+            _make_upload("03_检验卡.pdf", _make_fake_pdf(2)),
+        ],
+        copies_json="[2, 1, 3]",
+        title="HB 资料打包",
+        project_code="HB",
+        purpose="产线整套资料",
+        user=d1,
+    )
+    m_no = multi["request_no"]
+    assert multi["file_count"] == 3 and multi["page_count"] == 10
+
+    # Unapproved sub-file blocked on robot sync download
+    _assert_http_err(lambda: robot_sync_download_cached_pdf(f"{m_no}_F02", _ok=True), 403, "审批通过")
+
+    # Admin reviews & approves (only approve), then previews file #2 by file_id
+    det_m = get_print_request_detail(m_no, user=admin)
+    assert len(det_m["files"]) == 3
+    f2_id = det_m["files"][1]["id"]
+    p_resp2 = preview_print_request_pdf(m_no, file_id=f2_id, user=admin)
+    assert Path(p_resp2.path).exists()
+
+    review_print_request(m_no, PrintRequestReviewReq(decision="APPROVE", approve_note="3份全部通过", print_now=False), admin=admin)
+
+    # Designer triggers whole-bundle print -> 3 jobs enqueued in exact order F01, F02, F03
+    tr_m = trigger_print_request_paper(m_no, user=d1)
+    assert tr_m["dispatched_count"] == 3
+    pend_m = [x for x in robot_sync_pending_paper_print(_ok=True)["items"] if x["sap_pick_no"].startswith(m_no)]
+    assert [x["sap_pick_no"] for x in pend_m] == [f"{m_no}_F01", f"{m_no}_F02", f"{m_no}_F03"]
+    assert [x["copies"] for x in pend_m] == [2, 1, 3]
+
+    # Simulate F01 PRINTED, F02 FAILED (paper jam), F03 PRINTED
+    robot_sync_report_paper_print(RobotPaperPrintReportReq(sap_pick_no=f"{m_no}_F01", status="PRINTED", printer_name="HP M403d"), _ok=True)
+    robot_sync_report_paper_print(RobotPaperPrintReportReq(sap_pick_no=f"{m_no}_F02", status="FAILED", printer_name="HP M403d", error="卡纸"), _ok=True)
+    robot_sync_report_paper_print(RobotPaperPrintReportReq(sap_pick_no=f"{m_no}_F03", status="PRINTED", printer_name="HP M403d"), _ok=True)
+
+    st_partial = get_print_request_print_status(m_no, user=d1)
+    assert st_partial["status"] == "FAILED" and st_partial["printed_files"] == 2 and st_partial["failed_files"] == 1
+
+    # Designer retries whole request -> ONLY unprinted F02 is enqueued (F01 & F03 NOT wasted!)
+    tr_retry = trigger_print_request_paper(m_no, user=d1)
+    assert tr_retry["dispatched_count"] == 1
+    robot_sync_report_paper_print(RobotPaperPrintReportReq(sap_pick_no=f"{m_no}_F02", status="PRINTED", printer_name="HP M403d"), _ok=True)
+
+    st_done = get_print_request_print_status(m_no, user=d1)
+    assert st_done["status"] == "PRINTED" and st_done["printed_files"] == 3 and st_done["print_count"] == 1
+
+    # Designer now blocked from reprinting; Admin can single-file reprint just F02!
+    _assert_http_err(lambda: trigger_print_request_paper(m_no, user=d1), 400, "首次打印")
+    tr_one = trigger_print_request_paper(m_no, file_id=f2_id, user=admin)
+    assert tr_one["dispatched_count"] == 1
+    robot_sync_report_paper_print(RobotPaperPrintReportReq(sap_pick_no=f"{m_no}_F02", status="PRINTED", printer_name="HP M403d"), _ok=True)
+    det_final = get_print_request_detail(m_no, user=admin)
+    assert [f["print_count"] for f in det_final["files"]] == [1, 2, 1]
+    print("[PASS] 7. Multi-PDF bundle (limits, sequential order, partial retry, single-file admin reprint) verified")
 
 
 if __name__ == "__main__":

@@ -397,11 +397,33 @@ CREATE TABLE IF NOT EXISTS print_request (
     last_printed_by TEXT DEFAULT '',
     last_printed_at TEXT DEFAULT '',
     last_print_error TEXT DEFAULT '',
+    file_count INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_print_req_status ON print_request(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_print_req_applicant ON print_request(applicant_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS print_request_file (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_no TEXT NOT NULL,
+    file_seq INTEGER NOT NULL DEFAULT 1,
+    job_key TEXT NOT NULL UNIQUE,
+    file_name TEXT NOT NULL,
+    pdf_path TEXT NOT NULL,
+    file_size INTEGER NOT NULL DEFAULT 0,
+    page_count INTEGER NOT NULL DEFAULT 0,
+    copies INTEGER NOT NULL DEFAULT 1,
+    print_status TEXT NOT NULL DEFAULT 'NONE',
+    print_count INTEGER NOT NULL DEFAULT 0,
+    last_printer TEXT DEFAULT '',
+    last_printed_by TEXT DEFAULT '',
+    last_printed_at TEXT DEFAULT '',
+    last_print_error TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_print_file_req ON print_request_file(request_no, file_seq ASC);
 
 CREATE TABLE IF NOT EXISTS print_request_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -478,6 +500,34 @@ def init_db():
         ]:
             if col not in rpa_cols:
                 conn.execute(f"ALTER TABLE sap_rpa_queue ADD COLUMN {col} {col_def}")
+        pr_cols = {r[1] for r in conn.execute("PRAGMA table_info(print_request)").fetchall()}
+        if "file_count" not in pr_cols:
+            conn.execute("ALTER TABLE print_request ADD COLUMN file_count INTEGER NOT NULL DEFAULT 1")
+        # 兼容历史单文件打印申请：自动回填至 print_request_file 子表
+        legacy_prs = conn.execute(
+            """
+            SELECT pr.*
+            FROM print_request pr
+            WHERE NOT EXISTS (SELECT 1 FROM print_request_file pf WHERE pf.request_no = pr.request_no)
+            """
+        ).fetchall()
+        for lpr in legacy_prs:
+            jk = f"{lpr['request_no']}_F01"
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO print_request_file (
+                    request_no, file_seq, job_key, file_name, pdf_path, file_size, page_count, copies,
+                    print_status, print_count, last_printer, last_printed_by, last_printed_at, last_print_error,
+                    created_at, updated_at
+                ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    lpr["request_no"], jk, lpr["file_name"], lpr["pdf_path"], lpr["file_size"], lpr["page_count"],
+                    lpr["copies"], lpr["print_status"], lpr["print_count"], lpr["last_printer"],
+                    lpr["last_printed_by"], lpr["last_printed_at"], lpr["last_print_error"],
+                    lpr["created_at"], lpr["updated_at"],
+                ),
+            )
         cur = conn.execute("SELECT COUNT(*) AS c FROM sys_user")
         if cur.fetchone()["c"] == 0:
             ts = now_str()

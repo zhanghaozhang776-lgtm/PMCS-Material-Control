@@ -4582,42 +4582,94 @@
   function _printJobChip(row) {
     const st = String(row.print_status || "NONE").toUpperCase();
     const cnt = Number(row.print_count || 0);
+    const totalF = Number(row.file_count || (row.files ? row.files.length : 1) || 1);
+    const doneF = Number(row.printed_files ?? (cnt > 0 ? totalF : 0));
+    const failF = Number(row.failed_files || 0);
     const tipParts = [];
+    if (totalF > 1) tipParts.push(`附件进度：已出纸 ${doneF}/${totalF}${failF > 0 ? ` · 失败 ${failF}` : ""}`);
     if (row.last_printer) tipParts.push(`打印机：${row.last_printer}`);
     if (row.last_printed_by) tipParts.push(`打印人：${row.last_printed_by}`);
     if (row.last_printed_at) tipParts.push(`时间：${row.last_printed_at}`);
     if (row.last_print_error) tipParts.push(`异常：${row.last_print_error}`);
     const tip = tipParts.join(" · ");
-    if (st === "QUEUED") return Chip("排队出纸中…", "blue", "subtle", row.live_message || tip);
-    if (st === "RUNNING") return Chip("正在出纸…", "blue", "bold", row.live_message || tip);
-    if (st === "FAILED") return Chip("出纸失败", "rose", "caption", tip || "打印失败，点击详情查看原因");
-    if (cnt > 0 || st === "PRINTED") return Chip(`已出纸 ${Math.max(1, cnt)} 次`, "lime", "subtle", tip);
+    if (st === "QUEUED") return Chip(totalF > 1 ? `排队出纸 ${doneF}/${totalF}` : "排队出纸中…", "blue", "subtle", row.live_message || tip);
+    if (st === "RUNNING") return Chip(totalF > 1 ? `出纸中 ${doneF}/${totalF}` : "正在出纸…", "blue", "bold", row.live_message || tip);
+    if (st === "FAILED") return Chip(totalF > 1 && failF > 0 ? `部分失败 (${doneF}/${totalF})` : "出纸失败", "rose", "caption", tip || "打印失败，点击详情查看原因");
+    if (st === "PARTIAL") return Chip(`部分出纸 ${doneF}/${totalF}`, "amber", "subtle", tip);
+    if (cnt > 0 || st === "PRINTED") {
+      const lbl = totalF > 1 ? `已全出纸${cnt > 1 ? ` ${cnt}轮` : ` (${totalF}份)`}` : `已出纸 ${Math.max(1, cnt)} 次`;
+      return Chip(lbl, "lime", "subtle", tip);
+    }
     if (row.status === "APPROVED") return Chip("待打印", "neutral", "caption", "已批准，可点击打印纸质单");
     return `<span class="muted">-</span>`;
   }
 
+  function _printFileChip(f) {
+    const st = String(f.print_status || "NONE").toUpperCase();
+    const cnt = Number(f.print_count || 0);
+    const tip = [
+      f.last_printer ? `打印机：${f.last_printer}` : "",
+      f.last_printed_by ? `打印人：${f.last_printed_by}` : "",
+      f.last_printed_at ? `时间：${f.last_printed_at}` : "",
+      f.last_print_error ? `异常：${f.last_print_error}` : "",
+    ].filter(Boolean).join(" · ");
+    if (st === "QUEUED") return Chip("排队中", "blue", "subtle", tip);
+    if (st === "RUNNING") return Chip("出纸中", "blue", "bold", tip);
+    if (st === "FAILED") return Chip("出纸失败", "rose", "caption", tip);
+    if (cnt > 0 || st === "PRINTED") return Chip(`已出纸 ${Math.max(1, cnt)} 次`, "lime", "subtle", tip);
+    return Chip("未出纸", "neutral", "caption", tip);
+  }
+
   function openNewPrintReqModal(limits, onDone) {
     const projects = getProjectChoices();
+    const maxFiles = limits?.max_files || (isAdmin() ? 20 : 10);
     const maxMb = limits?.max_mb || (isAdmin() ? 50 : 20);
     const maxPages = limits?.max_pages || (isAdmin() ? 200 : 50);
     const maxCopies = limits?.max_copies || 5;
-    let pickedFile = null;
+    let pickedList = []; // [{ file, copies }]
 
     const m = openModal({
-      title: "新建文件打印申请",
-      subtitle: "上传 PDF 文件提交管理员审核，审核通过后可通过内网实体打印机直接出纸并全程留痕",
-      size: "md",
+      title: "新建文件打印申请（支持多 PDF）",
+      subtitle: "一次可上传多个 PDF 打包成一个申请单，管理员整单审核通过后按顺序全部出纸并全程留痕",
+      size: "lg",
       body: `
-        <div class="bui-dropzone" id="pr-dz" style="padding:18px 16px;margin-bottom:14px;">
-          <input type="file" accept=".pdf,application/pdf" class="hidden">
+        <div class="bui-dropzone" id="pr-dz" style="padding:16px;margin-bottom:12px;cursor:pointer;">
+          <input type="file" id="pr-file-inp" accept=".pdf,application/pdf" multiple class="hidden">
           ${ICONS.upload}
-          <h4 id="pr-dz-title">点击或拖拽上传待打印的 PDF 文件</h4>
-          <p id="pr-dz-sub">仅限 .pdf 格式 · 上限 ≤ ${maxMb} MB 且 ≤ ${maxPages} 页${isAdmin() ? "" : "（超大文件请联系管理员）"}</p>
+          <h4 id="pr-dz-title">点击或拖拽添加一个或多个 PDF 文件（可多次追加）</h4>
+          <p id="pr-dz-sub">仅限 .pdf · 最多 ${maxFiles} 个文件 · 单文件 ≤ ${maxMb} MB · 整单合计 ≤ ${maxPages} 页${isAdmin() ? "" : "（超大文件请联系管理员）"}</p>
         </div>
+
+        <div id="pr-file-list-wrap" class="hidden" style="margin-bottom:12px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <span id="pr-file-summary" style="font-size:12.5px;font-weight:600;"></span>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span class="muted" style="font-size:12px;">统一份数：</span>
+              <input type="number" id="pr-batch-copies" min="1" max="${maxCopies}" value="1" style="width:58px;height:28px;padding:2px 6px;font-size:12px;">
+              <button type="button" class="btn btn-xs btn-tonal" id="pr-apply-copies">应用到全部</button>
+              <button type="button" class="btn btn-xs" id="pr-clear-files">清空</button>
+            </div>
+          </div>
+          <div class="tbl-shell" style="max-height:190px;overflow:auto;">
+            <table class="tbl bui-table" style="font-size:12px;">
+              <thead>
+                <tr>
+                  <th style="width:46px;">顺序</th>
+                  <th>PDF 文件名</th>
+                  <th style="width:86px;">大小</th>
+                  <th style="width:92px;">份数 (1~${maxCopies})</th>
+                  <th style="width:54px;">操作</th>
+                </tr>
+              </thead>
+              <tbody id="pr-file-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
         <div class="form-grid">
           <label class="field full">
-            <span>文件标题 <b>*</b></span>
-            <input type="text" id="pr-title" maxlength="80" placeholder="选择 PDF 后自动带出文件名，也可自行修改">
+            <span>申请标题 <b>*</b></span>
+            <input type="text" id="pr-title" maxlength="80" placeholder="添加 PDF 后自动带出，也可自行修改（如：HB 机台装配工艺资料包）">
           </label>
           <label class="field">
             <span>关联项目（选填）</span>
@@ -4627,7 +4679,7 @@
             </select>
           </label>
           <label class="field">
-            <span>打印份数（1~${maxCopies} 份） <b>*</b></span>
+            <span>默认份数（新增文件默认份数）</span>
             <input type="number" id="pr-copies" min="1" max="${maxCopies}" value="1">
           </label>
           <label class="field full">
@@ -4641,52 +4693,153 @@
     });
     if (!m) return;
 
+    const dz = $("#pr-dz");
+    const fileInp = $("#pr-file-inp");
+    const listWrap = $("#pr-file-list-wrap");
+    const tbody = $("#pr-file-tbody");
+    const summaryEl = $("#pr-file-summary");
     const titleEl = $("#pr-title");
+    const defCopiesEl = $("#pr-copies");
+    const batchCopiesEl = $("#pr-batch-copies");
     const submitBtn = $("#pr-submit");
 
-    bindFileDropzone($("#pr-dz"), (file) => {
-      if (!file) return;
-      if (!String(file.name || "").toLowerCase().endsWith(".pdf")) {
-        toast("仅支持上传 PDF 文件（.pdf）", "error");
+    const renderFileList = () => {
+      if (!pickedList.length) {
+        listWrap.classList.add("hidden");
+        submitBtn.disabled = true;
+        submitBtn.textContent = "提交打印申请";
         return;
       }
-      if (file.size > maxMb * 1024 * 1024) {
-        toast(`文件超过 ${maxMb} MB 上限${isAdmin() ? "" : "，超大文件请联系管理员协助处理"}`, "error", 5000);
-        return;
-      }
-      pickedFile = file;
-      $("#pr-dz-title").textContent = `已选择：${file.name}`;
-      $("#pr-dz-sub").textContent = `文件大小 ${_fmtFileSize(file.size)} · 点击可重新选择`;
-      if (!titleEl.value.trim()) {
-        titleEl.value = file.name.replace(/\.pdf$/i, "").slice(0, 80);
-      }
+      listWrap.classList.remove("hidden");
       submitBtn.disabled = false;
-    });
+      submitBtn.textContent = `提交打印申请（${pickedList.length} 个 PDF）`;
+      const totalBytes = pickedList.reduce((acc, x) => acc + Number(x.file.size || 0), 0);
+      summaryEl.textContent = `已添加 ${pickedList.length}/${maxFiles} 个 PDF（合计 ${_fmtFileSize(totalBytes)}，将按下方顺序依次出纸）`;
+      tbody.innerHTML = pickedList
+        .map(
+          (item, idx) => `
+          <tr>
+            <td class="muted tabular-nums">#${idx + 1}</td>
+            <td style="font-weight:500;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(item.file.name)}">${esc(item.file.name)}</td>
+            <td class="muted tabular-nums">${_fmtFileSize(item.file.size)}</td>
+            <td><input type="number" class="pr-item-cp" data-idx="${idx}" min="1" max="${maxCopies}" value="${item.copies}" style="width:64px;height:26px;padding:2px 6px;font-size:12px;"></td>
+            <td><button type="button" class="btn-icon-sm" data-pr-rm="${idx}" title="移除该文件">${ICONS.x}</button></td>
+          </tr>`
+        )
+        .join("");
+
+      tbody.querySelectorAll(".pr-item-cp").forEach((inp) => {
+        inp.onchange = () => {
+          const i = Number(inp.dataset.idx);
+          let v = parseInt(inp.value || "1", 10);
+          if (Number.isNaN(v) || v < 1) v = 1;
+          if (v > maxCopies) v = maxCopies;
+          inp.value = String(v);
+          if (pickedList[i]) pickedList[i].copies = v;
+        };
+      });
+      tbody.querySelectorAll("[data-pr-rm]").forEach((btn) => {
+        btn.onclick = () => {
+          const i = Number(btn.dataset.prRm);
+          pickedList.splice(i, 1);
+          renderFileList();
+        };
+      });
+    };
+
+    const addFiles = (rawFiles) => {
+      const arr = Array.from(rawFiles || []);
+      if (!arr.length) return;
+      const defCp = Math.max(1, Math.min(maxCopies, parseInt(defCopiesEl.value || "1", 10) || 1));
+      let skippedNonPdf = 0;
+      let skippedBig = 0;
+      let skippedDup = 0;
+      let skippedLimit = 0;
+
+      for (const f of arr) {
+        if (!String(f.name || "").toLowerCase().endsWith(".pdf")) {
+          skippedNonPdf += 1;
+          continue;
+        }
+        if (f.size > maxMb * 1024 * 1024) {
+          skippedBig += 1;
+          continue;
+        }
+        if (pickedList.some((x) => x.file.name === f.name && x.file.size === f.size)) {
+          skippedDup += 1;
+          continue;
+        }
+        if (pickedList.length >= maxFiles) {
+          skippedLimit += 1;
+          continue;
+        }
+        pickedList.push({ file: f, copies: defCp });
+      }
+      if (skippedNonPdf) toast(`已忽略 ${skippedNonPdf} 个非 PDF 文件（仅支持 .pdf）`, "warn");
+      if (skippedBig) toast(`有 ${skippedBig} 个文件超过 ${maxMb} MB 上限${isAdmin() ? "" : "，超大文件请联系管理员"}`, "error", 5000);
+      if (skippedDup) toast(`已自动跳过 ${skippedDup} 个重复文件`, "info");
+      if (skippedLimit) toast(`单次最多上传 ${maxFiles} 个 PDF，超出的 ${skippedLimit} 个文件未加入`, "warn");
+
+      if (pickedList.length && !titleEl.value.trim()) {
+        const base = pickedList[0].file.name.replace(/\.pdf$/i, "").slice(0, 60);
+        titleEl.value = pickedList.length > 1 ? `${base} 等 ${pickedList.length} 个文件` : base;
+      }
+      renderFileList();
+    };
+
+    dz.onclick = (e) => {
+      if (e.target !== fileInp) fileInp.click();
+    };
+    fileInp.onchange = () => {
+      addFiles(fileInp.files);
+      fileInp.value = "";
+    };
+    dz.ondragover = (e) => {
+      e.preventDefault();
+      dz.classList.add("drag");
+    };
+    dz.ondragleave = () => dz.classList.remove("drag");
+    dz.ondrop = (e) => {
+      e.preventDefault();
+      dz.classList.remove("drag");
+      addFiles(e.dataTransfer?.files);
+    };
+
+    $("#pr-apply-copies").onclick = () => {
+      let v = parseInt(batchCopiesEl.value || "1", 10);
+      if (Number.isNaN(v) || v < 1) v = 1;
+      if (v > maxCopies) v = maxCopies;
+      batchCopiesEl.value = String(v);
+      defCopiesEl.value = String(v);
+      pickedList.forEach((x) => { x.copies = v; });
+      renderFileList();
+      toast(`已将全部 ${pickedList.length} 个 PDF 份数设为 ${v} 份`, "ok");
+    };
+    $("#pr-clear-files").onclick = () => {
+      pickedList = [];
+      renderFileList();
+    };
 
     $("#pr-cancel").onclick = closeModal;
     submitBtn.onclick = () =>
       withButtonLock(
         submitBtn,
         async () => {
-          if (!pickedFile) {
-            toast("请先选择需要打印的 PDF 文件", "error");
+          if (!pickedList.length) {
+            toast("请至少添加一个需要打印的 PDF 文件", "error");
             return;
           }
           const title = titleEl.value.trim();
           if (!title) {
-            toast("请填写文件标题", "error");
-            return;
-          }
-          const copies = parseInt($("#pr-copies").value || "1", 10);
-          if (Number.isNaN(copies) || copies < 1 || copies > maxCopies) {
-            toast(`打印份数必须在 1 ~ ${maxCopies} 份之间`, "error");
+            toast("请填写申请标题", "error");
             return;
           }
           const fd = new FormData();
-          fd.append("file", pickedFile);
+          pickedList.forEach((item) => fd.append("files", item.file));
+          fd.append("copies_json", JSON.stringify(pickedList.map((x) => x.copies)));
+          fd.append("copies", String(pickedList[0].copies || 1));
           fd.append("title", title);
           fd.append("project_code", $("#pr-proj").value);
-          fd.append("copies", String(copies));
           fd.append("purpose", $("#pr-purpose").value.trim());
           try {
             const res = await api("/api/print-requests", { method: "POST", body: fd });
@@ -4695,7 +4848,7 @@
             if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
             if (typeof onDone === "function") await onDone();
           } catch (err) {
-            toast(err.message || "提交失败", "error", 5000);
+            toast(err.message || "提交失败", "error", 5500);
           }
         },
         "上传并提交中…"
@@ -4724,7 +4877,7 @@
     main.innerHTML = `
       <div class="page-head">
         <div>
-          <h1 class="page-title"><span class="page-title-row">文件打印申请 ${HelpTip("设计师上传 PDF 文件发起打印申请，管理员在线预览审核通过后方可通过内网实体打印机出纸，全链路自动留痕可追溯")}</span></h1>
+          <h1 class="page-title"><span class="page-title-row">文件打印申请 ${HelpTip("设计师可一次上传多个 PDF 文件发起打印申请，管理员逐份预览并整单审核通过后按顺序自动出纸，全链路留痕可追溯")}</span></h1>
         </div>
         <div class="page-actions">
           <span id="pr-robot-badge"></span>
@@ -4755,7 +4908,7 @@
       let tries = 0;
       const timer = setInterval(async () => {
         tries += 1;
-        if (!document.getElementById("pr-dt") || tries > 60) {
+        if (!document.getElementById("pr-dt") || tries > 120) {
           clearInterval(timer);
           activePollTimers.delete(requestNo);
           return;
@@ -4766,12 +4919,13 @@
           if (s === "PRINTED") {
             clearInterval(timer);
             activePollTimers.delete(requestNo);
-            toast(`文件 ${requestNo} 已成功发送至实体打印机「${st.printer_name || "内网打印机"}」出纸`, "ok", 5000);
+            const cntTxt = Number(st.total_files || 1) > 1 ? `全部 ${st.total_files} 个 PDF ` : "";
+            toast(`文件 ${requestNo} ${cntTxt}已成功发送至实体打印机「${st.printer_name || "内网打印机"}」出纸`, "ok", 5000);
             await loadData();
           } else if (s === "FAILED") {
             clearInterval(timer);
             activePollTimers.delete(requestNo);
-            toast(`文件 ${requestNo} 打印失败：${st.error || st.message || "请检查打印机状态"}`, "error", 6000);
+            toast(`文件 ${requestNo} 有附件出纸失败（已完成 ${st.printed_files || 0}/${st.total_files || 1}）：${st.error || "请点击详情重打失败文件"}`, "error", 6500);
             await loadData();
           }
         } catch (_) {}
@@ -4779,14 +4933,28 @@
       activePollTimers.set(requestNo, timer);
     };
 
-    const triggerPrint = async (row, triggerBtn = null) => {
-      const isReprint = Number(row.print_count || 0) >= 1;
+    const triggerPrint = async (row, triggerBtn = null, singleFile = null) => {
+      const totalF = Number(row.file_count || (row.files ? row.files.length : 1) || 1);
+      const isSingleSub = !!singleFile;
+      const isReprint = isSingleSub
+        ? Number(singleFile.print_count || 0) >= 1
+        : Number(row.print_count || 0) >= 1;
+      const titleTxt = isSingleSub
+        ? `${isReprint ? "补打" : "打印"}单份附件 · ${row.request_no} #${singleFile.file_seq}`
+        : isReprint
+        ? `整单补打纸质文件 · ${row.request_no}`
+        : `打印纸质文件 · ${row.request_no}`;
+      const msgTxt = isSingleSub
+        ? `确定将附件 #${singleFile.file_seq}《${singleFile.file_name}》（${singleFile.page_count ? `${singleFile.page_count} 页 · ` : ""}${singleFile.copies} 份）发送至内网实体打印机出纸吗？`
+        : totalF > 1
+        ? `确定将已批准申请单《${row.title}》下的全部 ${totalF} 个 PDF（共 ${row.page_count || "?"} 页）按顺序发送至内网实体打印机出纸吗？`
+        : `确定将已批准文件《${row.title}》（${row.page_count ? `${row.page_count} 页 · ` : ""}${row.copies} 份）发送至内网实体打印机出纸吗？`;
       const ok = await openConfirmModal({
-        title: isReprint ? `补打纸质文件 · ${row.request_no}` : `打印纸质文件 · ${row.request_no}`,
-        message: `确定将已批准文件《${row.title}》（${row.page_count ? `${row.page_count} 页 · ` : ""}${row.copies} 份）发送至内网实体打印机出纸吗？`,
+        title: titleTxt,
+        message: msgTxt,
         detail: isReprint
-          ? `该文件此前已打印 ${row.print_count} 次，本次为管理员补打，系统将自动累计打印次数并写入审计日志。`
-          : "请确认打印完成后及时到打印机处取走纸质材料；出纸结果与打印人将自动留痕。",
+          ? "本次为管理员补打操作，系统将自动累计打印次数并写入完整审计日志。"
+          : "出纸结果与打印人将自动留痕；多文件会按顺序依次出纸，请及时到打印机取件。",
         confirmText: isReprint ? "确认补打" : "确认立即打印",
       });
       if (!ok) return;
@@ -4794,15 +4962,16 @@
         triggerBtn,
         async () => {
           try {
-            const res = await api(`/api/print-requests/${encodeURIComponent(row.request_no)}/print`, {
-              method: "POST",
-            });
+            const url = isSingleSub
+              ? `/api/print-requests/${encodeURIComponent(row.request_no)}/print?file_id=${encodeURIComponent(singleFile.id)}`
+              : `/api/print-requests/${encodeURIComponent(row.request_no)}/print`;
+            const res = await api(url, { method: "POST" });
             toast(res.message || "已下发至内网实体打印机", "ok", 4500);
             closeDrawer();
             await loadData();
             pollPrintJob(row.request_no);
           } catch (err) {
-            toast(err.message || "下发打印失败", "error", 5000);
+            toast(err.message || "下发打印失败", "error", 5500);
           }
         },
         "下发中…"
@@ -4835,21 +5004,54 @@
     };
 
     const openReviewModal = (row) => {
+      const flist = Array.isArray(row.files) && row.files.length
+        ? row.files
+        : [{ id: 0, file_seq: 1, file_name: row.file_name, page_count: row.page_count, copies: row.copies, file_size: row.file_size }];
       const m = openModal({
         title: `审核文件打印申请 · ${row.request_no}`,
         subtitle: `申请人：${row.applicant_name}${row.applicant_dept ? ` (${row.applicant_dept})` : ""} · 提交于 ${(row.created_at || "").slice(0, 16)}`,
-        size: "md",
+        size: "lg",
         body: `
           <div class="dr-kv-grid" style="margin-bottom:12px;">
-            <div class="dr-kv full"><small>文件标题 / 原始文件名</small><b>${esc(row.title)}</b><div class="muted" style="font-size:12px;">${esc(row.file_name)}</div></div>
-            <div class="dr-kv"><small>页数 / 份数 / 大小</small><b class="tabular-nums">${row.page_count ? `${row.page_count} 页` : "未知页数"} · ${row.copies} 份 · ${_fmtFileSize(row.file_size)}</b></div>
+            <div class="dr-kv full"><small>申请标题</small><b>${esc(row.title)}</b></div>
+            <div class="dr-kv"><small>附件数量 / 总页数 / 总大小</small><b class="tabular-nums">${flist.length} 个 PDF · 共 ${row.page_count || "?"} 页 · ${_fmtFileSize(row.file_size)}</b></div>
             <div class="dr-kv"><small>关联项目</small><div>${row.project_code ? Chip(row.project_code, "blue", "caption") : "<span class='muted'>未指定</span>"}</div></div>
             <div class="dr-kv full"><small>打印用途 / 说明</small><span>${esc(row.purpose || "无")}</span></div>
           </div>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:10px;background:var(--color-surface-secondary);border:1px solid var(--color-separator-border);margin-bottom:12px;">
-            <span style="font-size:13px;">建议先在线预览 PDF 确认内容与页数后再审批</span>
-            <button type="button" class="btn btn-sm btn-tonal" id="prv-open-pdf">${ICONS.eye}<span>在线预览 PDF</span></button>
+
+          <div style="margin-bottom:12px;">
+            <div style="font-size:12.5px;font-weight:600;margin-bottom:6px;">待审核 PDF 附件清单（共 ${flist.length} 个，建议逐份点击「在线预览」核对内容）：</div>
+            <div class="tbl-shell" style="max-height:210px;overflow:auto;">
+              <table class="tbl bui-table" style="font-size:12px;">
+                <thead>
+                  <tr>
+                    <th style="width:48px;">顺序</th>
+                    <th>PDF 文件名</th>
+                    <th style="width:92px;">页数 × 份数</th>
+                    <th style="width:78px;">大小</th>
+                    <th style="width:92px;">内容核对</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${flist
+                    .map(
+                      (f) => `
+                    <tr>
+                      <td class="muted tabular-nums">#${f.file_seq || 1}</td>
+                      <td style="font-weight:500;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(f.file_name)}">${esc(f.file_name)}</td>
+                      <td class="tabular-nums">${f.page_count ? `${f.page_count}页` : "?"} × <b>${f.copies || 1}份</b></td>
+                      <td class="muted tabular-nums">${_fmtFileSize(f.file_size)}</td>
+                      <td>
+                        <button type="button" class="btn btn-xs btn-tonal" data-prv-pdf="${esc(f.id || 0)}" data-prv-fname="${esc(f.file_name || `${row.request_no}.pdf`)}">${ICONS.eye}<span>预览</span></button>
+                      </td>
+                    </tr>`
+                    )
+                    .join("")}
+                </tbody>
+              </table>
+            </div>
           </div>
+
           <label class="field">
             <span>审批意见 / 驳回原因（驳回时必填）</span>
             <input type="text" id="prv-note" maxlength="300" placeholder="通过可留空，驳回请写明原因">
@@ -4858,14 +5060,19 @@
           <button type="button" class="btn btn-danger" id="prv-reject" style="margin-right:auto;">驳回</button>
           <button type="button" class="btn" id="prv-cancel">取消</button>
           <button type="button" class="btn btn-tonal" id="prv-approve-only">仅批准</button>
-          <button type="button" class="btn btn-primary" id="prv-approve-print">${ICONS.printer}<span>批准并立即打印</span></button>`,
+          <button type="button" class="btn btn-primary" id="prv-approve-print">${ICONS.printer}<span>批准并立即打印${flist.length > 1 ? `（${flist.length}份）` : ""}</span></button>`,
       });
       if (!m) return;
 
-      $("#prv-open-pdf").onclick = () =>
-        PMCS.openAuthedFile(`/api/print-requests/${encodeURIComponent(row.request_no)}/pdf`, row.file_name || `${row.request_no}.pdf`).catch((e) =>
-          toast(e.message, "error")
-        );
+      m.el.querySelectorAll("[data-prv-pdf]").forEach((btn) => {
+        btn.onclick = () => {
+          const fid = Number(btn.dataset.prvPdf || 0);
+          const url = fid > 0
+            ? `/api/print-requests/${encodeURIComponent(row.request_no)}/pdf?file_id=${fid}`
+            : `/api/print-requests/${encodeURIComponent(row.request_no)}/pdf`;
+          PMCS.openAuthedFile(url, btn.dataset.prvFname || `${row.request_no}.pdf`).catch((e) => toast(e.message, "error"));
+        };
+      });
       $("#prv-cancel").onclick = closeModal;
 
       const submitReview = (decision, printNow, btnEl) =>
@@ -4911,10 +5118,12 @@
       if (!dr) return;
 
       let detail = row;
+      let files = [];
       let logs = [];
       try {
         const res = await api(`/api/print-requests/${encodeURIComponent(row.request_no)}`);
         detail = res.item || row;
+        files = res.files || [];
         logs = res.logs || [];
       } catch (err) {
         if (dr.bodyEl) dr.bodyEl.innerHTML = `<div class="alert-banner"><h4>加载失败</h4><p>${esc(err.message)}</p></div>`;
@@ -4922,8 +5131,10 @@
       }
 
       const isMine = Number(detail.applicant_id) === Number(state.user?.id);
-      const canPrint = detail.status === "APPROVED" && (isAdmin() || (isMine && Number(detail.print_count || 0) === 0));
-      const canCancel = (detail.status === "PENDING" && (isMine || isAdmin())) || (isAdmin() && detail.status === "APPROVED" && Number(detail.print_count || 0) === 0);
+      const hasUnprintedFile = files.some((f) => Number(f.print_count || 0) === 0);
+      const anyPrintedFile = Number(detail.print_count || 0) > 0 || files.some((f) => Number(f.print_count || 0) > 0);
+      const canPrintAll = detail.status === "APPROVED" && (isAdmin() || (isMine && hasUnprintedFile));
+      const canCancel = (detail.status === "PENDING" && (isMine || isAdmin())) || (isAdmin() && detail.status === "APPROVED" && !anyPrintedFile);
 
       const logTone = (a) => {
         const s = String(a || "");
@@ -4936,14 +5147,14 @@
 
       if (dr.bodyEl) {
         dr.bodyEl.innerHTML = `
-          <div class="dr-kv-grid" style="margin-bottom:16px;">
+          <div class="dr-kv-grid" style="margin-bottom:14px;">
             <div class="dr-kv"><small>打印单号</small><b class="mono">${esc(detail.request_no)}</b></div>
             <div class="dr-kv"><small>审批状态</small><div>${_printApprovalChip(detail.status)}</div></div>
-            <div class="dr-kv full"><small>文件标题 / 原始文件名</small><b>${esc(detail.title)}</b><div class="muted" style="font-size:12px;">${esc(detail.file_name)}</div></div>
+            <div class="dr-kv full"><small>申请标题</small><b>${esc(detail.title)}</b></div>
             <div class="dr-kv"><small>申请人 / 部门</small><span>${esc(detail.applicant_name)}${detail.applicant_dept ? ` · ${esc(detail.applicant_dept)}` : ""}</span></div>
             <div class="dr-kv"><small>关联项目</small><div>${detail.project_code ? Chip(detail.project_code, "blue", "caption") : "<span class='muted'>未指定</span>"}</div></div>
-            <div class="dr-kv"><small>页数 / 份数 / 大小</small><b class="tabular-nums">${detail.page_count ? `${detail.page_count} 页` : "未知"} · ${detail.copies} 份 · ${_fmtFileSize(detail.file_size)}</b></div>
-            <div class="dr-kv"><small>出纸状态 / 累计次数</small><div>${_printJobChip(detail)}</div></div>
+            <div class="dr-kv"><small>附件总数 / 合计页数 / 总大小</small><b class="tabular-nums">${files.length || 1} 个 PDF · 共 ${detail.page_count || "?"} 页 · ${_fmtFileSize(detail.file_size)}</b></div>
+            <div class="dr-kv"><small>整单出纸状态</small><div>${_printJobChip(Object.assign({}, detail, { files, printed_files: files.filter((f) => Number(f.print_count || 0) > 0 || f.print_status === "PRINTED").length, failed_files: files.filter((f) => f.print_status === "FAILED").length }))}</div></div>
             <div class="dr-kv full"><small>打印用途 / 备注</small><span>${esc(detail.purpose || "无")}</span></div>
             <div class="dr-kv"><small>审批人 / 审批时间</small><span>${esc(detail.approver_name || "-")}${detail.approved_at ? ` · ${esc(detail.approved_at.slice(0, 16))}` : ""}</span></div>
             <div class="dr-kv"><small>审批意见</small><span>${esc(detail.approve_note || "-")}</span></div>
@@ -4951,6 +5162,39 @@
             <div class="dr-kv"><small>使用实体打印机</small><span>${esc(detail.last_printer || "-")}</span></div>
             ${detail.last_print_error ? `<div class="dr-kv full"><small style="color:var(--color-text-error-primary);">最近打印异常</small><span style="color:var(--color-text-error-primary);">${esc(detail.last_print_error)}</span></div>` : ""}
           </div>
+
+          <h4 style="margin:0 0 8px;font-size:13.5px;">PDF 附件明细（共 ${files.length} 个，按顺序出纸）</h4>
+          <div class="tbl-shell" style="margin-bottom:16px;"><div class="tbl-in"><table class="tbl bui-table" style="font-size:12px;">
+            <thead><tr><th style="width:46px;">顺序</th><th>PDF 文件名</th><th style="width:88px;">页数×份数</th><th style="width:94px;">出纸状态</th><th style="width:142px;">操作</th></tr></thead>
+            <tbody>
+              ${files
+                .map((f) => {
+                  const fBusy = ["QUEUED", "RUNNING"].includes(String(f.print_status || "").toUpperCase());
+                  const canPrintOne = detail.status === "APPROVED" && !fBusy && (isAdmin() || (isMine && Number(f.print_count || 0) === 0));
+                  const pdfBase = f.id
+                    ? `/api/print-requests/${encodeURIComponent(detail.request_no)}/pdf?file_id=${f.id}`
+                    : `/api/print-requests/${encodeURIComponent(detail.request_no)}/pdf`;
+                  return `<tr>
+                    <td class="muted tabular-nums">#${f.file_seq || 1}</td>
+                    <td>
+                      <div style="font-weight:500;max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(f.file_name)}">${esc(f.file_name)}</div>
+                      <div class="muted" style="font-size:11px;">${_fmtFileSize(f.file_size)}</div>
+                    </td>
+                    <td class="tabular-nums">${f.page_count ? `${f.page_count}页` : "?"} × <b>${f.copies || 1}份</b></td>
+                    <td>${_printFileChip(f)}</td>
+                    <td>
+                      <div class="row-ops">
+                        <a class="btn-icon-sm" href="javascript:void(0)" data-auth-href="${pdfBase}" data-auth-mode="open" data-auth-name="${esc(f.file_name)}" data-tip="在线预览">${ICONS.eye}</a>
+                        <a class="btn-icon-sm" href="javascript:void(0)" data-auth-href="${pdfBase}${pdfBase.includes("?") ? "&" : "?"}download=true" data-auth-mode="download" data-auth-name="${esc(f.file_name)}" data-tip="下载原件">${ICONS.download}</a>
+                        ${canPrintOne && f.id ? `<button type="button" class="btn btn-xs btn-tonal" data-dr-pr-one="${f.id}">${Number(f.print_count || 0) > 0 ? "补打" : "单打"}</button>` : ""}
+                      </div>
+                    </td>
+                  </tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table></div></div>
+
           <h4 style="margin:0 0 8px;font-size:13.5px;">全链路留痕与追溯日志（${logs.length} 条）</h4>
           ${
             logs.length
@@ -4971,16 +5215,21 @@
                 </table></div></div>`
               : `<div class="muted" style="padding:18px;text-align:center;">暂无日志记录</div>`
           }`;
+
+        dr.bodyEl.querySelectorAll("[data-dr-pr-one]").forEach((btn) => {
+          btn.onclick = () => {
+            const fObj = files.find((x) => String(x.id) === String(btn.dataset.drPrOne));
+            if (fObj) triggerPrint(detail, btn, fObj);
+          };
+        });
       }
 
       const foot = document.createElement("div");
       foot.className = "bui-drawer-foot";
       foot.innerHTML = `
         ${canCancel ? `<button type="button" class="btn btn-sm btn-danger-outline" id="dr-pr-cancel" style="margin-right:auto;">取消申请</button>` : ""}
-        <a class="btn btn-sm" href="javascript:void(0)" data-auth-href="/api/print-requests/${encodeURIComponent(detail.request_no)}/pdf" data-auth-mode="open" data-auth-name="${esc(detail.file_name || `${detail.request_no}.pdf`)}">${ICONS.eye}<span>预览 PDF</span></a>
-        <a class="btn btn-sm" href="javascript:void(0)" data-auth-href="/api/print-requests/${encodeURIComponent(detail.request_no)}/pdf?download=true" data-auth-mode="download" data-auth-name="${esc(detail.file_name || `${detail.request_no}.pdf`)}">${ICONS.download}<span>下载原件</span></a>
         ${isAdmin() && detail.status === "PENDING" ? `<button type="button" class="btn btn-sm btn-primary" id="dr-pr-review">立即审核</button>` : ""}
-        ${canPrint ? `<button type="button" class="btn btn-sm btn-primary" id="dr-pr-print">${ICONS.printer}<span>${Number(detail.print_count || 0) > 0 ? "管理员补打" : "打印纸质单"}</span></button>` : ""}`;
+        ${canPrintAll ? `<button type="button" class="btn btn-sm btn-primary" id="dr-pr-print">${ICONS.printer}<span>${Number(detail.print_count || 0) > 0 ? "管理员整单补打" : files.length > 1 ? `按顺序打印全部 (${files.length}个)` : "打印纸质单"}</span></button>` : ""}`;
       if (dr.el) {
         const oldFoot = dr.el.querySelector(".bui-drawer-foot");
         if (oldFoot) oldFoot.remove();
@@ -4990,8 +5239,8 @@
       const rBtn = foot.querySelector("#dr-pr-review");
       const pBtn = foot.querySelector("#dr-pr-print");
       if (cBtn) cBtn.onclick = () => doCancel(detail, cBtn);
-      if (rBtn) rBtn.onclick = () => openReviewModal(detail);
-      if (pBtn) pBtn.onclick = () => triggerPrint(detail, pBtn);
+      if (rBtn) rBtn.onclick = () => openReviewModal(Object.assign({}, detail, { files }));
+      if (pBtn) pBtn.onclick = () => triggerPrint(Object.assign({}, detail, { files }), pBtn);
     };
 
     async function loadData() {
@@ -5044,11 +5293,15 @@
             {
               key: "title",
               label: "打印文件",
-              render: (r) =>
-                CellStack(esc(r.title || "-"), esc(r.file_name || "-"), {
-                  maxWidth: "220px",
-                  title: [r.title, r.file_name, r.purpose ? `用途：${r.purpose}` : ""].filter(Boolean).join(" | "),
-                }),
+              render: (r) => {
+                const fc = Number(r.file_count || (r.files ? r.files.length : 1) || 1);
+                const badge = fc > 1 ? `<span class="cell-badge-cnt">${fc}个PDF</span>` : "";
+                const flTip = (r.files || []).map((f) => `#${f.file_seq} ${f.file_name}(${f.page_count || "?"}页×${f.copies}份)`).join(" | ");
+                return CellStack(`${esc(r.title || "-")}${badge}`, esc(r.file_name || "-"), {
+                  maxWidth: "240px",
+                  title: [r.title, flTip || r.file_name, r.purpose ? `用途：${r.purpose}` : ""].filter(Boolean).join(" | "),
+                });
+              },
             },
             {
               key: "project_code",
@@ -5058,9 +5311,13 @@
             {
               key: "copies",
               label: "页数 / 份数",
-              sortVal: (r) => Number(r.page_count || 0) * Number(r.copies || 1),
-              render: (r) =>
-                `<span class="tabular-nums">${r.page_count ? `${r.page_count}页` : "未知"} × <b>${r.copies || 1}份</b></span><div class="muted" style="font-size:11px;">${_fmtFileSize(r.file_size)}</div>`,
+              sortVal: (r) => Number(r.page_count || 0),
+              render: (r) => {
+                const flist = r.files || [];
+                const uniqCp = new Set(flist.map((x) => Number(x.copies || 1)));
+                const cpTxt = flist.length > 1 && uniqCp.size > 1 ? "逐份设定" : `${r.copies || 1}份`;
+                return `<span class="tabular-nums">${r.page_count ? `共${r.page_count}页` : "未知"} · <b>${cpTxt}</b></span><div class="muted" style="font-size:11px;">${_fmtFileSize(r.file_size)}</div>`;
+              },
             },
             {
               key: "applicant_name",
@@ -5095,22 +5352,28 @@
               filterable: false,
               render: (r) => {
                 const isMine = Number(r.applicant_id) === Number(state.user?.id);
-                const canPrint = r.status === "APPROVED" && (isAdmin() || (isMine && Number(r.print_count || 0) === 0));
+                const flist = r.files || [];
+                const hasUnprinted = flist.length ? flist.some((f) => Number(f.print_count || 0) === 0) : Number(r.print_count || 0) === 0;
+                const canPrint = r.status === "APPROVED" && (isAdmin() || (isMine && hasUnprinted));
                 const isBusy = ["QUEUED", "RUNNING"].includes(String(r.print_status || "").toUpperCase());
+                const fc = Number(r.file_count || flist.length || 1);
                 let primaryBtn = "";
                 if (isAdmin() && r.status === "PENDING") {
                   primaryBtn = `<button type="button" class="btn btn-xs btn-primary" data-pr-review="${esc(r.request_no)}">审核</button>`;
                 } else if (canPrint && !isBusy) {
-                  const lbl = Number(r.print_count || 0) > 0 ? "补打" : "打印";
-                  primaryBtn = `<button type="button" class="btn btn-xs btn-tonal" data-pr-print="${esc(r.request_no)}" data-tip="发送至内网实体打印机出纸">${ICONS.printer}<span>${lbl}</span></button>`;
+                  const lbl = Number(r.print_count || 0) > 0 ? "补打" : Number(r.failed_files || 0) > 0 ? "重试" : "打印";
+                  primaryBtn = `<button type="button" class="btn btn-xs btn-tonal" data-pr-print="${esc(r.request_no)}" data-tip="按顺序发送至内网实体打印机出纸">${ICONS.printer}<span>${lbl}</span></button>`;
                 } else if (r.status === "PENDING" && isMine) {
                   primaryBtn = `<button type="button" class="btn btn-xs" data-pr-cancel="${esc(r.request_no)}">撤回</button>`;
                 }
+                const pdfBtn = fc > 1
+                  ? `<button type="button" class="btn-icon-sm" data-pr-view="${esc(r.request_no)}" data-tip="查看并预览全部 ${fc} 个 PDF 附件">${ICONS.fileText}</button>`
+                  : `<a class="btn-icon-sm" href="javascript:void(0)" data-auth-href="/api/print-requests/${encodeURIComponent(r.request_no)}/pdf" data-auth-mode="open" data-auth-name="${esc(r.file_name || `${r.request_no}.pdf`)}" data-tip="在线预览 PDF 原件">${ICONS.fileText}</a>`;
                 return `
                   <div class="row-ops">
                     ${primaryBtn}
-                    <a class="btn-icon-sm" href="javascript:void(0)" data-auth-href="/api/print-requests/${encodeURIComponent(r.request_no)}/pdf" data-auth-mode="open" data-auth-name="${esc(r.file_name || `${r.request_no}.pdf`)}" data-tip="在线预览 PDF 原件">${ICONS.fileText}</a>
-                    <button type="button" class="btn-icon-sm" data-pr-view="${esc(r.request_no)}" data-tip="查看详情与全链路追溯日志">${ICONS.eye}</button>
+                    ${pdfBtn}
+                    <button type="button" class="btn-icon-sm" data-pr-view="${esc(r.request_no)}" data-tip="查看附件明细与全链路追溯日志">${ICONS.eye}</button>
                   </div>`;
               },
             },
