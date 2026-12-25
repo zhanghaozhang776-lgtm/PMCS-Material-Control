@@ -613,13 +613,15 @@ def import_purchase_list_workbook(path: Path, force: bool = False, bypass_circui
                     loc = ex_row["storage_loc"]
                     before_rem = float(ex_row["remaining_qty"] or 0)
                     before_arr = float(ex_row["arrived_locked_qty"] or 0)
+                    before_def = float(ex_row["borrow_deferred_qty"] or 0)
                     new_arr = round(before_arr + newly_arrived, 4)
                     new_rem = max(before_rem, new_arr)
+                    new_def = min(new_rem, max(0.0, round(before_def - newly_arrived, 4)))
                     new_target = round(float(ex_row["consumed_qty"] or 0) + new_rem, 4)
                     new_src = "MERGED" if ex_row["lock_source"] == "MANUAL" else "AUTO_PO_ARRIVAL"
                     conn.execute(
-                        "UPDATE project_reservation SET target_qty=?, remaining_qty=?, arrived_locked_qty=?, lock_source=?, updated_by='系统自动(在途入库)', updated_at=? WHERE id=?",
-                        (new_target, new_rem, new_arr, new_src, ts, ex_row["id"]),
+                        "UPDATE project_reservation SET target_qty=?, remaining_qty=?, arrived_locked_qty=?, borrow_deferred_qty=?, lock_source=?, updated_by='系统自动(在途入库)', updated_at=? WHERE id=?",
+                        (new_target, new_rem, new_arr, new_def, new_src, ts, ex_row["id"]),
                     )
                 else:
                     s_loc_row = conn.execute(

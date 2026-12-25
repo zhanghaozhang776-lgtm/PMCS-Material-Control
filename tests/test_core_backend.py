@@ -57,7 +57,18 @@ class TestPMCSCoreBackend(unittest.TestCase):
             py_compile.compile(str(p), doraise=True)
 
     def test_02_lock_quota_double_deduction_and_approval_sync_lifecycle(self):
-        ns = _extract_main_functions({"_active_permit_lock_sql", "allocate_project_stock", "resolve_material_from_ai_master", "compute_material_quota"})
+        from typing import Optional
+        ns = _extract_main_functions(
+            {
+                "_active_permit_lock_sql",
+                "allocate_project_stock",
+                "_get_pending_locks_by_project",
+                "_apply_pending_locks_to_reservations",
+                "resolve_material_from_ai_master",
+                "compute_material_quota",
+            },
+            extra_globals={"Optional": Optional},
+        )
         _active_permit_lock_sql = ns["_active_permit_lock_sql"]
         compute_material_quota = ns["compute_material_quota"]
 

@@ -41,6 +41,7 @@
   function renderNav() {
     const navEl = $("#sb-nav");
     if (!navEl) return;
+    const kpi = state.kpi || {};
 
     const groups = [
       {
@@ -54,10 +55,10 @@
             label: "文件打印申请",
             ic: ICONS.printer,
             perm: "print-center",
-            count: isAdmin() ? state.kpi.pending_print || 0 : 0,
-            danger: isAdmin() && (state.kpi.pending_print || 0) > 0,
+            count: isAdmin() ? kpi.pending_print || 0 : 0,
+            danger: isAdmin() && (kpi.pending_print || 0) > 0,
           },
-          { id: "reservations", label: "项目预留调控", ic: ICONS.reservations, perm: "reservations", count: state.kpi.reserved_sku || 0 },
+          { id: "reservations", label: "项目预留调控", ic: ICONS.reservations, perm: "reservations", count: kpi.reserved_sku || 0 },
         ],
       },
       {
@@ -69,17 +70,17 @@
             ic: ICONS.sapPicking,
             permFn: () => hasPerm("unposted") || hasPerm("sap-picking"),
             activeFn: (r) => r === "unposted" || r === "sap-picking",
-            count: hasPerm("unposted") ? state.kpi.unposted_picking || 0 : 0,
+            count: hasPerm("unposted") ? kpi.unposted_picking || 0 : 0,
             danger: true,
           },
-          { id: "borrows", label: "特批借调审批", ic: ICONS.borrows, perm: "borrows", count: state.kpi.pending_borrow || 0, danger: (state.kpi.pending_borrow || 0) > 0 },
+          { id: "borrows", label: "特批借调审批", ic: ICONS.borrows, perm: "borrows", count: kpi.pending_borrow || 0, danger: (kpi.pending_borrow || 0) > 0 },
           {
             id: "audit",
             label: "领料留痕与预警",
             ic: ICONS.audit,
             perm: "audit",
-            count: state.kpi.open_variance || 0,
-            danger: (state.kpi.open_variance || 0) > 0,
+            count: kpi.open_variance || 0,
+            danger: (kpi.open_variance || 0) > 0,
           },
           { id: "rpa-monitor", label: "SAP 自动监控", ic: ICONS.bot, perm: "rpa-monitor" },
         ],

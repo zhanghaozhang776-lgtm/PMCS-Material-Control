@@ -251,8 +251,13 @@
           const availPhys = Number(d.available_physical ?? Math.max(0, Number(d.sap_qty || 0) - Number(d.locked_qty || 0) - Number(d.unposted_qty || 0)));
           const ownAlloc = Number(d.own_allocated_stock ?? Math.max(0, Number(d.max_for_project || 0) - Number(d.free_pool || 0)));
           const ownResv = Number(d.own_reserved || 0);
-          const ownShort = Math.max(0, ownResv - ownAlloc);
-          const formulaDesc = `净可用现货 ${fmt(availPhys)}（= SAP ${fmt(d.sap_qty)} - 冻结 ${fmt(d.locked_qty)} - 未过账 ${fmt(d.unposted_qty)}） → ${esc(proj)} 预留实分 ${fmt(ownAlloc)}${ownShort > 0 ? `（预留 ${fmt(ownResv)}，缺口 ${fmt(ownShort)}）` : ""} + 公共池 ${fmt(d.free_pool)} = 最大可领 ${fmt(d.max_for_project)}`;
+          const ownPending = Number(d.own_pending_lock || 0);
+          const ownShort = Math.max(0, ownResv - ownPending - ownAlloc);
+          const metaParts = [
+            `净现货 ${fmt(availPhys)}`,
+            ownPending > 0 ? `${esc(proj)} 审锁 ${fmt(ownPending)}` : "",
+            ownShort > 0 ? `现货缺口 ${fmt(ownShort)}` : "",
+          ].filter(Boolean);
           panelEl.innerHTML = `
             <div class="md-sec-head">
               <span>配额与库存（单位：${esc(mat.unit || "-")}）</span>
@@ -266,7 +271,7 @@
               <div class="q-box"><span>公共池可用</span><b data-q-val="${Number(d.free_pool || 0)}" class="${Number(d.free_pool || 0) > 0 ? "num-ok" : "num-zero"}">${fmt(d.free_pool)}</b></div>
               <div class="q-box highlight"><span>${esc(proj)} 最大可领</span><b data-q-val="${Number(d.max_for_project || 0)}">${fmt(d.max_for_project)}</b></div>
             </div>
-            <div class="muted tabular-nums" style="font-size:11.5px;line-height:1.55;margin:8px 0 6px;padding:6px 10px;border-radius:6px;background:var(--color-background-secondary-default);">${formulaDesc}</div>
+            ${metaParts.length > 1 ? `<div class="muted tabular-nums" style="font-size:12px;margin:6px 0 4px;">${metaParts.join(" · ")}</div>` : ""}
             <div class="md-pool-bar">
               ${Meter(freePct, d.max_for_project > 0 ? "success" : "warning", "公共池占比")}
             </div>
@@ -282,7 +287,7 @@
               <div class="dr-kv full"><small>规格型号</small><span>${esc(displaySpec)}</span></div>
               <div class="dr-kv"><small>品牌</small><span>${esc(mat.brand || "-")}</span></div>
               <div class="dr-kv"><small>存储库位 / 仓位</small><span>${esc(locBinLabel)}</span></div>
-              <div class="dr-kv"><small>本项目(${esc(proj)})预留</small><b class="tabular-nums">${fmt(ownResv)}${ownResv > 0 && ownAlloc < ownResv ? ` <span class="muted" style="font-weight:400;font-size:11.5px;">(实分 ${fmt(ownAlloc)})</span>` : ""}</b></div>
+              <div class="dr-kv"><small>本项目(${esc(proj)})预留</small><b class="tabular-nums">${fmt(ownResv)}${ownPending > 0 ? ` <span class="muted" style="font-weight:400;font-size:11.5px;">(审锁 ${fmt(ownPending)})</span>` : ownResv > 0 && ownAlloc < ownResv ? ` <span class="muted" style="font-weight:400;font-size:11.5px;">(实分 ${fmt(ownAlloc)})</span>` : ""}</b></div>
               <div class="dr-kv"><small>采购在途总量</small><b class="tabular-nums">${fmt(d.open_po_total)}</b></div>
             </div>`;
           panelEl.querySelectorAll("[data-q-val]").forEach((el) => {
@@ -299,18 +304,25 @@
         } else if (tabId === "reservations") {
           panelEl.innerHTML = resv.length
             ? `<div class="tbl-shell"><div class="tbl-in"><table class="tbl bui-table">
-                <thead><tr><th>项目</th><th>P</th><th>剩余预留</th><th>已分配现货</th><th>到货锁</th></tr></thead>
+                <thead><tr><th>项目</th><th>P</th><th>剩余预留</th><th>审锁</th><th>实分现货</th></tr></thead>
                 <tbody>
                   ${resv
                     .map(
-                      (r) => `
+                      (r) => {
+                        const pendQ = Number(r.pending_lock_qty || 0);
+                        const defQ = Number(r.borrow_deferred_qty || 0);
+                        const effRem = Number(r.effective_remaining_qty ?? r.remaining_qty ?? 0);
+                        const allocQ = Number(r.allocated_stock || 0);
+                        const needWait = defQ > 0 && allocQ < effRem;
+                        return `
                     <tr>
                       <td>${Chip(r.project_code, r.project_code === proj ? "blue" : "neutral", "caption")}</td>
                       <td class="num">P${r.priority || 1}</td>
                       <td class="num">${fmt(r.remaining_qty)}</td>
-                      <td class="num num-ok">${fmt(r.allocated_stock)}</td>
-                      <td class="num">${fmt(r.arrived_locked_qty)}</td>
-                    </tr>`
+                      <td class="num ${pendQ > 0 ? "num-red" : "num-zero"}">${pendQ > 0 ? fmt(pendQ) : "-"}</td>
+                      <td class="num num-ok">${fmt(allocQ)}${needWait ? ` <span class="muted" style="font-size:11px;">(待补 ${fmt(Math.min(defQ, effRem - allocQ))})</span>` : ""}</td>
+                    </tr>`;
+                      }
                     )
                     .join("")}
                 </tbody>
@@ -1296,7 +1308,7 @@
             const unpQ = Number(r.unposted_qty || 0);
             const avail = Number(r.available_physical ?? Math.max(0, sapQ - lkQ - unpQ));
             const tipAttr = (lkQ > 0 || unpQ > 0)
-              ? ` data-tip="${esc(`SAP账面 ${fmt(sapQ)} - 排队冻结 ${fmt(lkQ)} - 未过账卡单 ${fmt(unpQ)} = 净可用现货 ${fmt(avail)}`)}"`
+              ? ` data-tip="${esc(`净现货 ${fmt(avail)}（账面 ${fmt(sapQ)}${lkQ > 0 ? ` - 审锁 ${fmt(lkQ)}` : ""}${unpQ > 0 ? ` - 卡单 ${fmt(unpQ)}` : ""}）`)}"`
               : "";
             return sapQ === 0
               ? `<span class="num num-zero"${tipAttr}>0</span>`
@@ -1318,13 +1330,18 @@
         },
         {
           key: "other_reserved",
-          label: "他项预留",
+          label: "项目预留",
           thClass: "col-num",
           tdClass: "num",
           filterable: false,
           sortable: true,
           sortVal: (r) => Number(r.other_reserved || 0),
-          render: (r) => (Number(r.other_reserved) > 0 ? Chip(fmt(r.other_reserved), "yellow", "caption") : `<span class="num num-zero">0</span>`),
+          render: (r) => {
+            const v = Number(r.other_reserved || 0);
+            if (v <= 0) return `<span class="num num-zero">0</span>`;
+            const tip = curProj === "ALL" ? "全部项目预留合计（选项目后自动拆分）" : `非 ${curProj} 项目预留`;
+            return `<span data-tip="${esc(tip)}">${Chip(fmt(v), "yellow", "caption")}</span>`;
+          },
         },
         {
           key: "own_reserved",
@@ -1335,12 +1352,16 @@
           sortable: true,
           sortVal: (r) => Number(r.own_reserved || 0),
           render: (r) => {
+            if (curProj === "ALL") return `<span class="num num-zero" data-tip="选择具体项目后显示">-</span>`;
             const ownR = Number(r.own_reserved || 0);
             if (ownR <= 0) return `<span class="num num-zero">0</span>`;
             const ownAlloc = Number(r.own_allocated_stock || 0);
-            const tip = ownAlloc < ownR
-              ? `项目预留 ${fmt(ownR)}，扣除卡单/冻结后当前仅分配到现货 ${fmt(ownAlloc)}（现货缺口 ${fmt(ownR - ownAlloc)}）`
-              : `项目预留 ${fmt(ownR)}，当前现货充足（已全额分配 ${fmt(ownAlloc)}）`;
+            const ownPend = Number(r.own_pending_lock || 0);
+            const tip = ownPend > 0
+              ? `预留 ${fmt(ownR)} · 审锁 ${fmt(ownPend)} · 剩余实分 ${fmt(ownAlloc)}`
+              : ownAlloc < ownR
+              ? `预留 ${fmt(ownR)} · 实分 ${fmt(ownAlloc)}`
+              : `预留 ${fmt(ownR)} · 现货充足`;
             return `<span data-tip="${esc(tip)}">${Chip(fmt(ownR), "blue", "caption")}</span>`;
           },
         },
@@ -1354,18 +1375,14 @@
           sortVal: (r) => Number(r.free_pool || 0),
           render: (r) => {
             const fp = Number(r.free_pool || 0);
-            const sapQ = Number(r.sap_qty || 0);
-            const lkQ = Number(r.locked_qty || 0);
-            const unpQ = Number(r.unposted_qty || 0);
-            const totR = Number(r.total_reserved || 0);
-            const avail = Number(r.available_physical ?? Math.max(0, sapQ - lkQ - unpQ));
-            const tip = `公共池可用 = max(0, 净现货 ${fmt(avail)} - 预留汇总 ${fmt(totR)}) = ${fmt(fp)}（净现货 = SAP库存 ${fmt(sapQ)} - 冻结 ${fmt(lkQ)} - 卡单 ${fmt(unpQ)}）`;
+            const avail = Number(r.available_physical ?? Math.max(0, Number(r.sap_qty || 0) - Number(r.locked_qty || 0) - Number(r.unposted_qty || 0)));
+            const tip = `净现货 ${fmt(avail)} · 公共池 ${fmt(fp)}`;
             return `<span class="num ${fp > 0 ? "num-ok" : "num-zero"}" data-tip="${esc(tip)}">${fmt(fp)}</span>`;
           },
         },
         {
           key: "max_for_project",
-          label: "本项目可领",
+          label: "公共可领",
           thClass: "col-num",
           tdClass: "num",
           filterable: false,
@@ -1376,24 +1393,20 @@
             const fp = Number(r.free_pool || 0);
             const ownR = Number(r.own_reserved || 0);
             const ownAlloc = Number(r.own_allocated_stock || 0);
-            const sapQ = Number(r.sap_qty || 0);
-            const lkQ = Number(r.locked_qty || 0);
-            const unpQ = Number(r.unposted_qty || 0);
-            const avail = Number(r.available_physical ?? Math.max(0, sapQ - lkQ - unpQ));
+            const ownPend = Number(r.own_pending_lock || 0);
             const isProj = curProj !== "ALL";
             if (!isProj) {
-              const tip = `未选具体项目，当前按公共池可用量 (${fmt(fp)}) 计算；选择「预留项目」后可查看该项目含预留的最大可领量`;
-              return `<span class="num ${maxP > 0 ? "num-ok" : "num-zero"}" data-tip="${esc(tip)}">${fmt(maxP)}</span>`;
+              return `<span class="num ${maxP > 0 ? "num-ok" : "num-zero"}" data-tip="公共池可领（选项目后含本项目预留）">${fmt(maxP)}</span>`;
             }
             let sub = "";
-            if (ownR > 0 && ownAlloc < ownR) {
+            if (ownPend > 0) {
+              sub = `<span style="color:var(--color-text-warning-primary, #b45309);">审锁 ${fmt(ownPend)}</span>`;
+            } else if (ownR > 0 && ownAlloc < ownR) {
               sub = `<span style="color:var(--color-text-warning-primary, #b45309);">实分 ${fmt(ownAlloc)}/${fmt(ownR)}</span>`;
             } else if (ownAlloc > 0 && fp > 0) {
               sub = `预${fmt(ownAlloc)}+公${fmt(fp)}`;
-            } else if (ownAlloc > 0) {
-              sub = `含预留 ${fmt(ownAlloc)}`;
             }
-            const tip = `${curProj} 最大可领 ${fmt(maxP)} = 本项目预留实分 ${fmt(ownAlloc)}（预留 ${fmt(ownR)}，净现货 ${fmt(avail)} = SAP ${fmt(sapQ)} - 冻结 ${fmt(lkQ)} - 卡单 ${fmt(unpQ)}） + 公共池 ${fmt(fp)}`;
+            const tip = `${curProj} 可领 ${fmt(maxP)}（预留实分 ${fmt(ownAlloc)} + 公共池 ${fmt(fp)}${ownPend > 0 ? `，审锁 ${fmt(ownPend)}` : ""}）`;
             return `<div data-tip="${esc(tip)}">${CellStack(
               `<span class="num ${maxP > 0 ? "num-ok" : "num-zero"}">${fmt(maxP)}</span>`,
               sub,
@@ -1475,6 +1488,13 @@
       const reqId = ++invReqSeq;
 
       const isProjScoped = curProj !== "ALL";
+      const invDtEl = $("#inv-dt");
+      if (invDtEl) {
+        const othLbl = invDtEl.querySelector('[data-sort-col="other_reserved"] > span:first-child');
+        const maxLbl = invDtEl.querySelector('[data-sort-col="max_for_project"] > span:first-child');
+        if (othLbl) othLbl.textContent = isProjScoped ? "他项预留" : "项目预留";
+        if (maxLbl) maxLbl.textContent = isProjScoped ? "本项目可领" : "公共可领";
+      }
       const qs = new URLSearchParams({
         q: curQ,
         storage_loc: state.storageLoc,
@@ -1788,7 +1808,7 @@
           await api(url, { method: "POST" });
           toast(`流程单 ${r.flow_no} 已取消`, "ok");
           closeDrawer();
-          await loadData();
+          await Promise.all([loadData(), loadApprovedBorrowNotice()]);
         } catch (err) {
           toast(err.message, "error");
         }
@@ -2148,9 +2168,10 @@
       }
     }
 
-    $("#pf-new").onclick = () => openPickingFlowModal(loadData);
+    const reloadPickingAndBorrow = () => Promise.all([loadData(), loadApprovedBorrowNotice()]);
+    $("#pf-new").onclick = () => openPickingFlowModal(reloadPickingAndBorrow);
     $("#pf-go").onclick = loadData;
-    $("#pf-refresh").onclick = loadData;
+    $("#pf-refresh").onclick = reloadPickingAndBorrow;
     $("#pf-status").onchange = () => {
       curStatus = $("#pf-status").value;
       page = 1;
@@ -2167,36 +2188,40 @@
       loadData();
     };
 
-    // 并行加载领料单列表与近期已批准特批借调提示，消除串行等待
+    // 并行加载领料单列表与待领特批借调提示（已提单自动收起）
     const loadApprovedBorrowNotice = async () => {
       try {
         const mbRes = await api("/api/borrows/my-approved?days=14");
         const mbList = mbRes.items || [];
         const noticeEl = $("#pf-borrow-notice");
-        if (noticeEl && mbList.length) {
-          const latest = mbList[0];
-          noticeEl.innerHTML = `
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 14px;margin-bottom:12px;border-radius:var(--radius-xl);background:var(--color-status-green-bg,rgba(22,163,74,0.08));border:1px solid rgba(22,163,74,0.28);font-size:12.5px;">
-              <div><b>特批借调已批准：</b>您近 14 天有 <b>${mbList.length}</b> 笔借调已获批（最新：${esc(latest.from_project)} → <b>${esc(latest.to_project)}</b> · <span class="mono">${esc(latest.design_code || latest.sap_code)}</span> × ${fmt(latest.req_qty)}），额度已划入项目预留。</div>
-              <button type="button" class="btn btn-xs btn-primary" id="pf-borrow-pick-btn">按最新借调去领料</button>
-            </div>`;
-          const bPickBtn = $("#pf-borrow-pick-btn");
-          if (bPickBtn) {
-            bPickBtn.onclick = async () => {
-              try {
-                const det = await api(`/api/materials/${encodeURIComponent(latest.sap_code)}/detail?storage_loc=${encodeURIComponent(latest.storage_loc || "1001")}&project_code=${encodeURIComponent(latest.to_project || "")}`);
-                await openPickingFlowModal(loadData, {
-                  projectCode: latest.to_project,
-                  storageLoc: latest.storage_loc || "1001",
-                  initialMaterial: det,
-                  initialQty: Number(latest.req_qty || 1),
-                  initialRemark: `特批借调#${latest.id}(${latest.from_project}→${latest.to_project})`,
-                });
-              } catch (e) {
-                toast(e.message || "加载物料详情失败", "error");
-              }
-            };
-          }
+        if (!noticeEl) return;
+        if (!mbList.length) {
+          noticeEl.innerHTML = "";
+          return;
+        }
+        const latest = mbList[0];
+        const remQty = Number(latest.remaining_borrow_qty || latest.req_qty || 1);
+        noticeEl.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 14px;margin-bottom:12px;border-radius:var(--radius-xl);background:var(--color-status-green-bg,rgba(22,163,74,0.08));border:1px solid rgba(22,163,74,0.28);font-size:12.5px;">
+            <div><b>特批借调待领：</b>${esc(latest.from_project)} → <b>${esc(latest.to_project)}</b> · <span class="mono">${esc(latest.design_code || latest.sap_code)}</span> × <b>${fmt(remQty)}</b>${mbList.length > 1 ? ` <span class="muted">（共 ${mbList.length} 笔）</span>` : ""}</div>
+            <button type="button" class="btn btn-xs btn-primary" id="pf-borrow-pick-btn">去领料</button>
+          </div>`;
+        const bPickBtn = $("#pf-borrow-pick-btn");
+        if (bPickBtn) {
+          bPickBtn.onclick = async () => {
+            try {
+              const det = await api(`/api/materials/${encodeURIComponent(latest.sap_code)}/detail?storage_loc=${encodeURIComponent(latest.storage_loc || "1001")}&project_code=${encodeURIComponent(latest.to_project || "")}`);
+              await openPickingFlowModal(reloadPickingAndBorrow, {
+                projectCode: latest.to_project,
+                storageLoc: latest.storage_loc || "1001",
+                initialMaterial: det,
+                initialQty: remQty,
+                initialRemark: `特批借调#${latest.id}(${latest.from_project}→${latest.to_project})`,
+              });
+            } catch (e) {
+              toast(e.message || "加载物料详情失败", "error");
+            }
+          };
         }
       } catch (_) {}
     };
@@ -3209,8 +3234,12 @@
               key: "kit_status",
               label: "齐套状态",
               render: (r) => {
-                const tip = `${r.lock_source || "MANUAL"}${Number(r.shortage_vs_stock) > 0 ? ` · 缺口 ${fmt(r.shortage_vs_stock)}` : ""}`;
-                return Chip(r.kit_status || "-", kitTone(r.kit_status), "caption", tip);
+                const parts = [
+                  Number(r.shortage_vs_stock) > 0 ? `缺口 ${fmt(r.shortage_vs_stock)}` : "",
+                  Number(r.borrow_deferred_qty) > 0 ? `借出待补 ${fmt(r.borrow_deferred_qty)}` : "",
+                  Number(r.pending_lock_qty) > 0 ? `审锁 ${fmt(r.pending_lock_qty)}` : "",
+                ].filter(Boolean);
+                return Chip(r.kit_status || "-", kitTone(r.kit_status), "caption", parts.join(" · "));
               },
             },
             {
@@ -3273,8 +3302,8 @@
                     <div class="dr-kv full"><small>物料名称 / 型号</small><span>${esc(row.material_name || "-")}${row.brand_model || row.brand ? ` · ${esc(row.brand_model || row.brand)}` : ""}</span></div>
                     <div class="dr-kv"><small>目标配额 / 已消耗</small><b class="tabular-nums">${fmt(row.target_qty)} / ${fmt(row.consumed_qty)}</b></div>
                     <div class="dr-kv"><small>剩余锁定 / 优先级</small><b class="tabular-nums">${fmt(row.remaining_qty)} · P${row.priority || 1}</b></div>
-                    <div class="dr-kv"><small>现货 / 分配库存</small><span class="tabular-nums">${fmt(row.sap_qty)} / ${fmt(row.allocated_stock)}</span></div>
-                    <div class="dr-kv"><small>在途 / 到货锁库</small><span class="tabular-nums">${fmt(row.proj_open_po)} / ${fmt(row.arrived_locked_qty || 0)}</span></div>
+                    <div class="dr-kv"><small>现货 / 分配库存</small><span class="tabular-nums">${fmt(row.sap_qty)} / ${fmt(row.allocated_stock)}${Number(row.pending_lock_qty) > 0 ? ` · 审锁 ${fmt(row.pending_lock_qty)}` : ""}</span></div>
+                    <div class="dr-kv"><small>在途 / 到货锁库</small><span class="tabular-nums">${fmt(row.proj_open_po)} / ${fmt(row.arrived_locked_qty || 0)}${Number(row.borrow_deferred_qty) > 0 ? ` · 待补 ${fmt(row.borrow_deferred_qty)}` : ""}</span></div>
                     <div class="dr-kv"><small>齐套状态</small><div>${Chip(row.kit_status || "-", kitTone(row.kit_status), "caption")}</div></div>
                     <div class="dr-kv"><small>锁定来源 / 缺口</small><span>${esc(row.lock_source || "MANUAL")}${Number(row.shortage_vs_stock) > 0 ? ` · 缺 ${fmt(row.shortage_vs_stock)}` : ""}</span></div>
                     <div class="dr-kv full"><small>备注说明</small><span>${esc(row.remark || "无")}</span></div>
@@ -3891,7 +3920,7 @@
             lenders
               .map(
                 (r) =>
-                  `<option value="${esc(r.project_code)}">${esc(r.project_code)}（剩余预留 ${fmt(r.remaining_qty)} · 已分配现货 ${fmt(r.allocated_stock)}）</option>`
+                  `<option value="${esc(r.project_code)}">${esc(r.project_code)}（可借现货 ${fmt(r.allocated_stock)} / 预留 ${fmt(r.remaining_qty)}）</option>`
               )
               .join("") + `<option value="__CUSTOM__">其他（手动指定项目）</option>`;
           customInp.classList.add("hidden");
@@ -4005,12 +4034,15 @@
       const items = res.items || [];
       curItems = items;
 
-      const stChip = (st) =>
-        st === "APPROVED"
-          ? Chip("已批准", "lime", "caption")
-          : st === "REJECTED"
-          ? Chip("已驳回", "rose", "caption")
-          : Chip("待审批", "yellow", "caption");
+      const stChip = (r) => {
+        const st = typeof r === "string" ? r : r.status;
+        if (st === "APPROVED") {
+          if (r && r.is_picked) return Chip("已批准·已提单", "blue", "caption");
+          if (r && Number(r.picked_qty || 0) > 0) return Chip(`已批准·待领 ${fmt(r.remaining_borrow_qty)}`, "lime", "caption");
+          return Chip("已批准·待领料", "lime", "caption");
+        }
+        return st === "REJECTED" ? Chip("已驳回", "rose", "caption") : Chip("待审批", "yellow", "caption");
+      };
 
       if (!dt) {
         dt = mountDataTable($("#b-dt"), {
@@ -4054,10 +4086,10 @@
             {
               key: "status",
               label: "审批状态",
-              filterVal: (r) => (r.status === "APPROVED" ? "已批准" : r.status === "REJECTED" ? "已驳回" : "待审批"),
+              filterVal: (r) => (r.status === "APPROVED" ? (r.is_picked ? "已批准·已提单" : "已批准·待领料") : r.status === "REJECTED" ? "已驳回" : "待审批"),
               render: (r) => {
                 const tip = [r.approver_name ? `审批人：${r.approver_name}` : "", r.approve_note ? `备注：${r.approve_note}` : ""].filter(Boolean).join(" · ");
-                return `<span ${tip ? `data-tip="${esc(tip)}"` : ""}>${stChip(r.status)}</span>`;
+                return `<span ${tip ? `data-tip="${esc(tip)}"` : ""}>${stChip(r)}</span>`;
               },
             },
             {
@@ -4069,7 +4101,7 @@
               render: (r) => `
                 <div class="row-ops">
                   ${isAdmin() && r.status === "PENDING" ? `<button type="button" class="btn btn-xs btn-tonal" data-bact="APPROVE" data-bid="${r.id}">批准</button>` : ""}
-                  ${r.status === "APPROVED" && hasPerm("picking") ? `<button type="button" class="btn btn-xs btn-tonal" data-b-pick="${r.id}">去领料</button>` : ""}
+                  ${r.status === "APPROVED" && !r.is_picked && hasPerm("picking") ? `<button type="button" class="btn btn-xs btn-tonal" data-b-pick="${r.id}">去领料</button>` : ""}
                   <button type="button" class="btn-icon-sm" data-b-view="${r.id}" data-tip="查看借调详情">${ICONS.eye}</button>
                   ${isAdmin() && r.status === "PENDING" ? `<button type="button" class="btn-icon-sm" data-b-more="${r.id}" data-tip="更多操作">${ICONS.more}</button>` : ""}
                 </div>`,
@@ -4083,8 +4115,8 @@
               const note = await openPromptModal({
                 title: isReject ? "驳回跨项目借调" : "批准跨项目借调",
                 message: isReject
-                  ? `确认驳回 #${bid}（${row.from_project} → ${row.to_project}，${row.design_code || row.sap_code}）？`
-                  : `确认批准 #${bid}？批准后将从 ${row.from_project} 原子划转 ${fmt(row.req_qty)} 至 ${row.to_project}。`,
+                  ? `驳回 #${bid}（${row.from_project} → ${row.to_project}，${row.design_code || row.sap_code}）？`
+                  : `批准 #${bid}（${row.from_project} → ${row.to_project} × ${fmt(row.req_qty)}）：优先由公共池补入，不足时保留 ${row.from_project} 预留待自动补回。`,
                 label: isReject ? "驳回原因" : "审批备注（可选）",
                 placeholder: isReject ? "请填写驳回原因" : "同意借调",
                 required: isReject,
@@ -4098,7 +4130,7 @@
                     method: "POST",
                     body: { action, approve_note: note },
                   });
-                  toast(isReject ? "已驳回借调申请" : "已批准并完成配额划转", "ok");
+                  toast(isReject ? "已驳回借调申请" : "已批准并完成额度调拨", "ok");
                   closeDrawer();
                   if (PMCS.refreshShellMeta) PMCS.refreshShellMeta();
                   await loadData();
@@ -4124,7 +4156,8 @@
                     <div class="dr-kv"><small>申请人</small><span>${esc(row.applicant_name || "-")}</span></div>
                     <div class="dr-kv"><small>还料 PO</small><span class="mono">${esc(row.replenish_po_no || "-")}</span></div>
                     <div class="dr-kv full"><small>借调原因</small><span>${esc(row.reason || "无")}</span></div>
-                    <div class="dr-kv"><small>审批状态</small><div>${stChip(row.status)}</div></div>
+                    <div class="dr-kv"><small>审批状态</small><div>${stChip(row)}</div></div>
+                    <div class="dr-kv"><small>领料进度</small><span class="tabular-nums">${row.status === "APPROVED" ? `${row.is_picked ? "已提单" : "已提"} ${fmt(row.picked_qty || 0)} / ${fmt(row.req_qty)}` : "-"}</span></div>
                     <div class="dr-kv"><small>审批人</small><span>${esc(row.approver_name || "-")}</span></div>
                     ${row.approve_note ? `<div class="dr-kv full"><small>审批备注</small><span>${esc(row.approve_note)}</span></div>` : ""}
                   </div>`,
@@ -4132,8 +4165,8 @@
                   isAdmin() && row.status === "PENDING"
                     ? `<button type="button" class="btn btn-sm" id="dr-b-rej" style="color:var(--color-text-error-primary);">驳回</button>
                        <button type="button" class="btn btn-sm btn-primary" id="dr-b-ok">批准借调</button>`
-                    : row.status === "APPROVED" && hasPerm("picking")
-                    ? `<button type="button" class="btn btn-sm btn-primary" id="dr-b-pick">按此借调新建领料单</button>`
+                    : row.status === "APPROVED" && !row.is_picked && hasPerm("picking")
+                    ? `<button type="button" class="btn btn-sm btn-primary" id="dr-b-pick">去领料</button>`
                     : "",
               });
               const okBtn = $("#dr-b-ok");
@@ -4153,7 +4186,7 @@
                   projectCode: row.to_project,
                   storageLoc: row.storage_loc || "1001",
                   initialMaterial: det,
-                  initialQty: Number(row.req_qty || 1),
+                  initialQty: Number(row.remaining_borrow_qty || row.req_qty || 1),
                   initialRemark: `特批借调#${row.id}(${row.from_project}→${row.to_project})`,
                 });
               } catch (err) {

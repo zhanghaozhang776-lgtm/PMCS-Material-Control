@@ -181,6 +181,7 @@ CREATE TABLE IF NOT EXISTS project_reservation (
     consumed_qty REAL NOT NULL DEFAULT 0,
     remaining_qty REAL NOT NULL DEFAULT 0,
     arrived_locked_qty REAL NOT NULL DEFAULT 0,
+    borrow_deferred_qty REAL NOT NULL DEFAULT 0,
     lock_source TEXT NOT NULL DEFAULT 'MANUAL',
     priority INTEGER NOT NULL DEFAULT 1,
     remark TEXT DEFAULT '',
@@ -503,6 +504,9 @@ def init_db():
         pr_cols = {r[1] for r in conn.execute("PRAGMA table_info(print_request)").fetchall()}
         if "file_count" not in pr_cols:
             conn.execute("ALTER TABLE print_request ADD COLUMN file_count INTEGER NOT NULL DEFAULT 1")
+        resv_cols = {r[1] for r in conn.execute("PRAGMA table_info(project_reservation)").fetchall()}
+        if "borrow_deferred_qty" not in resv_cols:
+            conn.execute("ALTER TABLE project_reservation ADD COLUMN borrow_deferred_qty REAL NOT NULL DEFAULT 0")
         # 兼容历史单文件打印申请：自动回填至 print_request_file 子表
         legacy_prs = conn.execute(
             """

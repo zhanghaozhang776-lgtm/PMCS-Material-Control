@@ -585,9 +585,11 @@ def require_any_module(*mods: str):
 # ==================== Core Calculation Helper ====================
 def allocate_project_stock(available_physical: float, reservations: list) -> tuple[dict[str, float], float]:
     """
-    两步配额切分（到货归属优先 + 优先级瀑布分配）：
-    1. 先满足各项目已到货锁定的现货 (arrived_locked_qty)
-    2. 剩余无归属现货按 (priority ASC, project_code ASC) 依次满足未分配的 remaining_qty
+    三步配额切分（到货/借入归属优先 + 常规优先级瀑布 + 公共池自动补回借出缺口）：
+    1. 先满足各项目已到货锁定 / 借入优先锁定的现货 (arrived_locked_qty)
+    2. 剩余现货按 (priority ASC, project_code ASC) 优先满足各项目常规预留 (remaining_qty - borrow_deferred_qty)，
+       保证某项目借出物料后不会误抢第三项目的正常预留现货
+    3. 若仍有剩余现货（即公共池有库存），在进入公共池前自动优先补回各项目借出待补缺口 (borrow_deferred_qty)
     返回: ({PROJECT_UPPER: allocated_stock}, free_pool)
     """
     rem_phys = max(0.0, float(available_physical or 0))
@@ -596,16 +598,27 @@ def allocate_project_stock(available_physical: float, reservations: list) -> tup
         key=lambda r: (int(r["priority"] or 1), str(r["project_code"] or "").upper()),
     )
     alloc: dict[str, float] = {}
-    # Step 1: 到货归属优先
+    # Step 1: 到货归属 / 借入现货优先
     for r in ordered:
         pk = str(r["project_code"] or "").upper()
         rem_q = float(r["remaining_qty"] or 0)
-        arr_q = min(rem_q, max(0.0, float(r["arrived_locked_qty"] or 0)))
+        arr_q = min(rem_q, max(0.0, float(r.get("arrived_locked_qty") or 0)))
         if arr_q > 0 and rem_phys > 0:
             give = min(rem_phys, arr_q)
             alloc[pk] = round(alloc.get(pk, 0.0) + give, 4)
             rem_phys = round(max(0.0, rem_phys - give), 4)
-    # Step 2: 剩余无归属现货按优先级瀑布分配
+    # Step 2: 常规项目预留按优先级瀑布分配（不含借出待补缺口，防止误伤第三项目）
+    for r in ordered:
+        pk = str(r["project_code"] or "").upper()
+        rem_q = float(r["remaining_qty"] or 0)
+        def_q = min(rem_q, max(0.0, float(r.get("borrow_deferred_qty") or 0)))
+        normal_cap = max(0.0, round(rem_q - def_q, 4))
+        need = max(0.0, round(normal_cap - alloc.get(pk, 0.0), 4))
+        if need > 0 and rem_phys > 0:
+            give = min(rem_phys, need)
+            alloc[pk] = round(alloc.get(pk, 0.0) + give, 4)
+            rem_phys = round(max(0.0, rem_phys - give), 4)
+    # Step 3: 公共池有余量时，自动优先补回借出方待补缺口，再释放多余部分到公共池
     for r in ordered:
         pk = str(r["project_code"] or "").upper()
         rem_q = float(r["remaining_qty"] or 0)
@@ -615,6 +628,129 @@ def allocate_project_stock(available_physical: float, reservations: list) -> tup
             alloc[pk] = round(alloc.get(pk, 0.0) + give, 4)
             rem_phys = round(max(0.0, rem_phys - give), 4)
     return alloc, round(rem_phys, 4)
+
+
+def _get_pending_locks_by_project(
+    conn,
+    storage_loc: str = "ALL",
+    sap_codes: Optional[list[str]] = None,
+    group_by_loc: bool = True,
+    exclude_batch_id: str = "",
+) -> dict[tuple[str, str], dict[str, float]]:
+    """
+    统计每个 (sap_code, storage_loc) 下归属到具体项目的在途占锁数量（与全局 locked_qty + unposted_qty 口径一致且互斥）：
+    1. 平台侧有效占锁放行单（满足 _active_permit_lock_sql，不含已进入 sap_picking_records 的单据）；
+    2. SAP 侧未过账活跃卡单（is_unposted_active = 1）且通过 sap_pick_no 匹配到未终态 issue_permit 的项目归属。
+    """
+    result: dict[tuple[str, str], dict[str, float]] = {}
+    sl = (storage_loc or "ALL").strip()
+    sc_list = sorted({str(x).strip() for x in (sap_codes or []) if str(x or "").strip()}) if sap_codes is not None else None
+    if sc_list is not None and not sc_list:
+        return result
+
+    def _add(sc: str, loc: str, proj: str, qty: float):
+        q_val = float(qty or 0.0)
+        pk = str(proj or "").strip().upper()
+        if q_val <= 0 or not pk:
+            return
+        key = (sc, loc if group_by_loc else "ALL")
+        d = result.setdefault(key, {})
+        d[pk] = round(d.get(pk, 0.0) + q_val, 4)
+
+    conds_a = [_active_permit_lock_sql("p")]
+    params_a: list = []
+    if sl and sl != "ALL":
+        conds_a.append("p.storage_loc = ?")
+        params_a.append(sl)
+    if sc_list is not None:
+        ph = ",".join("?" for _ in sc_list)
+        conds_a.append(f"p.sap_code IN ({ph})")
+        params_a.extend(sc_list)
+    if exclude_batch_id:
+        conds_a.append("COALESCE(p.rpa_batch_id, '') != ?")
+        params_a.append(exclude_batch_id)
+    for r in conn.execute(
+        f"""
+        SELECT p.sap_code, p.storage_loc, UPPER(TRIM(p.project_code)) AS proj, COALESCE(SUM(p.req_qty), 0) AS q
+        FROM issue_permit p
+        WHERE {' AND '.join(conds_a)}
+        GROUP BY p.sap_code, p.storage_loc, UPPER(TRIM(p.project_code))
+        """,
+        params_a,
+    ).fetchall():
+        _add(r["sap_code"], r["storage_loc"], r["proj"], r["q"])
+
+    conds_b = ["pk.is_unposted_active = 1"]
+    params_b: list = []
+    sub_excl = ""
+    if exclude_batch_id:
+        sub_excl = " AND COALESCE(ip.rpa_batch_id, '') != ?"
+        params_b.append(exclude_batch_id)
+    if sl and sl != "ALL":
+        conds_b.append("pk.storage_loc = ?")
+        params_b.append(sl)
+    if sc_list is not None:
+        ph = ",".join("?" for _ in sc_list)
+        conds_b.append(f"pk.sap_code IN ({ph})")
+        params_b.extend(sc_list)
+    for r in conn.execute(
+        f"""
+        SELECT pk.sap_code, pk.storage_loc,
+               UPPER(TRIM((
+                   SELECT ip.project_code
+                   FROM issue_permit ip
+                   WHERE ip.sap_pick_no = pk.pick_no
+                     AND ip.sap_code = pk.sap_code
+                     AND ip.status NOT IN ('SUCCESS', 'CANCELLED', 'EXPIRED'){sub_excl}
+                   ORDER BY ip.created_at DESC, ip.permit_no DESC LIMIT 1
+               ))) AS proj,
+               COALESCE(SUM(pk.pick_qty), 0) AS q
+        FROM sap_picking_records pk
+        WHERE {' AND '.join(conds_b)}
+        GROUP BY pk.sap_code, pk.storage_loc, proj
+        HAVING COALESCE(proj, '') != ''
+        """,
+        params_b,
+    ).fetchall():
+        _add(r["sap_code"], r["storage_loc"], r["proj"], r["q"])
+
+    return result
+
+
+def _apply_pending_locks_to_reservations(reservations: list[dict], proj_locks: dict[str, float]) -> list[dict]:
+    """按项目预先扣减其自身审批中/未过账在途锁定，返回用于现货瀑布分配的等效预留列表。"""
+    if not reservations or not proj_locks:
+        return reservations
+    rem_locks = {
+        str(k or "").strip().upper(): max(0.0, float(v or 0.0))
+        for k, v in proj_locks.items()
+        if float(v or 0.0) > 0
+    }
+    if not rem_locks:
+        return reservations
+    eff_list: list[dict] = []
+    for r in reservations:
+        pk = str(r.get("project_code") or "").strip().upper()
+        rem_q = max(0.0, float(r.get("remaining_qty") or 0.0))
+        arr_q = max(0.0, float(r.get("arrived_locked_qty") or 0.0))
+        def_q = max(0.0, float(r.get("borrow_deferred_qty") or 0.0))
+        lock_q = rem_locks.get(pk, 0.0)
+        if lock_q > 0 and rem_q > 0:
+            deduct = min(rem_q, lock_q)
+            eff_rem = round(max(0.0, rem_q - deduct), 4)
+            eff_arr = round(min(eff_rem, max(0.0, arr_q - deduct)), 4)
+            eff_def = round(min(eff_rem, def_q), 4)
+            rem_locks[pk] = round(max(0.0, lock_q - deduct), 4)
+        else:
+            eff_rem = rem_q
+            eff_arr = min(eff_rem, arr_q)
+            eff_def = min(eff_rem, def_q)
+        nr = dict(r)
+        nr["remaining_qty"] = eff_rem
+        nr["arrived_locked_qty"] = eff_arr
+        nr["borrow_deferred_qty"] = eff_def
+        eff_list.append(nr)
+    return eff_list
 
 
 def _active_permit_lock_sql(alias: str = "issue_permit") -> str:
@@ -674,7 +810,8 @@ def compute_material_quota(conn, sap_code: str, storage_loc: str, project_code: 
         sap_code = mat["sap_code"]
 
     active_lock_sql = _active_permit_lock_sql("issue_permit")
-    if storage_loc and storage_loc != "ALL":
+    is_specific_loc = bool(storage_loc and storage_loc != "ALL")
+    if is_specific_loc:
         s_row = conn.execute(
             "SELECT COALESCE(SUM(sap_qty),0) AS q, MAX(bin_loc) AS bin_loc, MAX(storage_desc) AS storage_desc, MAX(synced_at) AS synced_at FROM sap_stock_snapshot WHERE sap_code = ? AND storage_loc = ?",
             (sap_code, storage_loc),
@@ -714,6 +851,13 @@ def compute_material_quota(conn, sap_code: str, storage_loc: str, project_code: 
         (sap_code,),
     ).fetchall()
 
+    proj_locks = _get_pending_locks_by_project(
+        conn,
+        storage_loc=storage_loc if is_specific_loc else "ALL",
+        sap_codes=[sap_code],
+        group_by_loc=is_specific_loc,
+    ).get((sap_code, storage_loc if is_specific_loc else "ALL"), {})
+
     sap_qty = float(s_row["q"] or 0)
     locked_qty = float(locked_row["q"] or 0)
     unposted_qty = round(sum(float(u["pick_qty"] or 0) for u in unposted_rows), 4)
@@ -722,12 +866,17 @@ def compute_material_quota(conn, sap_code: str, storage_loc: str, project_code: 
     own_reserved = sum(float(r["remaining_qty"]) for r in reservations if project_code and r["project_code"].upper() == project_code.upper())
     other_reserved = total_reserved - own_reserved
 
-    # 未过账数量视同已占用；按「到货归属优先 + 优先级瀑布分配」切分各项目可领现货
+    # 先按项目扣减各项目自身审批中/未过账在途锁定，再执行三步现货瀑布分配
     available_physical = max(0.0, round(sap_qty - locked_qty - unposted_qty, 4))
-    alloc_map, free_pool = allocate_project_stock(available_physical, reservations)
-    for r in reservations:
-        r["allocated_stock"] = alloc_map.get(str(r["project_code"] or "").upper(), 0.0)
+    eff_reservations = _apply_pending_locks_to_reservations(reservations, proj_locks)
+    alloc_map, free_pool = allocate_project_stock(available_physical, eff_reservations)
+    for r, er in zip(reservations, eff_reservations):
+        pk = str(r["project_code"] or "").upper()
+        r["pending_lock_qty"] = round(proj_locks.get(pk, 0.0), 4)
+        r["effective_remaining_qty"] = round(float(er.get("remaining_qty") or 0.0), 4)
+        r["allocated_stock"] = alloc_map.get(pk, 0.0)
     own_allocated = alloc_map.get(project_code.upper(), 0.0) if project_code else 0.0
+    own_pending_lock = round(proj_locks.get(project_code.upper(), 0.0), 4) if project_code else 0.0
     max_for_project = round(own_allocated + free_pool, 4) if project_code else free_pool
     open_po_total = round(sum(float(p["open_qty"]) for p in po_rows), 4)
 
@@ -744,6 +893,7 @@ def compute_material_quota(conn, sap_code: str, storage_loc: str, project_code: 
         "available_physical": available_physical,
         "total_reserved": round(total_reserved, 4),
         "own_reserved": round(own_reserved, 4),
+        "own_pending_lock": own_pending_lock,
         "own_allocated_stock": round(own_allocated, 4),
         "other_reserved": round(other_reserved, 4),
         "free_pool": free_pool,
@@ -2172,23 +2322,32 @@ def search_materials(
             total = len(rows)
 
         resv_by_sap: dict[str, list[dict]] = {}
+        proj_locks_by_sap: dict[tuple[str, str], dict[str, float]] = {}
         if rows:
+            is_spec_loc = bool(storage_loc and storage_loc != "ALL")
             if len(rows) <= 800:
                 sap_codes = list({r["sap_code"] for r in rows})
                 ph = ",".join("?" * len(sap_codes))
                 resv_rows = conn.execute(
-                    f"SELECT sap_code, project_code, remaining_qty, arrived_locked_qty, priority FROM project_reservation WHERE (? = 'ALL' OR storage_loc = ?) AND remaining_qty > 0 AND sap_code IN ({ph})",
+                    f"SELECT sap_code, project_code, remaining_qty, arrived_locked_qty, borrow_deferred_qty, priority FROM project_reservation WHERE (? = 'ALL' OR storage_loc = ?) AND remaining_qty > 0 AND sap_code IN ({ph})",
                     [storage_loc, storage_loc] + sap_codes,
                 ).fetchall()
+                proj_locks_by_sap = _get_pending_locks_by_project(
+                    conn, storage_loc=storage_loc, sap_codes=sap_codes, group_by_loc=is_spec_loc
+                )
             else:
                 resv_rows = conn.execute(
-                    "SELECT sap_code, project_code, remaining_qty, arrived_locked_qty, priority FROM project_reservation WHERE (? = 'ALL' OR storage_loc = ?) AND remaining_qty > 0",
+                    "SELECT sap_code, project_code, remaining_qty, arrived_locked_qty, borrow_deferred_qty, priority FROM project_reservation WHERE (? = 'ALL' OR storage_loc = ?) AND remaining_qty > 0",
                     (storage_loc, storage_loc),
                 ).fetchall()
+                proj_locks_by_sap = _get_pending_locks_by_project(
+                    conn, storage_loc=storage_loc, sap_codes=None, group_by_loc=is_spec_loc
+                )
             for rr in resv_rows:
                 resv_by_sap.setdefault(rr["sap_code"], []).append(dict(rr))
 
     items = []
+    lock_loc_key = storage_loc if (storage_loc and storage_loc != "ALL") else "ALL"
     for r in rows:
         d = dict(r)
         sap_q = float(d["sap_qty"])
@@ -2198,15 +2357,19 @@ def search_materials(
         own_r = float(d["own_reserved"])
         other_r = max(0.0, round(tot_r - own_r, 4))
         avail_phys = max(0.0, round(sap_q - locked - unp_q, 4))
+        p_locks = proj_locks_by_sap.get((d["sap_code"], lock_loc_key), {})
+        own_pending = round(p_locks.get(project_code.upper(), 0.0), 4) if project_code else 0.0
         r_list = resv_by_sap.get(d["sap_code"], [])
         if r_list:
-            alloc_map, free_pool = allocate_project_stock(avail_phys, r_list)
+            eff_r_list = _apply_pending_locks_to_reservations(r_list, p_locks)
+            alloc_map, free_pool = allocate_project_stock(avail_phys, eff_r_list)
             own_alloc = alloc_map.get(project_code.upper(), 0.0) if project_code else 0.0
         else:
             free_pool = avail_phys
             own_alloc = 0.0
         d["available_physical"] = avail_phys
         d["other_reserved"] = other_r
+        d["own_pending_lock"] = own_pending
         d["free_pool"] = free_pool
         d["own_allocated_stock"] = own_alloc
         d["max_for_project"] = round(own_alloc + free_pool, 4) if project_code else free_pool
@@ -2281,16 +2444,22 @@ def suggest_materials(
         # 严格以 AI-Material Data (mdm_material_map) 为唯一主数据真相源，禁止旁路从 sap_stock_snapshot 混入 SAP 垃圾编码
 
         resv_by_sap: dict[str, list[dict]] = {}
+        proj_locks_by_sap: dict[tuple[str, str], dict[str, float]] = {}
         if rows:
+            is_spec_loc = bool(storage_loc and storage_loc != "ALL")
             s_codes = list({r["sap_code"] for r in rows})
             ph_s = ",".join("?" for _ in s_codes)
             for rr in conn.execute(
-                f"SELECT sap_code, project_code, remaining_qty, arrived_locked_qty, priority FROM project_reservation WHERE (? = 'ALL' OR storage_loc = ?) AND remaining_qty > 0 AND sap_code IN ({ph_s})",
+                f"SELECT sap_code, project_code, remaining_qty, arrived_locked_qty, borrow_deferred_qty, priority FROM project_reservation WHERE (? = 'ALL' OR storage_loc = ?) AND remaining_qty > 0 AND sap_code IN ({ph_s})",
                 [storage_loc, storage_loc] + s_codes,
             ).fetchall():
                 resv_by_sap.setdefault(rr["sap_code"], []).append(dict(rr))
+            proj_locks_by_sap = _get_pending_locks_by_project(
+                conn, storage_loc=storage_loc, sap_codes=s_codes, group_by_loc=is_spec_loc
+            )
 
     items = []
+    lock_loc_key = storage_loc if (storage_loc and storage_loc != "ALL") else "ALL"
     for r in rows:
         d = dict(r)
         sap_q = float(d["sap_qty"] or 0)
@@ -2299,15 +2468,19 @@ def suggest_materials(
         tot_r = float(d["total_reserved"] or 0)
         own_r = float(d["own_reserved"] or 0)
         avail_phys = max(0.0, round(sap_q - locked_q - unp_q, 4))
+        p_locks = proj_locks_by_sap.get((d["sap_code"], lock_loc_key), {})
+        own_pending = round(p_locks.get(project_code.upper(), 0.0), 4) if project_code else 0.0
         r_list = resv_by_sap.get(d["sap_code"], [])
         if r_list:
-            alloc_map, free_pool = allocate_project_stock(avail_phys, r_list)
+            eff_r_list = _apply_pending_locks_to_reservations(r_list, p_locks)
+            alloc_map, free_pool = allocate_project_stock(avail_phys, eff_r_list)
             own_alloc = alloc_map.get(project_code.upper(), 0.0) if project_code else 0.0
         else:
             free_pool = avail_phys
             own_alloc = 0.0
         d["available_physical"] = avail_phys
         d["other_reserved"] = max(0.0, round(tot_r - own_r, 4))
+        d["own_pending_lock"] = own_pending
         d["own_allocated_stock"] = own_alloc
         d["free_pool"] = free_pool
         d["max_for_project"] = round(own_alloc + free_pool, 4) if project_code else free_pool
@@ -2388,27 +2561,38 @@ def list_reservations(project_code: str = "", storage_loc: str = "1001", q: str 
                 po_map[(x["sap_code"], x["proj"])] = float(x["q"] or 0)
             resv_map: dict[tuple[str, str], list[dict]] = {}
             for x in conn.execute(
-                f"SELECT sap_code, storage_loc, project_code, remaining_qty, arrived_locked_qty, priority FROM project_reservation WHERE remaining_qty > 0{loc_cond}",
+                f"SELECT sap_code, storage_loc, project_code, remaining_qty, arrived_locked_qty, borrow_deferred_qty, priority FROM project_reservation WHERE remaining_qty > 0{loc_cond}",
                 loc_args,
             ).fetchall():
                 resv_map.setdefault((x["sap_code"], x["storage_loc"]), []).append(dict(x))
+            proj_locks_map = _get_pending_locks_by_project(
+                conn,
+                storage_loc=storage_loc if (storage_loc and storage_loc != "ALL") else "ALL",
+                sap_codes=None,
+                group_by_loc=True,
+            )
             for sc, sl in pair_set:
                 sq = stock_map.get((sc, sl), 0.0)
                 lq = locked_map.get((sc, sl), 0.0)
                 uq = unposted_map.get((sc, sl), 0.0)
                 all_r = resv_map.get((sc, sl), [])
                 avail_p = max(0.0, round(sq - lq - uq, 4))
-                pair_alloc[(sc, sl)] = (allocate_project_stock(avail_p, all_r)[0], avail_p)
+                eff_r = _apply_pending_locks_to_reservations(all_r, proj_locks_map.get((sc, sl), {}))
+                pair_alloc[(sc, sl)] = (allocate_project_stock(avail_p, eff_r)[0], avail_p)
 
         for r in rows:
             proj_u = str(r["project_code"] or "").upper()
-            alloc_map, avail_p = pair_alloc.get((r["sap_code"], r["storage_loc"]), ({}, 0.0))
+            pair_k = (r["sap_code"], r["storage_loc"])
+            alloc_map, avail_p = pair_alloc.get(pair_k, ({}, 0.0))
             alloc_q = alloc_map.get(proj_u, 0.0)
             rem_q = float(r.get("remaining_qty") or 0)
+            pend_q = round(proj_locks_map.get(pair_k, {}).get(proj_u, 0.0), 4) if pair_set else 0.0
+            eff_rem_q = max(0.0, round(rem_q - pend_q, 4))
             po_q = po_map.get((r["sap_code"], proj_u), 0.0)
             r["proj_open_po"] = po_q
-            r["unposted_cnt"] = unposted_cnt_map.get((r["sap_code"], r["storage_loc"]), 0)
-            short_stock = max(0.0, round(rem_q - alloc_q, 4))
+            r["unposted_cnt"] = unposted_cnt_map.get(pair_k, 0)
+            r["pending_lock_qty"] = pend_q
+            short_stock = max(0.0, round(eff_rem_q - alloc_q, 4))
             net_short = max(0.0, round(short_stock - po_q, 4))
             r["net_physical_stock"] = avail_p
             r["allocated_stock"] = alloc_q
@@ -2467,9 +2651,10 @@ def upsert_reservation(req: ReservationUpsertReq, admin: dict = Depends(require_
             consumed = float(existing["consumed_qty"])
             new_rem = max(0.0, round(req.target_qty - consumed, 4))
             new_arr = min(float(existing["arrived_locked_qty"] or 0), new_rem)
+            new_def = min(float(existing["borrow_deferred_qty"] or 0), new_rem)
             conn.execute(
-                "UPDATE project_reservation SET target_qty=?, remaining_qty=?, arrived_locked_qty=?, priority=?, remark=?, updated_by=?, updated_at=? WHERE id=?",
-                (req.target_qty, new_rem, new_arr, req.priority, req.remark, admin["real_name"], ts, existing["id"]),
+                "UPDATE project_reservation SET target_qty=?, remaining_qty=?, arrived_locked_qty=?, borrow_deferred_qty=?, priority=?, remark=?, updated_by=?, updated_at=? WHERE id=?",
+                (req.target_qty, new_rem, new_arr, new_def, req.priority, req.remark, admin["real_name"], ts, existing["id"]),
             )
             act = "调增预留" if new_rem > before_q else ("释放预留" if new_rem == 0 else "调减预留")
         else:
@@ -2594,7 +2779,7 @@ def batch_delete_reservations(req: ReservationBatchDeleteReq, admin: dict = Depe
                 deleted_cnt += 1
             else:
                 conn.execute(
-                    "UPDATE project_reservation SET target_qty = consumed_qty, remaining_qty = 0, arrived_locked_qty = 0, updated_by = ?, updated_at = ? WHERE id = ?",
+                    "UPDATE project_reservation SET target_qty = consumed_qty, remaining_qty = 0, arrived_locked_qty = 0, borrow_deferred_qty = 0, updated_by = ?, updated_at = ? WHERE id = ?",
                     (admin["real_name"], ts, r["id"]),
                 )
                 act = "按项目释放" if by_project else "批量释放"
@@ -2741,13 +2926,14 @@ def batch_update_reservations(req: ReservationBatchUpdateReq, admin: dict = Depe
 
             new_rem = max(0.0, round(new_target - consumed, 4))
             new_arr = min(old_arr, new_rem)
+            new_def = min(float(r["borrow_deferred_qty"] or 0), new_rem)
             conn.execute(
                 """
                 UPDATE project_reservation
-                SET target_qty = ?, remaining_qty = ?, arrived_locked_qty = ?, priority = ?, remark = ?, updated_by = ?, updated_at = ?
+                SET target_qty = ?, remaining_qty = ?, arrived_locked_qty = ?, borrow_deferred_qty = ?, priority = ?, remark = ?, updated_by = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (new_target, new_rem, new_arr, new_pri, new_remark, admin["real_name"], ts, r["id"]),
+                (new_target, new_rem, new_arr, new_def, new_pri, new_remark, admin["real_name"], ts, r["id"]),
             )
             detail_parts = []
             if qty_mode != "keep":
@@ -3209,12 +3395,15 @@ def batch_import_reservations(
             conn.execute(
                 """
                 UPDATE project_reservation
-                SET target_qty = ?, remaining_qty = ?, arrived_locked_qty = MIN(COALESCE(arrived_locked_qty, 0), ?),
+                SET target_qty = ?, remaining_qty = ?,
+                    arrived_locked_qty = MIN(COALESCE(arrived_locked_qty, 0), ?),
+                    borrow_deferred_qty = MIN(COALESCE(borrow_deferred_qty, 0), ?),
                     priority = ?, remark = ?, updated_by = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
                     item["new_target"],
+                    item["new_remaining"],
                     item["new_remaining"],
                     item["new_remaining"],
                     item["priority"],
@@ -4097,7 +4286,11 @@ def dispatch_batch_to_sap(batch_id: str, user: dict = Depends(require_module("pi
                         "SELECT * FROM project_reservation WHERE sap_code=? AND storage_loc=? AND remaining_qty > 0 ORDER BY priority ASC, project_code ASC",
                         (sc, sl),
                     ).fetchall()]
-                    alloc_map, free_pool = allocate_project_stock(avail_phys, resv_list)
+                    other_proj_locks = _get_pending_locks_by_project(
+                        conn, storage_loc=sl, sap_codes=[sc], group_by_loc=True, exclude_batch_id=batch_id
+                    ).get((sc, sl), {})
+                    eff_resv_list = _apply_pending_locks_to_reservations(resv_list, other_proj_locks)
+                    alloc_map, free_pool = allocate_project_stock(avail_phys, eff_resv_list)
                     rem_free_dp[mk] = free_pool
                     for p_k_name, p_alloc in alloc_map.items():
                         rem_own_dp[(sc, sl, p_k_name)] = p_alloc
@@ -6363,9 +6556,10 @@ def confirm_batch_permits_issued(
                 new_rem = max(0.0, round(float(resv["target_qty"]) - new_cons, 4))
                 new_arr = max(0.0, round(float(resv["arrived_locked_qty"] or 0) - deduct, 4))
                 new_arr = min(new_arr, new_rem)
+                new_def = min(float(resv["borrow_deferred_qty"] or 0), new_rem)
                 conn.execute(
-                    "UPDATE project_reservation SET consumed_qty=?, remaining_qty=?, arrived_locked_qty=?, updated_by=?, updated_at=? WHERE id=?",
-                    (new_cons, new_rem, new_arr, user["real_name"], ts, resv["id"]),
+                    "UPDATE project_reservation SET consumed_qty=?, remaining_qty=?, arrived_locked_qty=?, borrow_deferred_qty=?, updated_by=?, updated_at=? WHERE id=?",
+                    (new_cons, new_rem, new_arr, new_def, user["real_name"], ts, resv["id"]),
                 )
                 conn.execute(
                     "INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -6494,9 +6688,10 @@ def confirm_permit_issued(permit_no: str, req: ConfirmIssuedReq, user: dict = De
             new_rem = max(0.0, round(float(resv["target_qty"]) - new_cons, 4))
             new_arr = max(0.0, round(float(resv["arrived_locked_qty"] or 0) - deduct, 4))
             new_arr = min(new_arr, new_rem)
+            new_def = min(float(resv["borrow_deferred_qty"] or 0), new_rem)
             conn.execute(
-                "UPDATE project_reservation SET consumed_qty=?, remaining_qty=?, arrived_locked_qty=?, updated_by=?, updated_at=? WHERE id=?",
-                (new_cons, new_rem, new_arr, user["real_name"], ts, resv["id"]),
+                "UPDATE project_reservation SET consumed_qty=?, remaining_qty=?, arrived_locked_qty=?, borrow_deferred_qty=?, updated_by=?, updated_at=? WHERE id=?",
+                (new_cons, new_rem, new_arr, new_def, user["real_name"], ts, resv["id"]),
             )
             conn.execute(
                 "INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -6628,6 +6823,125 @@ def apply_borrow(req: BorrowApplyReq, user: dict = Depends(get_current_user)):
     return {"ok": True, "sap_code": resolved_sap}
 
 
+def _attach_borrow_pick_progress(conn, borrow_rows: list[dict]) -> list[dict]:
+    """
+    统计每笔已批准借调单对应的领料提单进度（picked_qty / remaining_borrow_qty / is_picked）：
+    - 仅统计有效领料单（DRAFT/LOCKED/QUEUED/RUNNING/MANUAL_VERIFY/SUCCESS，剔除已取消/过期/OA拒绝/SAP删除关闭）；
+    - 先按备注精确匹配 `特批借调#<id>`，其余按时间顺序 FIFO 抵扣同一 (to_project, sap_code, storage_loc) 下已批准借调单。
+    """
+    items = [dict(r) for r in borrow_rows]
+    approved = [r for r in items if str(r.get("status") or "").upper() == "APPROVED"]
+    for r in items:
+        rq = round(max(0.0, float(r.get("req_qty") or 0.0)), 4)
+        r["picked_qty"] = 0.0
+        r["remaining_borrow_qty"] = rq if str(r.get("status") or "").upper() == "APPROVED" else 0.0
+        r["is_picked"] = False
+    if not approved:
+        return items
+
+    by_key: dict[tuple[str, str, str], list[dict]] = {}
+    for r in approved:
+        k = (str(r.get("to_project") or "").strip().upper(), str(r.get("sap_code") or "").strip(), str(r.get("storage_loc") or "1001").strip())
+        by_key.setdefault(k, []).append(r)
+
+    sap_codes = sorted({k[1] for k in by_key.keys() if k[1]})
+    if not sap_codes:
+        return items
+
+    ph = ",".join("?" for _ in sap_codes)
+    permit_rows = conn.execute(
+        f"""
+        SELECT p.permit_no, UPPER(TRIM(p.project_code)) AS proj, p.sap_code, p.storage_loc,
+               p.req_qty, p.status, p.sap_pick_no, p.sap_approval_status, p.remark, p.created_at
+        FROM issue_permit p
+        WHERE p.sap_code IN ({ph})
+          AND p.status IN ('DRAFT', 'LOCKED', 'QUEUED', 'RUNNING', 'MANUAL_VERIFY', 'SUCCESS')
+          AND COALESCE(p.sap_approval_status, '') NOT LIKE '%拒绝%'
+          AND COALESCE(p.sap_approval_status, '') NOT IN ('已删除', '已关闭')
+          AND NOT (
+              COALESCE(p.sap_pick_no, '') != ''
+              AND EXISTS (
+                  SELECT 1 FROM sap_picking_records pk
+                  WHERE pk.pick_no = p.sap_pick_no
+                    AND (
+                        UPPER(COALESCE(pk.deleted_flag, '')) = 'X'
+                        OR COALESCE(pk.approval_status, '') LIKE '%拒绝%'
+                        OR COALESCE(pk.approval_status, '') IN ('已删除', '已关闭')
+                    )
+              )
+          )
+        ORDER BY p.created_at ASC, p.permit_no ASC
+        """,
+        sap_codes,
+    ).fetchall()
+
+    permits_by_key: dict[tuple[str, str, str], list[dict]] = {}
+    for p in permit_rows:
+        pk = (p["proj"], p["sap_code"], p["storage_loc"])
+        if pk in by_key:
+            permits_by_key.setdefault(pk, []).append(dict(p))
+
+    for k, b_list in by_key.items():
+        b_list.sort(key=lambda x: (str(x.get("updated_at") or x.get("created_at") or ""), int(x.get("id") or 0)))
+        p_list = permits_by_key.get(k, [])
+        if not p_list:
+            continue
+        rem_need = {int(b["id"]): round(max(0.0, float(b.get("req_qty") or 0.0)), 4) for b in b_list}
+        picked_map = {int(b["id"]): 0.0 for b in b_list}
+        unmatched_permits: list[dict] = []
+
+        # Pass 1: 优先匹配备注里显式带 `特批借调#<id>` 的领料单
+        for p in p_list:
+            rmk = str(p.get("remark") or "")
+            p_qty = round(max(0.0, float(p.get("req_qty") or 0.0)), 4)
+            if p_qty <= 0:
+                continue
+            matched_bid = None
+            for b in b_list:
+                bid = int(b["id"])
+                if f"特批借调#{bid}" in rmk and rem_need.get(bid, 0.0) > 1e-6:
+                    matched_bid = bid
+                    break
+            if matched_bid is not None:
+                take = min(rem_need[matched_bid], p_qty)
+                picked_map[matched_bid] = round(picked_map[matched_bid] + take, 4)
+                rem_need[matched_bid] = round(max(0.0, rem_need[matched_bid] - take), 4)
+                leftover = round(max(0.0, p_qty - take), 4)
+                if leftover > 1e-6:
+                    p_copy = dict(p)
+                    p_copy["req_qty"] = leftover
+                    unmatched_permits.append(p_copy)
+            else:
+                unmatched_permits.append(p)
+
+        # Pass 2: 其余在借调批准之后创建的同项目/同物料/同库位有效领料单按时间 FIFO 抵扣
+        for p in unmatched_permits:
+            p_qty = round(max(0.0, float(p.get("req_qty") or 0.0)), 4)
+            p_ts = str(p.get("created_at") or "")
+            for b in b_list:
+                if p_qty <= 1e-6:
+                    break
+                bid = int(b["id"])
+                b_ts = str(b.get("updated_at") or b.get("created_at") or "")
+                if b_ts and p_ts and p_ts < b_ts:
+                    continue
+                need = rem_need.get(bid, 0.0)
+                if need <= 1e-6:
+                    continue
+                take = min(need, p_qty)
+                picked_map[bid] = round(picked_map[bid] + take, 4)
+                rem_need[bid] = round(max(0.0, need - take), 4)
+                p_qty = round(max(0.0, p_qty - take), 4)
+
+        for b in b_list:
+            bid = int(b["id"])
+            b["picked_qty"] = picked_map[bid]
+            b["remaining_borrow_qty"] = rem_need[bid]
+            b["is_picked"] = rem_need[bid] <= 1e-6
+
+    return items
+
+
 @app.get("/api/borrows")
 def list_borrows(status: str = "", user: dict = Depends(require_module("borrows"))):
     with db_read() as conn:
@@ -6638,12 +6952,13 @@ def list_borrows(status: str = "", user: dict = Depends(require_module("borrows"
             params.append(status)
         sql += " ORDER BY id DESC LIMIT 5000"
         rows = conn.execute(sql, params).fetchall()
-    return {"items": [dict(r) for r in rows]}
+        items = _attach_borrow_pick_progress(conn, [dict(r) for r in rows])
+    return {"items": items}
 
 
 @app.get("/api/borrows/my-approved")
 def list_my_approved_borrows(days: int = 14, user: dict = Depends(require_any_module("picking", "borrows"))):
-    """供申请人（含设计人员）查看近期已获批的跨项目借调，支持一键带参新建领料单"""
+    """供申请人查看近期已获批且尚未领完的跨项目借调，已提单后自动收起提示条"""
     since = (datetime.now() - timedelta(days=max(1, min(90, int(days))))).strftime("%Y-%m-%d %H:%M:%S")
     with db_read() as conn:
         rows = conn.execute(
@@ -6654,7 +6969,9 @@ def list_my_approved_borrows(days: int = 14, user: dict = Depends(require_any_mo
             """,
             (int(user["id"]), since),
         ).fetchall()
-    return {"items": [dict(r) for r in rows]}
+        enriched = _attach_borrow_pick_progress(conn, [dict(r) for r in rows])
+        pending_items = [r for r in enriched if not r.get("is_picked")]
+    return {"items": pending_items}
 
 
 class BorrowReviewReq(BaseModel):
@@ -6684,35 +7001,55 @@ def review_borrow(bid: int, req: BorrowReviewReq, admin: dict = Depends(require_
             )
             return {"ok": True, "status": "REJECTED"}
 
-        # APPROVE: 原子划转 —— 从 from_project 扣减预留及到货归属，并同步划拨写入 to_project（防第三项目抢占）
+        # APPROVE: 全自动「公共池优先直补 → 公共池不足则保留借出方原预留，待公共池/在途自动补回」
         resv = conn.execute(
             "SELECT * FROM project_reservation WHERE UPPER(project_code)=UPPER(?) AND sap_code=? AND storage_loc=?",
             (b["from_project"], b["sap_code"], b["storage_loc"]),
         ).fetchone()
         if not resv or float(resv["remaining_qty"] or 0) <= 0:
-            raise HTTPException(status_code=400, detail=f"借出方项目 {b['from_project']} 当前已无可划转的剩余预留")
+            raise HTTPException(status_code=400, detail=f"借出方项目 {b['from_project']} 当前已无可借调的有效预留")
 
         before_q = float(resv["remaining_qty"])
         req_q = float(b["req_qty"] or 0)
         if before_q + 1e-6 < req_q:
-            raise HTTPException(status_code=400, detail=f"借出方项目 {b['from_project']} 当前剩余预留仅 {before_q}，不足申请借调数量 {req_q}，请驳回或调整预留后重试")
-        transfer = round(req_q, 4)
-        from_arr = float(resv["arrived_locked_qty"] or 0)
-        arr_transfer = round(min(from_arr, transfer), 4)
+            raise HTTPException(status_code=400, detail=f"借出方项目 {b['from_project']} 当前剩余预留仅 {before_q:g}，不足申请借调数量 {req_q:g}")
 
-        new_from_target = max(0.0, round(float(resv["target_qty"]) - transfer, 4))
-        new_from_rem = max(0.0, round(before_q - transfer, 4))
-        new_from_arr = max(0.0, round(from_arr - arr_transfer, 4))
+        quota_now = compute_material_quota(conn, b["sap_code"], b["storage_loc"], b["from_project"])
+        free_pool_now = float(quota_now.get("free_pool") or 0.0)
+        from_alloc_now = float(quota_now.get("own_allocated_stock") or 0.0)
+        if from_alloc_now + free_pool_now + 1e-6 < req_q:
+            raise HTTPException(
+                status_code=400,
+                detail=f"当前可调拨现货不足：借出方 {b['from_project']} 实分现货 {from_alloc_now:g} + 公共池 {free_pool_now:g}，不足借调数量 {req_q:g}",
+            )
+
+        transfer = round(req_q, 4)
+        public_cover = round(min(free_pool_now, transfer), 4)
+        lender_gap = round(max(0.0, transfer - public_cover), 4)
+
+        from_arr = float(resv["arrived_locked_qty"] or 0.0)
+        from_def = float(resv["borrow_deferred_qty"] or 0.0)
+        new_from_arr = max(0.0, round(from_arr - min(from_arr, lender_gap), 4))
+        new_from_def = min(before_q, round(from_def + lender_gap, 4))
+        # 保留借出方原目标/剩余预留：公共池有库存直接自动补入，无公共池库存则自动标记待补缺口，由后续公共池或在途到货自动补回
         conn.execute(
-            "UPDATE project_reservation SET target_qty=?, remaining_qty=?, arrived_locked_qty=?, updated_by=?, updated_at=? WHERE id=?",
-            (new_from_target, new_from_rem, new_from_arr, admin["real_name"], ts, resv["id"]),
+            "UPDATE project_reservation SET arrived_locked_qty=?, borrow_deferred_qty=?, updated_by=?, updated_at=? WHERE id=?",
+            (new_from_arr, new_from_def, admin["real_name"], ts, resv["id"]),
         )
+        lender_act = "特批借出(公共池直补)" if lender_gap <= 1e-6 else "特批借出(待自动补回)"
+        lender_note = (
+            f"借调给{b['to_project']}×{transfer:g}（公共池直补{public_cover:g}）"
+            if lender_gap <= 1e-6
+            else f"借调给{b['to_project']}×{transfer:g}（公共池补{public_cover:g}，缺口{lender_gap:g}待公共池/在途自动补回）"
+        )
+        if req.approve_note:
+            lender_note += f" · {req.approve_note}"
         conn.execute(
             "INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-            (b["from_project"], b["sap_code"], b["storage_loc"], "特批借出", before_q, new_from_rem, f"借调给{b['to_project']}({req.approve_note})", admin["real_name"], ts),
+            (b["from_project"], b["sap_code"], b["storage_loc"], lender_act, before_q, before_q, lender_note, admin["real_name"], ts),
         )
 
-        # 同步划拨给借入方 to_project（连同到货归属一并划转，审批通过即刻可领）
+        # 同步划拨给借入方 to_project 并赋予现货优先锁定（arrived_locked_qty += transfer），确保审批通过后即刻可领
         to_resv = conn.execute(
             "SELECT * FROM project_reservation WHERE UPPER(project_code)=UPPER(?) AND sap_code=? AND storage_loc=?",
             (b["to_project"], b["sap_code"], b["storage_loc"]),
@@ -6721,7 +7058,7 @@ def review_borrow(bid: int, req: BorrowReviewReq, admin: dict = Depends(require_
             to_before = float(to_resv["remaining_qty"] or 0)
             to_new_rem = round(to_before + transfer, 4)
             to_new_target = round(float(to_resv["target_qty"] or 0) + transfer, 4)
-            to_new_arr = round(float(to_resv["arrived_locked_qty"] or 0) + arr_transfer, 4)
+            to_new_arr = min(to_new_rem, round(float(to_resv["arrived_locked_qty"] or 0) + transfer, 4))
             conn.execute(
                 "UPDATE project_reservation SET target_qty=?, remaining_qty=?, arrived_locked_qty=?, updated_by=?, updated_at=? WHERE id=?",
                 (to_new_target, to_new_rem, to_new_arr, admin["real_name"], ts, to_resv["id"]),
@@ -6731,9 +7068,9 @@ def review_borrow(bid: int, req: BorrowReviewReq, admin: dict = Depends(require_
             to_new_rem = transfer
             conn.execute(
                 """INSERT INTO project_reservation
-                   (project_code, sap_code, storage_loc, target_qty, consumed_qty, remaining_qty, arrived_locked_qty, lock_source, priority, remark, updated_by, updated_at)
-                   VALUES (?, ?, ?, ?, 0, ?, ?, 'MANUAL', 1, ?, ?, ?)""",
-                (b["to_project"], b["sap_code"], b["storage_loc"], transfer, transfer, arr_transfer, f"从{b['from_project']}特批借入", admin["real_name"], ts),
+                   (project_code, sap_code, storage_loc, target_qty, consumed_qty, remaining_qty, arrived_locked_qty, borrow_deferred_qty, lock_source, priority, remark, updated_by, updated_at)
+                   VALUES (?, ?, ?, ?, 0, ?, ?, 0, 'MANUAL', 1, ?, ?, ?)""",
+                (b["to_project"], b["sap_code"], b["storage_loc"], transfer, transfer, transfer, f"从{b['from_project']}特批借入", admin["real_name"], ts),
             )
         conn.execute(
             "INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -6745,9 +7082,9 @@ def review_borrow(bid: int, req: BorrowReviewReq, admin: dict = Depends(require_
         )
         _record_admin_audit(
             conn, admin, "BORROW_APPROVE", bid, b["sap_code"],
-            f"批准特批借调 {b['from_project']}→{b['to_project']} 数量={transfer}（{req.approve_note}）",
+            f"批准特批借调 {b['from_project']}→{b['to_project']} 数量={transfer:g}（公共池补{public_cover:g}/待补{lender_gap:g}，{req.approve_note}）",
         )
-    return {"ok": True, "status": "APPROVED"}
+    return {"ok": True, "status": "APPROVED", "public_cover": public_cover, "lender_gap": lender_gap}
 
 
 # ==================== Picking & Audit & Variance ====================

@@ -362,9 +362,10 @@ def sync_approval_from_picking_records() -> dict:
                         new_rem = max(0.0, round(float(resv["target_qty"]) - new_cons, 4))
                         new_arr = max(0.0, round(float(resv["arrived_locked_qty"] or 0) - deduct, 4))
                         new_arr = min(new_arr, new_rem)
+                        new_def = min(float(resv["borrow_deferred_qty"] or 0), new_rem)
                         conn.execute(
-                            "UPDATE project_reservation SET consumed_qty=?, remaining_qty=?, arrived_locked_qty=?, updated_by=?, updated_at=? WHERE id=?",
-                            (new_cons, new_rem, new_arr, "系统自动核销", ts, resv["id"]),
+                            "UPDATE project_reservation SET consumed_qty=?, remaining_qty=?, arrived_locked_qty=?, borrow_deferred_qty=?, updated_by=?, updated_at=? WHERE id=?",
+                            (new_cons, new_rem, new_arr, new_def, "系统自动核销", ts, resv["id"]),
                         )
                         conn.execute(
                             "INSERT INTO reservation_change_log (project_code, sap_code, storage_loc, action_type, before_qty, after_qty, reason, operator_name, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
