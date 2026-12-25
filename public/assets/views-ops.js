@@ -264,7 +264,7 @@
               <span class="md-sync-at">同步于 ${esc(d.synced_at || "-")}</span>
             </div>
             <div class="quota-bar" style="margin-top:0;">
-              <div class="q-box"><span>SAP 现货库存</span><b data-q-val="${Number(d.sap_qty || 0)}">${fmt(d.sap_qty)}</b></div>
+              <div class="q-box"${Number(d.sap_qty || 0) > availPhys ? ` data-tip="${esc(`SAP账面 ${fmt(d.sap_qty)} · 已占 ${fmt(Number(d.sap_qty || 0) - availPhys)}`)}"` : ""}><span>当前现货</span><b data-q-val="${availPhys}">${fmt(availPhys)}</b></div>
               <div class="q-box"><span>排队审批冻结</span><b data-q-val="${Number(d.locked_qty || 0)}">${fmt(d.locked_qty)}</b></div>
               <div class="q-box"><span>未过账占用</span><b data-q-val="${Number(d.unposted_qty || 0)}" class="${d.unposted_qty > 0 ? "num-red" : ""}">${fmt(d.unposted_qty)}</b></div>
               <div class="q-box"><span>他项目预留</span><b data-q-val="${Number(d.other_reserved || 0)}">${fmt(d.other_reserved)}</b></div>
@@ -1297,22 +1297,22 @@
         },
         {
           key: "sap_qty",
-          label: "SAP库存",
+          label: "当前现货",
           thClass: "col-num",
           tdClass: "num",
           filterable: false,
-          sortVal: (r) => Number(r.sap_qty || 0),
+          sortVal: (r) => Number(r.available_physical ?? r.sap_qty ?? 0),
           render: (r) => {
             const sapQ = Number(r.sap_qty || 0);
             const lkQ = Number(r.locked_qty || 0);
             const unpQ = Number(r.unposted_qty || 0);
             const avail = Number(r.available_physical ?? Math.max(0, sapQ - lkQ - unpQ));
             const tipAttr = (lkQ > 0 || unpQ > 0)
-              ? ` data-tip="${esc(`净现货 ${fmt(avail)}（账面 ${fmt(sapQ)}${lkQ > 0 ? ` - 审锁 ${fmt(lkQ)}` : ""}${unpQ > 0 ? ` - 卡单 ${fmt(unpQ)}` : ""}）`)}"`
+              ? ` data-tip="${esc(`SAP账面 ${fmt(sapQ)}${lkQ > 0 ? ` - 审锁 ${fmt(lkQ)}` : ""}${unpQ > 0 ? ` - 卡单 ${fmt(unpQ)}` : ""}`)}"`
               : "";
-            return sapQ === 0
+            return avail === 0
               ? `<span class="num num-zero"${tipAttr}>0</span>`
-              : `<span${tipAttr}><span class="num">${fmt(sapQ)}</span> <small class="muted">${esc(r.unit || "")}</small></span>`;
+              : `<span${tipAttr}><span class="num">${fmt(avail)}</span> <small class="muted">${esc(r.unit || "")}</small></span>`;
           },
         },
         {
@@ -3193,25 +3193,38 @@
             {
               key: "remaining_qty",
               label: "锁定进度",
-              sortVal: (r) => Number(r.remaining_qty || 0),
+              sortVal: (r) => Number(r.effective_remaining_qty ?? r.remaining_qty ?? 0),
               render: (r) => {
                 const tgt = Math.max(0, Number(r.target_qty || 0));
                 const cons = Math.max(0, Number(r.consumed_qty || 0));
                 const rem = Math.max(0, Number(r.remaining_qty || 0));
-                const pct = tgt > 0 ? Math.min(100, (cons / tgt) * 100) : 0;
+                const pend = Math.max(0, Number(r.pending_lock_qty || 0));
+                const effCons = r.effective_consumed_qty !== undefined
+                  ? Math.min(tgt, Math.max(0, Number(r.effective_consumed_qty || 0)))
+                  : Math.min(tgt, cons + Math.min(rem, pend));
+                const effRem = r.effective_remaining_qty !== undefined
+                  ? Math.max(0, Number(r.effective_remaining_qty || 0))
+                  : Math.max(0, rem - pend);
+                const pct = tgt > 0 ? Math.min(100, (effCons / tgt) * 100) : 0;
+                const tipAttr = pend > 0 ? ` data-tip="${esc(`已过账 ${fmt(cons)} · 已领未过账 ${fmt(Math.min(rem, pend))}`)}"` : "";
                 return `
-                  <div style="min-width:110px;max-width:136px;">
-                    ${Meter(pct, rem <= 0 ? "success" : "accent", `${fmt(cons)}/${fmt(tgt)}`)}
+                  <div style="min-width:110px;max-width:136px;"${tipAttr}>
+                    ${Meter(pct, effRem <= 0 ? "success" : "accent", `${fmt(effCons)}/${fmt(tgt)}`)}
                   </div>`;
               },
             },
             {
               key: "sap_qty",
-              label: "SAP 现货",
+              label: "当前现货",
               thClass: "col-num",
               tdClass: "num",
-              sortVal: (r) => Number(r.sap_qty || 0),
-              render: (r) => `<span class="num tabular-nums${Number(r.sap_qty || 0) === 0 ? " num-zero" : ""}">${fmt(r.sap_qty)}</span>`,
+              sortVal: (r) => Number(r.net_physical_stock ?? r.sap_qty ?? 0),
+              render: (r) => {
+                const sapQ = Number(r.sap_qty || 0);
+                const netQ = Number(r.net_physical_stock ?? sapQ);
+                const tipAttr = sapQ > netQ ? ` data-tip="${esc(`SAP账面 ${fmt(sapQ)} · 未过账/冻结 ${fmt(sapQ - netQ)}`)}"` : "";
+                return `<span class="num tabular-nums${netQ === 0 ? " num-zero" : ""}"${tipAttr}>${fmt(netQ)}</span>`;
+              },
             },
             {
               key: "allocated_stock",
@@ -3300,9 +3313,9 @@
                     <div class="dr-kv"><small>物料编码</small><b class="mono">${esc(row.design_code || "-")}</b></div>
                     <div class="dr-kv"><small>SAP 物料号</small><b class="mono">${esc(row.sap_code || "-")}</b></div>
                     <div class="dr-kv full"><small>物料名称 / 型号</small><span>${esc(row.material_name || "-")}${row.brand_model || row.brand ? ` · ${esc(row.brand_model || row.brand)}` : ""}</span></div>
-                    <div class="dr-kv"><small>目标配额 / 已消耗</small><b class="tabular-nums">${fmt(row.target_qty)} / ${fmt(row.consumed_qty)}</b></div>
-                    <div class="dr-kv"><small>剩余锁定 / 优先级</small><b class="tabular-nums">${fmt(row.remaining_qty)} · P${row.priority || 1}</b></div>
-                    <div class="dr-kv"><small>现货 / 分配库存</small><span class="tabular-nums">${fmt(row.sap_qty)} / ${fmt(row.allocated_stock)}${Number(row.pending_lock_qty) > 0 ? ` · 审锁 ${fmt(row.pending_lock_qty)}` : ""}</span></div>
+                    <div class="dr-kv"><small>目标配额 / 已领进度</small><b class="tabular-nums">${fmt(row.target_qty)} / ${fmt(row.effective_consumed_qty ?? row.consumed_qty)}${Number(row.pending_lock_qty) > 0 ? ` <span class="muted" style="font-weight:400;font-size:11.5px;">(未过账 ${fmt(row.pending_lock_qty)})</span>` : ""}</b></div>
+                    <div class="dr-kv"><small>待领余量 / 优先级</small><b class="tabular-nums">${fmt(row.effective_remaining_qty ?? row.remaining_qty)} · P${row.priority || 1}</b></div>
+                    <div class="dr-kv"><small>当前现货 / 分配库存</small><span class="tabular-nums">${fmt(row.net_physical_stock ?? row.sap_qty)} / ${fmt(row.allocated_stock)}${Number(row.sap_qty || 0) > Number(row.net_physical_stock ?? row.sap_qty ?? 0) ? ` · 账面 ${fmt(row.sap_qty)}` : ""}</span></div>
                     <div class="dr-kv"><small>在途 / 到货锁库</small><span class="tabular-nums">${fmt(row.proj_open_po)} / ${fmt(row.arrived_locked_qty || 0)}${Number(row.borrow_deferred_qty) > 0 ? ` · 待补 ${fmt(row.borrow_deferred_qty)}` : ""}</span></div>
                     <div class="dr-kv"><small>齐套状态</small><div>${Chip(row.kit_status || "-", kitTone(row.kit_status), "caption")}</div></div>
                     <div class="dr-kv"><small>锁定来源 / 缺口</small><span>${esc(row.lock_source || "MANUAL")}${Number(row.shortage_vs_stock) > 0 ? ` · 缺 ${fmt(row.shortage_vs_stock)}` : ""}</span></div>

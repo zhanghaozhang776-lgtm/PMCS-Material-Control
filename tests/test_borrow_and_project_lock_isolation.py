@@ -169,9 +169,15 @@ class TestBorrowAndProjectLockIsolation(unittest.TestCase):
         self.assertEqual(q_hb2["max_for_project"], 7.0)
         self.assertEqual(q_hb2["own_allocated_stock"], 7.0)
 
+        s_all = main.search_materials(q=des, storage_loc="1001", project_code="", user=self.admin)["items"][0]
+        self.assertEqual(s_all["available_physical"], 7.0)
+        self.assertEqual(s_all["total_reserved"], 8.0)
+        self.assertEqual(s_all["other_reserved"], 8.0)
+
         s_fb = main.search_materials(q=des, storage_loc="1001", project_code="FB", user=self.designer)["items"][0]
         self.assertEqual(s_fb["max_for_project"], 0.0)
         self.assertEqual(s_fb["own_pending_lock"], 1.0)
+        self.assertEqual(s_fb["own_reserved"], 0.0)
 
         sug_fb = main.suggest_materials(q=des, storage_loc="1001", project_code="FB", user=self.designer)["items"][0]
         self.assertEqual(sug_fb["max_for_project"], 0.0)
@@ -181,6 +187,12 @@ class TestBorrowAndProjectLockIsolation(unittest.TestCase):
         by_p2 = {r["project_code"]: r for r in resv_list2}
         self.assertEqual(by_p2["FB"]["kit_status"], "现货充足")
         self.assertEqual(by_p2["FB"]["pending_lock_qty"], 1.0)
+        self.assertEqual(by_p2["FB"]["effective_consumed_qty"], 1.0)
+        self.assertEqual(by_p2["FB"]["effective_remaining_qty"], 0.0)
+        self.assertEqual(by_p2["FB"]["net_physical_stock"], 7.0)
+        self.assertEqual(by_p2["HB"]["net_physical_stock"], 7.0)
+        self.assertEqual(by_p2["HB"]["target_qty"], 8.0)
+        self.assertEqual(by_p2["HB"]["effective_consumed_qty"], 0.0)
         self.assertEqual(by_p2["HB"]["allocated_stock"], 7.0)
         self.assertEqual(by_p2["HB"]["kit_status"], "在途可覆盖")
 

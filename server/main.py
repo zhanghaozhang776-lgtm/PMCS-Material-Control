@@ -862,13 +862,13 @@ def compute_material_quota(conn, sap_code: str, storage_loc: str, project_code: 
     locked_qty = float(locked_row["q"] or 0)
     unposted_qty = round(sum(float(u["pick_qty"] or 0) for u in unposted_rows), 4)
     reservations = [dict(r) for r in resv_rows]
-    total_reserved = sum(float(r["remaining_qty"]) for r in reservations)
-    own_reserved = sum(float(r["remaining_qty"]) for r in reservations if project_code and r["project_code"].upper() == project_code.upper())
-    other_reserved = total_reserved - own_reserved
 
     # 先按项目扣减各项目自身审批中/未过账在途锁定，再执行三步现货瀑布分配
     available_physical = max(0.0, round(sap_qty - locked_qty - unposted_qty, 4))
     eff_reservations = _apply_pending_locks_to_reservations(reservations, proj_locks)
+    total_reserved = sum(float(er["remaining_qty"]) for er in eff_reservations)
+    own_reserved = sum(float(er["remaining_qty"]) for er in eff_reservations if project_code and er["project_code"].upper() == project_code.upper())
+    other_reserved = max(0.0, round(total_reserved - own_reserved, 4))
     alloc_map, free_pool = allocate_project_stock(available_physical, eff_reservations)
     for r, er in zip(reservations, eff_reservations):
         pk = str(r["project_code"] or "").upper()
@@ -2234,7 +2234,7 @@ def search_materials(
         "design_code": f"m.design_code {dir_sql}, m.sap_code {dir_sql}",
         "material_name": f"m.material_name {dir_sql}, m.sap_code ASC",
         "part_type": f"m.part_type {dir_sql}, m.sap_code ASC",
-        "sap_qty": f"sap_qty {dir_sql}, m.sap_code ASC",
+        "sap_qty": f"MAX(0, COALESCE(s.sap_qty, 0) - COALESCE(p_lk.locked_qty, 0) - COALESCE(pk.unposted_qty, 0)) {dir_sql}, m.sap_code ASC",
         "open_po_qty": f"open_po_qty {dir_sql}, m.sap_code ASC",
         "other_reserved": f"MAX(0, COALESCE(r_all.total_reserved, 0) - COALESCE(r_own.own_reserved, 0)) {dir_sql}, m.sap_code ASC",
         "own_reserved": f"own_reserved {dir_sql}, m.sap_code ASC",
@@ -2364,11 +2364,19 @@ def search_materials(
             eff_r_list = _apply_pending_locks_to_reservations(r_list, p_locks)
             alloc_map, free_pool = allocate_project_stock(avail_phys, eff_r_list)
             own_alloc = alloc_map.get(project_code.upper(), 0.0) if project_code else 0.0
+            eff_tot_r = round(sum(float(er["remaining_qty"] or 0) for er in eff_r_list), 4)
+            eff_own_r = round(sum(float(er["remaining_qty"] or 0) for er in eff_r_list if project_code and er["project_code"].upper() == project_code.upper()), 4)
+            eff_other_r = max(0.0, round(eff_tot_r - eff_own_r, 4))
         else:
             free_pool = avail_phys
             own_alloc = 0.0
+            eff_tot_r = tot_r
+            eff_own_r = own_r
+            eff_other_r = other_r
         d["available_physical"] = avail_phys
-        d["other_reserved"] = other_r
+        d["total_reserved"] = eff_tot_r
+        d["own_reserved"] = eff_own_r
+        d["other_reserved"] = eff_other_r
         d["own_pending_lock"] = own_pending
         d["free_pool"] = free_pool
         d["own_allocated_stock"] = own_alloc
@@ -2475,11 +2483,19 @@ def suggest_materials(
             eff_r_list = _apply_pending_locks_to_reservations(r_list, p_locks)
             alloc_map, free_pool = allocate_project_stock(avail_phys, eff_r_list)
             own_alloc = alloc_map.get(project_code.upper(), 0.0) if project_code else 0.0
+            eff_tot_r = round(sum(float(er["remaining_qty"] or 0) for er in eff_r_list), 4)
+            eff_own_r = round(sum(float(er["remaining_qty"] or 0) for er in eff_r_list if project_code and er["project_code"].upper() == project_code.upper()), 4)
+            eff_other_r = max(0.0, round(eff_tot_r - eff_own_r, 4))
         else:
             free_pool = avail_phys
             own_alloc = 0.0
+            eff_tot_r = tot_r
+            eff_own_r = own_r
+            eff_other_r = max(0.0, round(tot_r - own_r, 4))
         d["available_physical"] = avail_phys
-        d["other_reserved"] = max(0.0, round(tot_r - own_r, 4))
+        d["total_reserved"] = eff_tot_r
+        d["own_reserved"] = eff_own_r
+        d["other_reserved"] = eff_other_r
         d["own_pending_lock"] = own_pending
         d["own_allocated_stock"] = own_alloc
         d["free_pool"] = free_pool
@@ -2586,12 +2602,17 @@ def list_reservations(project_code: str = "", storage_loc: str = "1001", q: str 
             alloc_map, avail_p = pair_alloc.get(pair_k, ({}, 0.0))
             alloc_q = alloc_map.get(proj_u, 0.0)
             rem_q = float(r.get("remaining_qty") or 0)
+            tgt_q = float(r.get("target_qty") or 0)
+            cons_q = float(r.get("consumed_qty") or 0)
             pend_q = round(proj_locks_map.get(pair_k, {}).get(proj_u, 0.0), 4) if pair_set else 0.0
             eff_rem_q = max(0.0, round(rem_q - pend_q, 4))
+            eff_cons_q = min(tgt_q, round(cons_q + min(rem_q, pend_q), 4))
             po_q = po_map.get((r["sap_code"], proj_u), 0.0)
             r["proj_open_po"] = po_q
             r["unposted_cnt"] = unposted_cnt_map.get(pair_k, 0)
             r["pending_lock_qty"] = pend_q
+            r["effective_consumed_qty"] = eff_cons_q
+            r["effective_remaining_qty"] = eff_rem_q
             short_stock = max(0.0, round(eff_rem_q - alloc_q, 4))
             net_short = max(0.0, round(short_stock - po_q, 4))
             r["net_physical_stock"] = avail_p
